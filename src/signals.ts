@@ -57,12 +57,18 @@ export function rejectedWindow(provider: ProviderId, headers: Headers, modelOnly
 }
 
 type Account = { id: string; credentialId: string };
+const KINDS = new Set<SignalKind>(['refresh.refused', 'refresh.recovered', 'request.forbidden', 'quota.rejected', 'subscription.changed']);
+// What a saved item must be to be served: a damaged state.json must not make
+// GET /events throw inside the control server, which would take the relay down.
+const wellFormed = (item: Signal): boolean => Number.isSafeInteger(item?.id) && Number.isFinite(new Date(item?.at).getTime()) && KINDS.has(item?.kind) && typeof item?.provider === 'string' && typeof item?.account === 'string';
 
 export class SignalLog {
   private readonly state: SignalState;
   constructor(saved: SignalState | undefined, private readonly changed: () => void = () => {}, private readonly limit = LIMIT) {
     const next = Number.isSafeInteger(saved?.next) && (saved?.next ?? 0) > 0 ? saved!.next : 1;
-    this.state = { next, items: Array.isArray(saved?.items) ? saved!.items.slice(-limit) : [], marks: { ...(saved?.marks ?? {}) } };
+    const items = Array.isArray(saved?.items) ? saved!.items.filter(wellFormed).slice(-limit) : [];
+    const marks = saved?.marks && typeof saved.marks === 'object' ? Object.fromEntries(Object.entries(saved.marks).filter(([, value]) => typeof value === 'string')) : {};
+    this.state = { next: Math.max(next, (items.at(-1)?.id ?? 0) + 1), items, marks };
   }
 
   private add(kind: SignalKind, provider: ProviderId, account: Account, detail?: Signal['detail']): void {
@@ -83,6 +89,10 @@ export class SignalLog {
     this.add('refresh.refused', provider, account, { status });
   }
 
+  // A re-login replaced the refused credential. The cloud sees that through
+  // the login time; the mark is dropped so a refusal of the new one is reported.
+  relogged(account: Account): void { delete this.state.marks[`${account.credentialId}:refresh`]; }
+
   // A refresh went through for an account whose last event was a refusal.
   recovered(provider: ProviderId, account: Account): void {
     const key = `${account.credentialId}:refresh`;
@@ -91,10 +101,16 @@ export class SignalLog {
     this.add('refresh.recovered', provider, account);
   }
 
-  // Upstream answered 403 for the account itself. Each one is an event: the
-  // relay rests the account 30 minutes between them, and the cloud judges by
-  // how often they come.
-  forbidden(provider: ProviderId, account: Account): void { this.add('request.forbidden', provider, account, { status: 403 }); }
+  // Upstream answered 403 for the account itself. The cloud judges by how often
+  // they come (two in two hours), and the relay rests the account 30 minutes
+  // between them; requests in flight when it happened each see the same 403,
+  // so ten minutes stand for one.
+  forbidden(provider: ProviderId, account: Account): void {
+    const key = `${account.credentialId}:forbidden`; const now = Date.now();
+    if (now - Number(this.state.marks[key] ?? 0) < 10 * 60_000) return;
+    this.state.marks[key] = String(now);
+    this.add('request.forbidden', provider, account, { status: 403 });
+  }
 
   // A window turned the request down. Once per window period: requests already
   // in flight when it filled each get the same 429. A reset within five
@@ -102,15 +118,17 @@ export class SignalLog {
   // seconds); without a reset, ten minutes stand for one.
   quota(provider: ProviderId, account: Account, window: string, resetsAt: number | null | undefined): void {
     const key = `${account.credentialId}:quota:${window}`; const last = this.state.marks[key] ?? ''; const now = Date.now();
-    const same = resetsAt ? /^\d+$/.test(last) && Math.abs(Number(last) - resetsAt) <= 5 * 60_000 : last.startsWith('t') && now - Number(last.slice(1)) < 10 * 60_000;
+    const reset = resetsAt && Number.isFinite(resetsAt) ? Math.round(resetsAt) : null;
+    const same = reset !== null ? /^\d+$/.test(last) && Math.abs(Number(last) - reset) <= 5 * 60_000 : last.startsWith('t') && now - Number(last.slice(1)) < 10 * 60_000;
     if (same) return;
-    this.state.marks[key] = resetsAt ? String(resetsAt) : `t${now}`;
+    this.state.marks[key] = reset !== null ? String(reset) : `t${now}`;
     this.add('quota.rejected', provider, account, { window, status: 429 });
   }
 
   // The profile's subscription status, when it differs from the last one sent.
   subscription(provider: ProviderId, account: Account, status: string | null | undefined): void {
-    const code = status?.toLowerCase();
+    // past-due and "past due" are past_due: codes are lower case, digits, _ and . only.
+    const code = status?.toLowerCase().replace(/[^a-z0-9_.]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
     if (!code || !CODE.test(code)) return;
     const key = `${account.credentialId}:subscription`;
     if (this.state.marks[key] === code) return;
@@ -131,7 +149,9 @@ export class SignalLog {
 export function serveSignals(url: URL, res: ServerResponse, log: SignalLog): void {
   const cursor = Number(url.searchParams.get('after') ?? '0');
   if (!Number.isSafeInteger(cursor) || cursor < 0) { res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'after must be a whole number' })); return; }
-  const { next, events } = log.after(cursor);
-  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  res.end(JSON.stringify({ next, events: events.map((event) => ({ ...event, at: new Date(event.at).toISOString() })) }));
+  try {
+    const { next, events } = log.after(cursor);
+    const body = JSON.stringify({ next, events: events.map((event) => ({ ...event, at: new Date(event.at).toISOString() })) });
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(body);
+  } catch { res.writeHead(500, { 'content-type': 'application/json' }).end('{}'); }
 }

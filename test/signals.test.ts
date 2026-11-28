@@ -30,7 +30,7 @@ test('a quota event per window period; a subscription event per change; marks su
   log.quota('claude', account('a'), '5h', reset); log.quota('claude', account('a'), '5h', reset + 20_000);
   log.quota('claude', account('a'), '7d_oi', reset); log.quota('claude', account('a'), '5h', reset + 5 * 3_600_000);
   log.subscription('claude', account('a'), 'active'); log.subscription('claude', account('a'), 'Active'); log.subscription('claude', account('a'), 'past_due');
-  log.subscription('claude', account('a'), null); log.subscription('claude', account('a'), 'not a code!');
+  log.subscription('claude', account('a'), null); log.subscription('claude', account('a'), '!!!');
   assert.deepEqual(log.after(0).events.map((e) => [e.kind, e.detail]), [
     ['quota.rejected', { window: '5h', status: 429 }], ['quota.rejected', { window: '7d_oi', status: 429 }], ['quota.rejected', { window: '5h', status: 429 }],
     ['subscription.changed', { code: 'active' }], ['subscription.changed', { code: 'past_due' }],
@@ -170,4 +170,24 @@ test('POST /sync takes a switched-off account into the pool at once and says so'
     assert.deepEqual(result.accounts, [{ provider: 'codex', id: 'a', enabled: false }, { provider: 'codex', id: 'b', enabled: true }]);
     assert.equal(pool.acquire('t')?.id, 'b', 'routing no longer picks the switched-off account');
   } finally { process.env.TEAMAI_HOME = previous; }
+});
+
+test('403s in one burst are one event; codes are normalised; a damaged saved log is served without throwing', async () => {
+  const log = new SignalLog(undefined);
+  log.forbidden('codex', account('a')); log.forbidden('codex', account('a')); log.forbidden('codex', account('b'));
+  log.subscription('claude', account('a'), 'Past-Due');
+  log.quota('claude', account('a'), '5h', 1_800_000_000_000.4); log.quota('claude', account('a'), '5h', 1_800_000_000_000.4);
+  assert.deepEqual(log.after(0).events.map((e) => [e.kind, e.account, e.detail]), [
+    ['request.forbidden', 'a', { status: 403 }], ['request.forbidden', 'b', { status: 403 }], ['subscription.changed', 'a', { code: 'past_due' }], ['quota.rejected', 'a', { window: '5h', status: 429 }],
+  ]);
+  const damaged = new SignalLog({ next: 2, items: [{ id: 1, at: Number.NaN, kind: 'request.forbidden', provider: 'codex', account: 'a' }, { id: 5, at: Date.now(), kind: 'refresh.recovered', provider: 'claude', account: 'b' }, { id: 6, at: Date.now(), kind: 'shell.run', provider: 'claude', account: 'b' }] as never, marks: { x: 1 } as never });
+  assert.deepEqual(damaged.after(0).events.map((e) => e.id), [5]);
+  damaged.forbidden('codex', account('c'));
+  assert.equal(damaged.after(5).events[0]!.id, 6, 'numbering goes on past the highest saved id');
+});
+
+test('a re-login clears a refusal so a refusal of the new credential is reported', () => {
+  const log = new SignalLog(undefined);
+  log.refused('claude', account('a'), 401); log.relogged(account('a')); log.refused('claude', account('a'), 401);
+  assert.equal(log.after(0).events.filter((e) => e.kind === 'refresh.refused').length, 2);
 });

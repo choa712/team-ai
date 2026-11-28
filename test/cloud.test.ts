@@ -5,7 +5,7 @@ import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { cloudStatus, linkCloud, loadCloud, reportCloud, runCloudLoop, unlinkCloud } from '../src/cloud.js';
+import { cloudStatus, linkCloud, loadCloud, nextReportIn, reportCloud, runCloudLoop, unlinkCloud, type ReportSummary } from '../src/cloud.js';
 import { cloudAccountId, cloudOrigin, eventProblem, parseRegistration } from '../src/cloud-protocol.js';
 import { defaultConfig, paths } from '../src/storage.js';
 import { buildUsageReport } from '../src/usage.js';
@@ -423,4 +423,76 @@ test('a damaged enrollment file is reported without quoting it', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamai-cloud-bad-')); process.env.TEAMAI_HOME = dir;
   await writeFile(join(dir, 'cloud.json'), '{"version":1,"privateKey":"MC4CAQAwBQYDK2VwBCIEIDONOTQUOTEME');
   await assert.rejects(loadCloud(), (error: Error) => !error.message.includes('DONOTQUOTEME') && /does not parse/.test(error.message));
+});
+
+test('a relay that is there but does not answer gets failed; one that is not running needs nothing', async () => {
+  for (const [relay, expected] of [[true, 'failed'], [false, 'done']] as const) {
+    const w = await world({ relay });
+    try {
+      w.relay.sync = 'reset';
+      w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'account.disable', provider: 'codex', accountId: cloudAccountId('codex', CAROL.id), expiresAt: inSeconds(600) })];
+      await reportCloud();
+      assert.deepEqual((await loadCloud())!.results.map((r) => r.result), [expected], relay ? 'the relay may still route on the old flag' : 'the relay starts from config.json');
+    } finally { await done(w); }
+  }
+});
+
+test('a cleanup carried out but not finished (the process stopped) finishes when it comes again', async () => {
+  const w = await world();
+  try {
+    const id = commandId(); const expiresAt = inSeconds(3600);
+    const store = (await loadCloud())!;
+    store.commands.push({ id, at: new Date().toISOString(), kind: 'collector.unlink', result: 'done', reason: null });
+    await writeFile(paths().cloud, JSON.stringify(store));
+    w.cloud.commands = [w.cloud.signUnlink(id, expiresAt)];
+    assert.equal((await reportCloud()).outcome, 'unlinked');
+    assert.equal(await loadCloud(), null);
+  } finally { await done(w); }
+});
+
+test('a report number saved while the clock ran ahead does not keep every report too far ahead', async () => {
+  const w = await world();
+  try {
+    const store = (await loadCloud())!; store.reportSeq = Date.now() + 10 * 3_600_000;
+    await writeFile(paths().cloud, JSON.stringify(store));
+    await reportCloud();
+    assert.ok(w.cloud.reports[0]!.body.seq <= Date.now() + 61_000);
+  } finally { await done(w); }
+});
+
+test('scheduling: seconds after a command, back-off on failure, Retry-After within 15 minutes, daily only after an hour of 410s', () => {
+  const base: ReportSummary = { outcome: 'sent', accounts: 1, events: 0, results: 0, executed: 0, live: true, digest: '' };
+  const now = Date.now();
+  assert.deepEqual(nextReportIn(base, 3, now), { delayMs: 60_000, failures: 0 });
+  assert.equal(nextReportIn({ ...base, executed: 1 }, 0, now).delayMs, 2_000);
+  assert.deepEqual(nextReportIn({ ...base, outcome: 'unverified' }, 0, now), { delayMs: 60_000, failures: 1 });
+  assert.equal(nextReportIn({ ...base, outcome: 'unverified' }, 2, now).delayMs, 240_000);
+  assert.equal(nextReportIn({ ...base, outcome: 'failed' }, 10, now).delayMs, 15 * 60_000);
+  assert.equal(nextReportIn(null, 0, now).delayMs, 60_000);
+  assert.equal(nextReportIn({ ...base, outcome: 'busy', retryAfterMs: 15 * 60_000 }, 0, now).delayMs, 15 * 60_000);
+  assert.equal(nextReportIn({ ...base, outcome: 'gone', goneSince: new Date(now - 60_000).toISOString() }, 0, now).delayMs, 60_000, 'one 410 is not enough');
+  assert.equal(nextReportIn({ ...base, outcome: 'gone', goneSince: new Date(now - 2 * 3_600_000).toISOString() }, 5, now).delayMs, 24 * 3_600_000);
+});
+
+test('an unsigned Retry-After of a day is honoured for 15 minutes at most', async () => {
+  const w = await world();
+  try {
+    w.cloud.answers.push(() => ({ status: 503, signature: 'none', headers: { 'retry-after': '86400' }, body: { error: 'unavailable' } }));
+    const sent = await reportCloud();
+    assert.equal(sent.outcome, 'busy'); assert.equal(sent.retryAfterMs, 15 * 60_000);
+  } finally { await done(w); }
+});
+
+test('stopping the loop does not wait out a slow server', async () => {
+  const w = await world();
+  try {
+    w.cloud.answers.push(() => ({ status: 200, delayMs: 20_000, body: {} }));
+    const controller = new AbortController();
+    const loop = runCloudLoop({ signal: controller.signal, log: () => {} });
+    const deadline = Date.now() + 5_000;
+    while (w.cloud.reports.length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    const stoppedAt = Date.now(); controller.abort(); await loop;
+    assert.ok(Date.now() - stoppedAt < 3_000, 'the report in flight is cut');
+    assert.equal((await loadCloud())!.last?.outcome, 'unreachable', 'and nothing was taken from the cut answer');
+  } finally { await done(w); }
 });

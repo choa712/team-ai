@@ -453,7 +453,8 @@ export class AccountPool {
     // A re-login can replace the credential while this runs; that newer one
     // stays, rather than being overwritten by a result for the old one.
     const started = account.credential;
-    const promise = this.provider.refresh(started).then((next) => { this.signals?.recovered(this.provider.id, account); if (account.credential === started) { account.credential = next; if (account.errorKind !== 'blocked') AccountPool.clearError(account); } }).finally(() => this.refreshes.delete(account.id));
+    // The renewed credential is kept first: the refresh token it replaced is spent, so nothing may stand between the two.
+    const promise = this.provider.refresh(started).then((next) => { if (account.credential === started) { account.credential = next; if (account.errorKind !== 'blocked') AccountPool.clearError(account); } try { this.signals?.recovered(this.provider.id, account); } catch { /* an event is never worth a credential */ } }).finally(() => this.refreshes.delete(account.id));
     this.refreshes.set(account.id, promise);
     return promise;
   }
@@ -781,7 +782,7 @@ export class AccountPool {
       const fresh = latest[account.credentialId];
       if (!fresh || fresh.expiresAt === null || fresh.accessToken === account.credential.accessToken) continue;
       if (account.credential.expiresAt !== null && fresh.expiresAt <= account.credential.expiresAt) continue;
-      account.credential = fresh; AccountPool.clearError(account); adopted++;
+      account.credential = fresh; AccountPool.clearError(account); this.signals?.relogged(account); adopted++;
     }
     return adopted;
   }

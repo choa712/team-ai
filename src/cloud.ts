@@ -115,10 +115,27 @@ async function packageVersion(): Promise<string> {
 const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
 const deviceFingerprint = (store: CloudStore): string => fingerprintOf(Buffer.from(store.publicKey, 'base64url'));
 
-async function post(url: string, headers: Record<string, string>, body: string): Promise<{ status: number; bytes: Buffer; header: (name: string) => string | null }> {
+// A deadline that also ends when the loop is asked to stop, so a stopping
+// supervisor does not wait out a slow server (AbortSignal.any is Node 20.3+).
+const deadline = (ms: number, signal?: AbortSignal): AbortSignal => (signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
+
+// Answers are read up to a bound: a real one is a few kilobytes.
+async function readCapped(response: Response, max: number): Promise<Buffer> {
+  const reader = response.body?.getReader(); if (!reader) return Buffer.alloc(0);
+  const parts: Buffer[] = []; let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    size += value.length;
+    if (size > max) { await reader.cancel().catch(() => {}); throw new Error('answer too large'); }
+    parts.push(Buffer.from(value));
+  }
+  return Buffer.concat(parts);
+}
+
+async function post(url: string, headers: Record<string, string>, body: string, signal?: AbortSignal): Promise<{ status: number; bytes: Buffer; header: (name: string) => string | null }> {
   // No redirects: a signed body is for this server alone.
-  const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error', signal: deadline(REQUEST_TIMEOUT_MS, signal) });
+  const bytes = await readCapped(response, 1024 * 1024);
   return { status: response.status, bytes, header: (name) => response.headers.get(name) };
 }
 
@@ -186,23 +203,33 @@ interface RelayView {
 
 const controlBase = (config: TeamAIConfig): string => `http://${config.proxy.host}:${config.proxy.controlPort ?? config.proxy.claudePort + 100}`;
 
-async function relayCall(config: TeamAIConfig, path: string, init: { method?: string; timeoutMs?: number } = {}): Promise<{ status: number; json: Record<string, unknown> | null } | null> {
-  try {
-    const response = await fetch(`${controlBase(config)}${path}`, { method: init.method ?? 'GET', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(init.timeoutMs ?? 5_000) });
-    return { status: response.status, json: parseJson(Buffer.from(await response.arrayBuffer())) };
-  } catch { return null; }
+// An answer, or why there was none: `down` when nothing listens on the port
+// (the relay is not running), not when it did not answer in time.
+type RelayAnswer = { status: number; json: Record<string, unknown> | null } | { down: boolean };
+const answered = (answer: RelayAnswer): answer is { status: number; json: Record<string, unknown> | null } => 'status' in answer;
+function refusedConnection(error: unknown): boolean {
+  const cause = (error as { cause?: { code?: unknown; errors?: Array<{ code?: unknown }> } } | null)?.cause;
+  const codes = cause?.errors?.length ? cause.errors.map((e) => e?.code) : [cause?.code];
+  return codes.length > 0 && codes.every((code) => code === 'ECONNREFUSED');
 }
 
-async function readRelay(config: TeamAIConfig, cursor: number): Promise<RelayView> {
-  const health = await relayCall(config, '/health', { timeoutMs: 2_000 });
-  const running = health !== null && (health.status === 200 || health.status === 503) && health.json?.status !== undefined;
-  const healthy = running && health!.status === 200;
+async function relayCall(config: TeamAIConfig, path: string, init: { method?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<RelayAnswer> {
+  try {
+    const response = await fetch(`${controlBase(config)}${path}`, { method: init.method ?? 'GET', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: deadline(init.timeoutMs ?? 5_000, init.signal) });
+    return { status: response.status, json: parseJson(await readCapped(response, 8 * 1024 * 1024)) };
+  } catch (error) { return { down: refusedConnection(error) }; }
+}
+
+async function readRelay(config: TeamAIConfig, cursor: number, signal?: AbortSignal): Promise<RelayView> {
+  const health = await relayCall(config, '/health', { timeoutMs: 2_000, signal });
+  const running = answered(health) && (health.status === 200 || health.status === 503) && health.json?.status !== undefined;
+  const healthy = running && answered(health) && health.status === 200;
   let report: UsageReport | null = null; let signals: RelayView['signals'] = null;
   if (running) {
-    const usage = await relayCall(config, '/usage?redact=partial');
-    if (usage?.status === 200 && usage.json?.providers && typeof usage.json.providers === 'object') report = usage.json as unknown as UsageReport;
-    const events = await relayCall(config, `/events?after=${cursor}`);
-    if (events?.status === 200 && Number.isSafeInteger(events.json?.next) && Array.isArray(events.json?.events)) signals = { next: events.json!.next as number, events: events.json!.events as Signal[] };
+    const usage = await relayCall(config, '/usage?redact=partial', { signal });
+    if (answered(usage) && usage.status === 200 && usage.json?.providers && typeof usage.json.providers === 'object') report = usage.json as unknown as UsageReport;
+    const events = await relayCall(config, `/events?after=${cursor}`, { signal });
+    if (answered(events) && events.status === 200 && Number.isSafeInteger(events.json?.next) && Array.isArray(events.json?.events)) signals = { next: events.json!.next as number, events: events.json!.events as Signal[] };
   }
   // An older relay (404) or none at all: the same report from the files, as `teamai usage` does.
   const live = report !== null;
@@ -237,7 +264,8 @@ function ingest(store: CloudStore, view: RelayView, now: number): void {
     cursor = signal.id;
     // The cloud takes Claude and Codex accounts only.
     if (!CLOUD_PROVIDERS.includes(signal.provider as CloudProvider) || typeof signal.account !== 'string' || !SIGNAL_KINDS.has(signal.kind)) continue;
-    const at = typeof signal.at === 'string' ? signal.at : iso(Number(signal.at));
+    // A time that does not parse is set aside below (eventProblem), never thrown on: that would stop every cycle.
+    const at = typeof signal.at === 'string' ? signal.at : Number.isFinite(new Date(Number(signal.at)).getTime()) ? iso(Number(signal.at)) : 'invalid';
     const detail = signal.detail && typeof signal.detail === 'object' && Object.keys(signal.detail).length ? { ...signal.detail } : undefined;
     const event: CloudEvent = { seq: nextEventSeq(store, now), at, kind: signal.kind, provider: signal.provider as CloudProvider, accountId: cloudAccountId(signal.provider as CloudProvider, signal.account), ...(detail ? { detail } : {}) };
     if (eventProblem(event)) refused.push(event); else store.events.push(event);
@@ -273,7 +301,11 @@ function reportWindows(raw: unknown): Record<string, { usage: number | null; res
 interface BuiltReport { text: string; seq: number; carried: CloudEvent[]; accounts: number }
 
 function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, version: string, now: number, maxEvents = MAX_EVENTS_PER_REPORT): BuiltReport {
-  const seq = Math.max(store.reportSeq + 1, now);
+  // A number saved while the clock ran ahead would keep every report "too far
+  // ahead" (400) until real time caught up; one more than a minute ahead of now
+  // is taken as now. The server ignores a number it has seen (rule 2), so this
+  // can cost a stale answer, never a wrong state.
+  const seq = Math.max(Math.min(store.reportSeq, now + 60_000) + 1, now);
   const local = new Map(config.accounts.map((account) => [`${account.provider}\n${account.id}`, account]));
   const providers: Record<string, unknown> = {}; const tokens: Fields[] = []; let accounts = 0;
   for (const provider of CLOUD_PROVIDERS) {
@@ -326,74 +358,84 @@ const findAccount = (config: TeamAIConfig, provider: CloudProvider, cloudId: str
 // and answers with what the pools hold, which is checked. A relay older than
 // /sync gets /probe, its re-measure (`R`), which syncs first. No relay: the
 // next start reads config.json, so the change already holds.
-async function relayTakes(config: TeamAIConfig, provider: ProviderId, id: string, enabled: boolean): Promise<boolean> {
-  const sync = await relayCall(config, '/sync', { method: 'POST' });
-  if (sync === null) return true;
+async function relayTakes(config: TeamAIConfig, provider: ProviderId, id: string, enabled: boolean, signal?: AbortSignal): Promise<boolean> {
+  const sync = await relayCall(config, '/sync', { method: 'POST', signal });
+  // Nothing listening: the relay starts from config.json. A relay that did not
+  // answer may still route on the old flag, so that is not taken as done.
+  if (!answered(sync)) return sync.down;
   if (sync.status === 200) {
     const pools = field(sync.json, 'accounts'); if (!Array.isArray(pools)) return false;
     const held = pools.find((a) => field(a, 'provider') === provider && field(a, 'id') === id);
     // An account the pools do not hold (no credential) serves nothing: off already, and it cannot be turned on.
     return held ? field(held, 'enabled') === enabled : !enabled;
   }
-  if (sync.status === 404) { const probe = await relayCall(config, '/probe', { timeoutMs: 5_000 }); return probe === null || probe.status === 200; }
+  // /probe answers once its re-measure is done, up to about 90 seconds (the TUI waits as long); it syncs first.
+  if (sync.status === 404) { const probe = await relayCall(config, '/probe', { timeoutMs: 95_000, signal }); return answered(probe) ? probe.status === 200 : probe.down; }
   return false;
 }
 
 // Flip `enabled` exactly as `teamai disable/enable` does, then have the relay take it.
-async function setEnabled(provider: ProviderId, id: string, enabled: boolean): Promise<boolean> {
+async function setEnabled(provider: ProviderId, id: string, enabled: boolean, signal?: AbortSignal): Promise<boolean> {
   const config = await loadConfig();
   const account = config.accounts.find((a) => a.provider === provider && a.id === id);
   if (!account) return false;
   account.enabled = enabled; await saveConfig(config);
-  return relayTakes(config, provider, id, enabled);
+  return relayTakes(config, provider, id, enabled, signal);
 }
 
 interface CommandsOutcome { executed: number; unlinkId: string | null }
 
-async function runCommands(store: CloudStore, raw: unknown[], now: number): Promise<CommandsOutcome> {
+async function runCommands(store: CloudStore, raw: unknown[], now: number, signal?: AbortSignal): Promise<CommandsOutcome> {
   const outcome: CommandsOutcome = { executed: 0, unlinkId: null };
   const context = { origin: store.origin, collectorId: store.collectorId!, serverKey: serverKeyFromSpki(store.serverPublicKey)!.key, serverFingerprint: store.serverFingerprint!, now };
   const record = (entry: Omit<CommandRecord, 'at'>): void => {
     store.commands = [...store.commands, { ...entry, at: iso(now) }].slice(-COMMANDS_KEPT);
     store.results.push({ id: entry.id, result: entry.result, reason: entry.reason });
   };
-  for (const item of raw) {
+  const handle = async (item: unknown): Promise<void> => {
     const id = field(item, 'id');
     // A command sent again before its result was acknowledged gets the same answer; nothing runs twice (5.3 step 5).
     const seen = typeof id === 'string' ? store.commands.find((c) => c.id === id) : undefined;
-    if (seen) { if (!store.results.some((r) => r.id === seen.id)) store.results.push({ id: seen.id, result: seen.result, reason: seen.reason }); continue; }
+    if (seen) {
+      if (!store.results.some((r) => r.id === seen.id)) store.results.push({ id: seen.id, result: seen.result, reason: seen.reason });
+      // A cleanup that was carried out but whose key deletion did not finish (the process stopped) finishes now.
+      if (seen.kind === 'collector.unlink' && seen.result === 'done') outcome.unlinkId = seen.id;
+      return;
+    }
     const checked = checkCommand(item, context);
     const kind = String(field(item, 'kind') ?? '').slice(0, 40);
     // A command without a usable id cannot be answered: the report would be refused whole.
     const named = field(item, 'provider');
-    if ('reason' in checked) { if (checked.id) record({ id: checked.id, kind, ...(CLOUD_PROVIDERS.includes(named as CloudProvider) ? { provider: named as CloudProvider } : {}), result: 'rejected', reason: checked.reason }); continue; }
+    if ('reason' in checked) { if (checked.id) record({ id: checked.id, kind, ...(CLOUD_PROVIDERS.includes(named as CloudProvider) ? { provider: named as CloudProvider } : {}), result: 'rejected', reason: checked.reason }); return; }
     const command = checked.command;
     if (command.kind === 'collector.unlink') {
-      if (checked.expired) { record({ id: command.id, kind: command.kind, result: 'rejected', reason: 'expired' }); continue; }
-      record({ id: command.id, kind: command.kind, result: 'done', reason: null }); outcome.unlinkId = command.id; continue;
+      if (checked.expired) { record({ id: command.id, kind: command.kind, result: 'rejected', reason: 'expired' }); return; }
+      record({ id: command.id, kind: command.kind, result: 'done', reason: null }); outcome.unlinkId = command.id; return;
     }
     const config = await loadConfig();
     const account = findAccount(config, command.provider, command.accountId);
     const label = account ? maskLabel(account.label, 'partial', 0) : undefined;
     const base = { id: command.id, kind: command.kind, provider: command.provider, ...(label ? { account: label } : {}) };
-    if (!account) { record({ ...base, result: 'rejected', reason: 'unknown_account' }); continue; }
-    if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); continue; }
+    if (!account) { record({ ...base, result: 'rejected', reason: 'unknown_account' }); return; }
+    if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); return; }
     const seqKey = `${command.provider}:${command.accountId}`;
-    if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); continue; }
+    if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }
     // The number is on disk before anything is done or answered, so a late older command cannot undo this one (5.3 step 6).
     store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
     let applied = false;
-    try { applied = await setEnabled(account.provider, account.id, command.kind === 'account.enable'); } catch { applied = false; }
+    try { applied = await setEnabled(account.provider, account.id, command.kind === 'account.enable', signal); } catch { applied = false; }
     record({ ...base, result: applied ? 'done' : 'failed', reason: applied ? null : 'local_error' });
     outcome.executed++;
-  }
+  };
+  // Each result is on disk before the next command runs: one applied and then lost would be answered stale when it comes again.
+  for (const item of raw) { await handle(item); await saveCloud(store); }
   return outcome;
 }
 
 // ---------------------------------------------------------------------------
 // One report
 
-export interface ReportSummary { outcome: ReportOutcome; status?: number; retryAfterMs?: number; accounts: number; events: number; results: number; executed: number; live: boolean; digest: string }
+export interface ReportSummary { outcome: ReportOutcome; status?: number; retryAfterMs?: number; goneSince?: string; accounts: number; events: number; results: number; executed: number; live: boolean; digest: string }
 
 // What changes the report in a way worth sending at once (the loop's "right
 // after a state change"): which accounts there are, on or off, usable, in
@@ -403,21 +445,23 @@ function digestOf(view: RelayView): string {
   return `${rows.join(';')}#${view.signals?.next ?? '-'}`;
 }
 
-export async function relayDigest(): Promise<string> {
+export async function relayDigest(signal?: AbortSignal): Promise<string> {
   const config = await loadConfig(); const store = await loadCloud();
-  return digestOf(await readRelay(config, store?.eventCursor ?? 0));
+  return digestOf(await readRelay(config, store?.eventCursor ?? 0, signal));
 }
 
-async function sendReport(store: CloudStore, built: BuiltReport, now: number): Promise<Awaited<ReturnType<typeof post>> | null> {
+async function sendReport(store: CloudStore, built: BuiltReport, now: number, signal?: AbortSignal): Promise<Awaited<ReturnType<typeof post>> | null> {
   const timestamp = Math.floor(now / 1000);
   const signature = signWithDeviceKey(store.privateKey, requestSigningText(store.origin, store.collectorId!, timestamp, sha256Hex(built.text)));
   try {
-    return await post(`${store.origin}/api/v1/collectors/${store.collectorId}/reports`, { 'content-type': 'application/json', 'teamai-collector': store.collectorId!, 'teamai-timestamp': String(timestamp), 'teamai-signature': `ed25519=${signature}` }, built.text);
+    return await post(`${store.origin}/api/v1/collectors/${store.collectorId}/reports`, { 'content-type': 'application/json', 'teamai-collector': store.collectorId!, 'teamai-timestamp': String(timestamp), 'teamai-signature': `ed25519=${signature}` }, built.text, signal);
   } catch { return null; }
 }
 
+// Honoured up to the loop's longest back-off (15 minutes): the header comes
+// with an unsigned answer, and a day-long one would hold back every block.
 function retryAfter(header: string | null): number | undefined {
-  const seconds = Number(header); return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 86_400) * 1000 : undefined;
+  const seconds = Number(header); return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, 15 * 60_000) : undefined;
 }
 
 // After a signed answer (D-014, D-344): delete the events this report carried
@@ -431,13 +475,13 @@ function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number,
   for (const event of again) store.events.push({ ...event, seq: nextEventSeq(store, now) });
 }
 
-export async function reportCloud(): Promise<ReportSummary> {
+export async function reportCloud(options: { signal?: AbortSignal } = {}): Promise<ReportSummary> {
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
     if (!store?.collectorId || !store.serverPublicKey || !store.serverFingerprint) throw new Error('This device is not linked. Run "teamai cloud link <enrollment string> --url <server>" first.');
     const serverKey = serverKeyFromSpki(store.serverPublicKey); if (!serverKey) throw new Error(`${paths().cloud} holds no usable server key`);
     const config = await loadConfig(); const now = Date.now();
-    const view = await readRelay(config, store.eventCursor);
+    const view = await readRelay(config, store.eventCursor, options.signal);
     ingest(store, view, now);
     const built = buildReport(store, view, config, await packageVersion(), now);
     // A new number for every send, resends included (plan 13 rule 2), on disk before it goes out.
@@ -448,10 +492,10 @@ export async function reportCloud(): Promise<ReportSummary> {
       if (outcome !== 'gone') delete store.gone;
       await saveCloud(store); return { ...summary, outcome, ...(status !== undefined ? { status } : {}) };
     };
-    const reply = await sendReport(store, built, now);
+    const reply = await sendReport(store, built, now, options.signal);
     if (!reply) return finish('unreachable');
     // An unsigned 410: the server says the device is unlinked. Nothing is deleted on its word alone (4.7).
-    if (reply.status === 410) { store.gone ??= iso(now); return finish('gone', 410); }
+    if (reply.status === 410) { store.gone ??= iso(now); summary.goneSince = store.gone; return finish('gone', 410); }
     if (reply.status !== 200 && reply.status !== 422) {
       summary.retryAfterMs = retryAfter(reply.header('retry-after'));
       return finish(reply.status === 401 ? 'refused' : reply.status === 429 || reply.status === 503 ? 'busy' : 'failed', reply.status);
@@ -475,15 +519,16 @@ export async function reportCloud(): Promise<ReportSummary> {
     store.results = store.results.filter((r) => !acked.has(r.id));
     settleEvents(store, built.carried, ackedTo, renumber, now);
     if (answer.seqAccepted === false) { store.staleSeqs = (store.staleSeqs ?? 0) + 1; return finish('stale-seq', 200); }
-    const commands = await runCommands(store, Array.isArray(answer.commands) ? answer.commands : [], now);
+    const commands = await runCommands(store, Array.isArray(answer.commands) ? answer.commands : [], now, options.signal);
     summary.executed = commands.executed;
     if (commands.unlinkId) {
       // The result goes out in one more signed report, then the key is deleted whatever comes back, and reporting stops (4.7).
-      await saveCloud(store);
-      const final = buildReport(store, view, config, await packageVersion(), Date.now());
-      store.reportSeq = final.seq; await saveCloud(store);
-      await sendReport(store, final, Date.now());
-      await removeCloud();
+      try {
+        await saveCloud(store);
+        const final = buildReport(store, view, config, await packageVersion(), Date.now());
+        store.reportSeq = final.seq; await saveCloud(store);
+        await sendReport(store, final, Date.now(), options.signal);
+      } finally { await removeCloud(); }
       return { ...summary, outcome: 'unlinked', status: 200 };
     }
     return finish('sent', 200);
@@ -536,6 +581,21 @@ const PERIOD_MS = 60_000;
 const SOON_MS = 2_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const GONE_MS = 24 * 60 * 60_000;
+// One unsigned 410 proves nothing; only an hour of them slows reporting to once a day (4.7).
+const GONE_AFTER_MS = 60 * 60_000;
+
+// When the next report goes, after one that ended this way. A command just
+// carried out, or events just set aside, go out in seconds; a refusal or an
+// answer that does not verify doubles the wait (from a minute to 15); the
+// daily pace is only for an hour of 410s.
+export function nextReportIn(summary: ReportSummary | null, failures: number, sentAt: number): { delayMs: number; failures: number } {
+  const outcome = summary?.outcome ?? 'failed';
+  const ok = outcome === 'sent' || outcome === 'stale-seq' || outcome === 'events-set-aside' || outcome === 'state-refused';
+  if (ok) return { delayMs: summary!.executed > 0 || outcome === 'events-set-aside' ? SOON_MS : PERIOD_MS, failures: 0 };
+  const count = failures + 1;
+  if (outcome === 'gone' && summary?.goneSince !== undefined && sentAt - Date.parse(summary.goneSince) >= GONE_AFTER_MS) return { delayMs: GONE_MS, failures: count };
+  return { delayMs: Math.max(Math.min(PERIOD_MS * 2 ** (count - 1), MAX_BACKOFF_MS), summary?.retryAfterMs ?? 0), failures: count };
+}
 
 // Every minute, and once more right after a state change. A failed or
 // unverified answer stretches the interval (5.2), up to 15 minutes; the
@@ -551,21 +611,18 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
     if (!store?.collectorId) { if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; } await pause(PERIOD_MS); continue; }
     const now = Date.now();
     let due = now >= nextAt;
-    if (!due && failures === 0 && now - lastSent >= TICK_MS) { try { due = (await relayDigest()) !== lastDigest; } catch { /* the relay read failed: wait for the minute */ } }
+    if (!due && failures === 0 && now - lastSent >= TICK_MS) { try { due = (await relayDigest(options.signal)) !== lastDigest; } catch { /* the relay read failed: wait for the minute */ } }
     if (due) {
       let summary: ReportSummary | null = null;
-      try { summary = await reportCloud(); } catch (error) { log(`report not sent: ${(error as Error).message}`); }
+      try { summary = await reportCloud({ signal: options.signal }); } catch (error) { log(`report not sent: ${(error as Error).message}`); }
       lastSent = Date.now();
       const outcome = summary?.outcome ?? 'failed';
       if (summary) lastDigest = summary.digest;
       if (outcome !== lastOutcome) log(`report ${outcome}${summary?.status ? ` (HTTP ${summary.status})` : ''}`);
       lastOutcome = outcome;
       if (outcome === 'unlinked') { log('the server unlinked this device; its key was deleted'); if (!options.idleWhenUnlinked) return; nextAt = 0; continue; }
-      const ok = outcome === 'sent' || outcome === 'stale-seq' || outcome === 'events-set-aside' || outcome === 'state-refused';
-      failures = ok ? 0 : failures + 1;
-      const backoff = Math.min(PERIOD_MS * 2 ** Math.max(0, failures - 1), MAX_BACKOFF_MS);
-      const pending = summary && (summary.executed > 0 || outcome === 'events-set-aside');
-      nextAt = lastSent + (outcome === 'gone' ? GONE_MS : ok ? (pending ? SOON_MS : PERIOD_MS) : Math.max(backoff, summary?.retryAfterMs ?? 0));
+      const next = nextReportIn(summary, failures, lastSent);
+      failures = next.failures; nextAt = lastSent + next.delayMs;
     }
     await pause(Math.max(250, Math.min(TICK_MS, nextAt - Date.now())));
   }

@@ -22,7 +22,7 @@ export function serverKeyPair(): ServerKeyPair {
 }
 export const es256 = (key: KeyObject, text: string): string => sign('sha256', Buffer.from(text, 'utf8'), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url');
 
-export type Answer = { status: number; body: unknown; signature?: 'good' | 'none' | 'other-key' | 'wrong-status' };
+export type Answer = { status: number; body: unknown; signature?: 'good' | 'none' | 'other-key' | 'wrong-status'; delayMs?: number; headers?: Record<string, string> };
 export interface ReceivedReport { text: string; body: Record<string, unknown> & { seq: number; events: Array<{ seq: number; kind: string; provider?: string; accountId?: string; detail?: Record<string, unknown> }>; commandResults: Array<{ id: string; result: string; reason: string | null }> } }
 
 export interface FakeCloud {
@@ -76,8 +76,10 @@ export async function fakeCloud(): Promise<FakeCloud> {
       const report: ReceivedReport = { text: raw.toString('utf8'), body: JSON.parse(raw.toString('utf8')) };
       fake.reports.push(report);
       const answer = fake.answers.shift()?.(report) ?? defaultAnswer(report);
+      if (answer.delayMs) await new Promise((resolve) => setTimeout(resolve, answer.delayMs));
+      if (res.destroyed) return;
       const answerText = JSON.stringify(answer.body);
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const headers: Record<string, string> = { 'content-type': 'application/json', ...(answer.headers ?? {}) };
       const mode = answer.signature ?? 'good';
       if (mode !== 'none') {
         const signingKey = mode === 'other-key' ? serverKeyPair().privateKey : key.privateKey;
@@ -117,8 +119,9 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // The relay's control port as the collector sees it. `usage` null answers 404,
 // like a relay older than GET /usage; `events` null answers 404 too. /sync
 // re-reads config.json the way the relay does and answers with its accounts.
-// sync 'stale' answers with every account still on, as a relay that did not take the change.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 404; calls: string[]; close(): Promise<void> }
+// sync 'stale' answers with every account still on, as a relay that did not take the change;
+// 'reset' drops the connection, as a relay that is there but does not answer.
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; calls: string[]; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
   const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
@@ -132,6 +135,7 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
     if (url.pathname === '/events') { if (!relay.events) return json(404, {}); const after = Number(url.searchParams.get('after')); return json(200, { next: relay.events.next, events: relay.events.events.filter((e) => (e as { id: number }).id > after) }); }
     if (url.pathname === '/sync' && req.method === 'POST') {
       if (relay.sync === 404) return json(404, {});
+      if (relay.sync === 'reset') { req.socket.destroy(); return; }
       const config = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { accounts: Array<{ provider: string; id: string; enabled: boolean }> };
       return json(200, { added: 0, removed: 0, accounts: config.accounts.map((a) => ({ provider: a.provider, id: a.id, enabled: relay.sync === 'stale' ? true : a.enabled })) });
     }
