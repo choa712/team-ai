@@ -105,7 +105,16 @@ teamai disable <claude|codex> <account>
 teamai priority <claude|codex> <account> <rank|auto>
 teamai fable-only claude <account> on|off   # Fable first; no other model while its Fable window has budget
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png; no TTY needed
+teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud is told; not a routing input
+teamai cloud link <enrollment string> --url <https origin>   # enroll with TeamAI Cloud (http only for loopback)
+teamai cloud push|status|unlink|run       # one report / state / delete key here / report every minute
 ```
+
+`teamai cloud link` needs a one-time enrollment string an administrator issues
+on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
+deletes the device key and cannot be undone (re-enrolling needs a new code):
+run it only when the user asks. `teamai supervise` also reports when the device
+is linked. The collector never reads `credentials.json`; do not change that.
 
 `<account>` is the account's label (usually the email) or its id, exactly as
 `teamai accounts` prints it.
@@ -172,7 +181,10 @@ before speculating; a port conflict is the common cause.
 | `src/storage.ts` | Config/state persistence, paths |
 | `src/auth.ts` | Login and credential import |
 | `src/codex-app.ts` | Reversible Codex App config binding |
-| `src/supervisor.ts` | Health-based relay process supervision |
+| `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
+| `src/cloud.ts` | `teamai cloud`: enrollment store (`cloud.json`), the report, signed answers, commands, the loop |
+| `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules |
+| `src/signals.ts` | Typed account events the relay records for TeamAI Cloud (`GET /events`) |
 | `test/` | `node --test` suites |
 
 ## Before you commit

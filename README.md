@@ -25,6 +25,7 @@ This is a fork of [soulduse/team-ai](https://github.com/soulduse/team-ai). It tr
 - **Launchers work on Windows.** npm's Windows shims start every command as `node <file>`, so with all launchers pointing at `cli.js`, `tax`, `taic`, `tai` and `tag` ran as plain `teamai`. Each launcher now has an entry file of its own (`src/bin/`). Upstream has the same defect for `tac`.
 - **One-command install on Windows and a safer one on macOS.** `scripts\install.cmd` (see Install), a user bin fallback when `npm link` is refused, a `~/.zshrc` created when a new Mac has none, and a warning when the relay port is already taken.
 - **No TeamClaude Cloud.** The fork used to share Claude accounts through TeamClaude Cloud; that service has ended and the feature is gone. Accounts are logged in on each machine.
+- **TeamAI Cloud reporting (phase 1).** `teamai cloud link|push|status|unlink|run` enrolls the install with a TeamAI Cloud server and reports its accounts' state and typed events, signed with a device key; no token ever leaves the machine. See [TeamAI Cloud](#teamai-cloud-teamai-cloud).
 - **Activity log on disk.** Every relay event is appended to `~/.config/teamai/events.log` (rotated at 8 MB, one previous file kept as `.1`), in addition to the 200-entry ring the dashboard shows — which is only minutes deep under a busy fleet.
 
 ## Requirements
@@ -205,6 +206,8 @@ teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json --dry-
 teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json
 ```
 
+`--private` on `login` or `import` marks the account as your own for [TeamAI Cloud](#teamai-cloud-teamai-cloud); `teamai ownership <provider> <account> personal|company` changes it later. It does not change routing.
+
 Recent Claude Code versions may store credentials in the macOS Keychain rather than `~/.claude/.credentials.json`; use `teamai login` in that case. `import` never modifies the original TeamClaude, Claude Code, or Codex files. TeamAI uses a persistent isolated Codex home for relayed sessions, so the user's original `~/.codex` remains untouched.
 
 **Grok.** `teamai login grok` runs `grok login` in a throwaway `GROK_HOME`, so each account gets a sign-in of its own and your `~/.grok` session is neither replaced nor shared. Only xAI's own sign-in (`auth.x.ai`) can be pooled; an API key or a company SSO login cannot. `teamai import grok` reads `~/.grok/auth.json` without modifying it, but the imported account then shares one refresh token with your own `grok`: whichever refreshes first can sign the other out, so prefer `login` for an account you also use directly. A relayed session (`tag`) runs in `$TEAMAI_HOME/grok-home` with the relay's client token as its API key — your `config.toml` is copied in and `skills`, `installed-plugins` and `hooks` are linked, but no sign-in is — so every model request reaches the relay, which sends it on with a pooled account. Grok's weekly limit is read from the same endpoint its `/usage` screen uses, which spends no quota.
@@ -229,6 +232,9 @@ teamai priority claude user@example.com 1      # or: auto
 teamai fable-only claude user@example.com on  # or: off
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png, no TTY needed
 teamai usage [--json] [--redact partial|full|none]       # quota per account and window, as a table or JSON
+teamai ownership codex user@example.com personal          # or: company; what TeamAI Cloud is told
+teamai cloud link <enrollment string> --url https://teamai.example.com
+teamai cloud push|status|unlink|run                        # see "TeamAI Cloud"
 ```
 
 `codex-app bind` changes only the top-level `model_provider` and appends a
@@ -415,6 +421,65 @@ accounts whose `errorKind` is `refused` so you know which ones need `teamai logi
 again (`unreachable` means the relay is retrying on its own; `blocked` means the
 organization refuses OAuth — check that account's billing). `measureError` names
 why the last usage read failed (`403`, `timeout`) and is `null` once a reading lands.
+`ownership` is `personal` or `company` (see `--private`), `loggedInAt` is the
+last sign-in or import (`null` when not recorded), and `tokenExpiresAt` is the
+access token's expiry. It is present only when the server answered, since only
+the relay reads credentials.
+
+## TeamAI Cloud (`teamai cloud`)
+
+A TeamAI Cloud server collects the state of every enrolled TeamAI install for a
+team's dashboard: which accounts each machine has, their usage windows, errors
+and token expiry times, and typed events (a refused refresh and its recovery, a
+403, a quota 429 by window, a subscription status change). Phase 1 sends state
+up and takes block and unblock commands down. **No token, refresh token or API
+key is ever sent**: the collector reads the relay only through its control port
+(`GET /usage`, `GET /events`, `POST /sync`) and never opens `credentials.json`,
+and the report format has no field a token could go in.
+
+```bash
+teamai cloud link <enrollment string> --url https://teamai.example.com
+teamai cloud push       # send one report now
+teamai cloud status     # link state, last report, device key fingerprint, commands received
+teamai cloud run        # report every minute in the foreground (teamai supervise does this too)
+teamai cloud unlink     # delete the enrollment and the device key on this machine
+```
+
+- **Enrolling.** An administrator issues a one-time enrollment string on the
+  dashboard (valid 15 minutes). `link` makes an Ed25519 device key, proves it
+  holds both the code and the key, and pins the server's command key only if
+  its fingerprint matches the one in the string. `status` prints the device key
+  fingerprint the dashboard shows next to the new device. `--url` must be
+  `https://`; plain `http://` is accepted only for `127.0.0.1`, `::1` or
+  `localhost`, so a server on the same computer can be tried first. Use the
+  server's public address (its dashboard origin): every signature names it.
+- **What a report holds.** Per Claude and Codex account: an id derived from the
+  provider and TeamAI's account key (the same account on two machines gets the
+  same id; two members of one Codex workspace get different ones), the masked
+  address, on/off, ownership, plan, usage windows (Codex's named by span, `5h`,
+  `7d`), error kind, cooldown and availability; token expiry and last sign-in
+  times; the typed events not yet acknowledged; and command results. Grok
+  accounts are not reported.
+- **Older relays.** With no relay running, or a relay older than `GET /usage`,
+  the report is built from `config.json` and `state.json` like `teamai usage`,
+  and token expiry and events are left out. A block on a relay older than
+  `POST /sync` is applied through its re-measure (`/probe`, the dashboard's `R`).
+- **Commands.** Only `account.disable` and `account.enable` (they flip `enabled`
+  exactly as `teamai disable/enable` do, then make the running relay take it)
+  and the server's cleanup after an administrator unlinks the device. Each must
+  carry a valid server signature for this device, be unexpired and newer than
+  the last one run for that account; anything else is refused and reported with
+  a fixed reason. Nothing else is ever run.
+- **Files.** `$TEAMAI_HOME/cloud.json` (mode `0600`) holds the device key, the
+  pinned server key, report and event numbers and the outbox. Events and results
+  are deleted only when a signed answer acknowledges them, so nothing is lost
+  while the server is down. `unlink` deletes the file; the dashboard keeps the
+  device until it is unlinked there.
+
+Not in phase 1: token delivery (`teamai cloud pull`, `teamai cloud relogin`),
+policy sync beyond carrying out a block or unblock, skipping disabled accounts
+in the refresh sweep, and keeping the device key in the macOS Keychain or
+Windows DPAPI (it is a `0600` file, like `credentials.json`).
 
 ## Configuration
 
@@ -430,7 +495,7 @@ Configuration and credentials live in `$TEAMAI_HOME`, falling back to
 | `proxy.claudePort` | `3456` | Claude relay port. |
 | `proxy.codexPort` | `3457` | Codex relay port. |
 | `proxy.grokPort` | `3458` | Grok relay port. Optional; an older config without it uses the default. |
-| `proxy.controlPort` | `3556` | Control channel the TUI and `teamai usage` talk to (`/probe`, `GET /usage`). |
+| `proxy.controlPort` | `3556` | Control channel the TUI, `teamai usage` and the TeamAI Cloud collector talk to (`/probe`, `GET /usage`, `GET /events`, `POST /sync`). |
 | `proxy.clientToken` | generated | Local token every relayed client must send. |
 | `switchThreshold` | `0.98` | Usage ratio above which an account stops being selected. |
 | `warmupIntervalMs` | `300000` | Background re-measure interval. `0` disables it. |

@@ -140,6 +140,8 @@ teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json --dry-
 teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json
 ```
 
+`login`이나 `import`에 `--private`를 붙이면 그 계정을 [TeamAI Cloud](#teamai-cloud-teamai-cloud)에 개인 소유로 알립니다. 나중에는 `teamai ownership <제공자> <계정> personal|company`로 바꿉니다. 라우팅에는 영향이 없습니다.
+
 최근 버전의 Claude Code는 자격증명을 `~/.claude/.credentials.json` 대신 macOS 키체인에 저장할 수 있습니다. 그 경우에는 `teamai login`을 쓰세요. `import`는 원본 TeamClaude·Claude Code·Codex 파일을 절대 수정하지 않습니다. TeamAI는 릴레이 세션용으로 격리된 Codex 홈을 따로 유지하므로 사용자의 원래 `~/.codex`는 그대로 남습니다.
 
 **Grok.** `teamai login grok`은 일회용 `GROK_HOME`에서 `grok login`을 실행하므로, 계정마다 별도의 로그인을 갖게 되고 사용자의 `~/.grok` 세션은 교체되지도 공유되지도 않습니다. 풀에 넣을 수 있는 것은 xAI 자체 로그인(`auth.x.ai`)뿐이며, API 키나 회사 SSO 로그인은 넣을 수 없습니다. `teamai import grok`은 `~/.grok/auth.json`을 수정하지 않고 읽지만, 가져온 계정은 사용자의 `grok`과 리프레시 토큰 하나를 공유하게 됩니다. 먼저 갱신하는 쪽이 다른 쪽을 로그아웃시킬 수 있으므로, 직접도 쓰는 계정은 `login`으로 추가하는 편이 좋습니다. 릴레이 세션(`tag`)은 `$TEAMAI_HOME/grok-home`에서 릴레이의 클라이언트 토큰을 API 키로 삼아 실행됩니다 — `config.toml`은 복사되고 `skills`·`installed-plugins`·`hooks`는 링크되지만 로그인 정보는 넘어가지 않습니다 — 따라서 모든 모델 요청은 릴레이에 도달하고, 릴레이가 풀의 계정으로 전달합니다. Grok의 주간 한도는 `/usage` 화면이 쓰는 것과 같은 엔드포인트에서 읽으며, 할당량을 소모하지 않습니다.
@@ -164,6 +166,9 @@ teamai priority claude user@example.com 1      # 또는: auto
 teamai fable-only claude user@example.com on  # 또는: off
 teamai capture [--redact partial|full|none] [--out DIR]   # 대시보드를 .txt + .png로 저장 (TTY 불필요)
 teamai usage [--json] [--redact partial|full|none]       # 계정·창별 사용량을 표 또는 JSON으로
+teamai ownership codex user@example.com personal          # 또는 company. TeamAI Cloud에 알리는 소유 형태
+teamai cloud link <등록 문자열> --url https://teamai.example.com
+teamai cloud push|status|unlink|run                        # "TeamAI Cloud" 절 참고
 ```
 
 `codex-app bind`는 활성 Codex 설정에서 최상위 `model_provider`만 바꾸고 마커가 붙은 `model_providers.teamai` 블록을 추가합니다. 기존 provider는 `~/.config/teamai` 아래에 기록했다가 `unbind`에서 복원하며, 그 밖의 TOML 텍스트는 그대로 유지합니다. 관리 블록에는 로컬 릴레이 bearer token이 들어가므로 Codex 설정 파일은 `0600`으로 저장됩니다. bind/unbind 뒤에는 Codex App을 재시작하고, 바인딩 중에는 수퍼바이저를 계속 실행해야 합니다.
@@ -295,7 +300,27 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 **에이전트에게 알려 주기.** 프로젝트의 `CLAUDE.md`나 `AGENTS.md`에 "길거나 병렬인 작업 전에 `teamai usage --json`을 실행해 `providers.claude.summary.available`을 확인할 것" 한 줄을 넣으세요. 그 프로젝트의 모든 세션이 대시보드를 열지 않고도 남은 여유를 볼 수 있습니다.
 
-**바닥나면 알림 받기.** cron이나 LaunchAgent가 요약을 주기적으로 읽다가 `available`이 0이 되면 알림을 보내게 할 수 있습니다. `errorKind`가 `refused`인 계정 목록을 뽑으면 다시 `teamai login`이 필요한 계정도 알 수 있습니다(`unreachable`은 릴레이가 알아서 재시도 중이라는 뜻이고, `blocked`는 조직이 OAuth를 거부한다는 뜻이니 그 계정의 결제를 확인하세요). `measureError`는 마지막 사용량 조회가 실패한 이유(`403`, `timeout`)이며, 측정에 성공하면 `null`이 됩니다.
+**바닥나면 알림 받기.** cron이나 LaunchAgent가 요약을 주기적으로 읽다가 `available`이 0이 되면 알림을 보내게 할 수 있습니다. `errorKind`가 `refused`인 계정 목록을 뽑으면 다시 `teamai login`이 필요한 계정도 알 수 있습니다(`unreachable`은 릴레이가 알아서 재시도 중이라는 뜻이고, `blocked`는 조직이 OAuth를 거부한다는 뜻이니 그 계정의 결제를 확인하세요). `measureError`는 마지막 사용량 조회가 실패한 이유(`403`, `timeout`)이며, 측정에 성공하면 `null`이 됩니다. `ownership`은 `personal` 또는 `company`입니다(`--private` 참고). `loggedInAt`은 마지막으로 로그인하거나 가져온 시각이고, 기록이 없으면 `null`입니다. `tokenExpiresAt`은 액세스 토큰의 만료 시각입니다. 자격증명은 릴레이만 읽으므로 서버가 응답했을 때만 이 칸이 있습니다.
+
+## TeamAI Cloud (`teamai cloud`)
+
+TeamAI Cloud 서버는 등록된 TeamAI 설치마다 상태를 모아 팀 대시보드에 보여 줍니다. 장비마다 어떤 계정이 있는지, 사용량 창, 오류, 토큰 만료 시각, 그리고 종류가 붙은 사건을 모읍니다. 사건은 갱신 거절과 복구, 403, 창별 한도 429, 구독 상태 변경입니다. 1차에는 상태를 올려 보내고 차단과 해제 명령을 받습니다. **토큰, 리프레시 토큰, API 키는 어떤 경우에도 보내지 않습니다.** 수집기는 릴레이의 제어 포트(`GET /usage`, `GET /events`, `POST /sync`)만 읽고 `credentials.json`을 열지 않습니다. 보고 형식에도 토큰이 들어갈 칸이 없습니다.
+
+```bash
+teamai cloud link <등록 문자열> --url https://teamai.example.com
+teamai cloud push       # 지금 보고를 한 번 보냅니다
+teamai cloud status     # 등록 상태, 마지막 보고, 장비 키 지문, 받은 명령
+teamai cloud run        # 1분마다 보고합니다. teamai supervise 도 같은 일을 합니다
+teamai cloud unlink     # 이 컴퓨터의 등록 정보와 장비 키를 지웁니다
+```
+
+- **등록.** 관리자가 대시보드에서 한 번 쓰는 등록 문자열을 냅니다. 15분 동안 유효합니다. `link`는 Ed25519 장비 키를 만들고, 코드와 키를 함께 가졌다는 것을 증명합니다. 받은 서버 명령 키는 지문이 등록 문자열의 지문과 같을 때만 고정합니다. `status`는 대시보드가 새 장비 옆에 보이는 것과 같은 장비 키 지문을 보입니다. `--url`은 `https://`여야 합니다. 같은 컴퓨터의 서버를 먼저 시험할 수 있도록 `127.0.0.1`, `::1`, `localhost`에만 `http://`를 허용합니다. 모든 서명이 서버의 공개 주소(대시보드 주소)를 담으므로 그 주소를 씁니다.
+- **보고에 담기는 것.** Claude와 Codex 계정마다 제공자와 TeamAI 계정 키로 만든 식별자를 보냅니다. 같은 계정은 두 장비에서 같은 식별자가 되고, 한 Codex 워크스페이스의 두 사람은 다른 식별자가 됩니다. 그 밖에 가린 주소, 켜짐, 소유 형태, 요금제, 사용량 창, 오류 종류, 쉬는 시간, 사용 가능 여부를 보냅니다. Codex 창은 길이로 이름을 붙입니다(`5h`, `7d`). 토큰 만료와 마지막 로그인 시각, 아직 확인받지 못한 사건, 명령 결과도 담습니다. Grok 계정은 보내지 않습니다.
+- **예전 릴레이.** 릴레이가 없거나 `GET /usage`가 없는 예전 릴레이면 `teamai usage`처럼 `config.json`과 `state.json`으로 보고를 만듭니다. 이때 토큰 만료 시각과 사건은 뺍니다. `POST /sync`가 없는 예전 릴레이에는 다시 재기(`/probe`, 대시보드의 `R`)로 차단을 적용합니다.
+- **명령.** `account.disable`, `account.enable`, 그리고 관리자가 장비를 해제한 뒤 서버가 보내는 정리 명령만 수행합니다. 켜고 끄기는 `teamai disable/enable`과 똑같이 `enabled`를 바꾸고, 돌고 있는 릴레이가 바로 반영하게 합니다. 명령마다 이 장비 앞으로 된 서버 서명이 맞아야 하고, 만료되지 않았어야 하며, 그 계정에서 마지막으로 수행한 번호보다 커야 합니다. 어긋나면 거부하고 정해진 이유 코드로 알립니다. 그 밖의 명령은 실행하지 않습니다.
+- **파일.** `$TEAMAI_HOME/cloud.json`(권한 `0600`)에 장비 키, 고정한 서버 키, 보고와 사건 번호, 보낼 줄이 있습니다. 사건과 결과는 서명이 맞는 응답이 확인한 뒤에만 지웁니다. 그래서 서버가 내려가 있어도 잃지 않습니다. `unlink`는 이 파일을 지웁니다. 대시보드의 장비는 대시보드에서 해제할 때까지 남습니다.
+
+1차에 없는 것: 토큰 전달(`teamai cloud pull`, `teamai cloud relogin`), 차단과 해제 수행을 넘어서는 정책 동기화, 갱신 순회에서 꺼진 계정 빼기, 장비 키를 macOS 키체인이나 Windows DPAPI에 두기입니다. 지금은 `credentials.json`처럼 `0600` 파일에 둡니다.
 
 ## 설정
 
@@ -309,7 +334,7 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 | `proxy.claudePort` | `3456` | Claude 릴레이 포트. |
 | `proxy.codexPort` | `3457` | Codex 릴레이 포트. |
 | `proxy.grokPort` | `3458` | Grok 릴레이 포트. 선택 사항이며, 이 키가 없는 이전 설정은 기본값을 씁니다. |
-| `proxy.controlPort` | `3556` | TUI와 `teamai usage`가 통신하는 제어 채널(`/probe`, `GET /usage`). |
+| `proxy.controlPort` | `3556` | TUI, `teamai usage`, TeamAI Cloud 수집기가 통신하는 제어 채널(`/probe`, `GET /usage`, `GET /events`, `POST /sync`). |
 | `proxy.clientToken` | 자동 생성 | 릴레이되는 모든 클라이언트가 보내야 하는 로컬 토큰. |
 | `switchThreshold` | `0.98` | 이 사용률을 넘으면 해당 계정을 더 이상 선택하지 않음. |
 | `warmupIntervalMs` | `300000` | 백그라운드 재측정 주기. `0`이면 비활성화. |

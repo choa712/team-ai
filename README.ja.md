@@ -273,6 +273,10 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 **枯渇したら通知する。** cron や LaunchAgent でサマリーを定期的に読み、`available` が 0 になったら通知を送れます。`errorKind` が `refused` のアカウントを一覧にすれば、`teamai login` のやり直しが必要なアカウントも分かります（`unreachable` はリレーが自動で再試行中という意味です。`blocked` は組織が OAuth を拒否しているという意味なので、そのアカウントの支払いを確認してください）。`measureError` は直近の使用量読み取りが失敗した理由（`403`、`timeout`）で、計測に成功すると `null` になります。
 
+## TeamAI Cloud (`teamai cloud`)
+
+> この節はまだ翻訳されていません。英語版 README の [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) を参照してください。`teamai cloud`、`teamai ownership`、`login` と `import` の `--private`、`GET /usage` に加わった `ownership`・`loggedInAt`・`tokenExpiresAt` もそちらにあります。
+
 ## 設定
 
 設定と資格情報は `$TEAMAI_HOME` に置かれ、なければ `$XDG_CONFIG_HOME/teamai`、次に `~/.config/teamai` の順にフォールバックします。プロキシは `127.0.0.1` にバインドし、生成されたローカルクライアントトークンを要求します。
