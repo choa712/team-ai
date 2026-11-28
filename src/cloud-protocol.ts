@@ -84,7 +84,7 @@ export function fingerprintOf(bytes: Buffer): string { return sha256Hex(bytes).s
 export function groupedFingerprint(fingerprint: string): string { return fingerprint.match(/.{1,4}/g)?.join(' ') ?? fingerprint; }
 
 // A new Ed25519 device key. The private half is PKCS#8 DER (base64url) and
-// stays in cloud.json; the public half is the raw 32 bytes the server takes.
+// stays in teamai-cloud.json; the public half is the raw 32 bytes the server takes.
 export function newDeviceKey(): { publicKey: string; privateKey: string } {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   return { publicKey: String(publicKey.export({ format: 'jwk' }).x), privateKey: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url') };

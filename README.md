@@ -470,7 +470,7 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   carry a valid server signature for this device, be unexpired and newer than
   the last one run for that account; anything else is refused and reported with
   a fixed reason. Nothing else is ever run.
-- **Files.** `$TEAMAI_HOME/cloud.json` (mode `0600`) holds the device key, the
+- **Files.** `$TEAMAI_HOME/teamai-cloud.json` (mode `0600`) holds the device key, the
   pinned server key, report and event numbers and the outbox. Events and results
   are deleted only when a signed answer acknowledges them, so nothing is lost
   while the server is down. `unlink` deletes the file; the dashboard keeps the

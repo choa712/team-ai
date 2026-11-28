@@ -19,7 +19,9 @@ export const paths = () => ({
   codexAppBinding: join(dataDir(), 'codex-app-binding.json'),
   events: join(dataDir(), 'events.log'),
   // TeamAI Cloud enrollment: device key, pinned server key, report outbox (cloud.ts).
-  cloud: join(dataDir(), 'cloud.json'),
+  // Not cloud.json: builds before the team share kept their TeamClaude Cloud key
+  // there. Machines that update still have that file; it is never read or written.
+  cloud: join(dataDir(), 'teamai-cloud.json'),
 });
 
 export function defaultConfig(): TeamAIConfig {

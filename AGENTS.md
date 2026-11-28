@@ -182,7 +182,7 @@ before speculating; a port conflict is the common cause.
 | `src/auth.ts` | Login and credential import |
 | `src/codex-app.ts` | Reversible Codex App config binding |
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
-| `src/cloud.ts` | `teamai cloud`: enrollment store (`cloud.json`), the report, signed answers, commands, the loop |
+| `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules |
 | `src/signals.ts` | Typed account events the relay records for TeamAI Cloud (`GET /events`) |
 | `test/` | `node --test` suites |

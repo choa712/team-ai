@@ -419,9 +419,22 @@ test('the loop reports at once, again right after a command ran, and stops when 
   } finally { await done(w); }
 });
 
+test('a TeamClaude Cloud cloud.json left by an older build neither blocks linking nor changes', async () => {
+  const w = await world({ link: false });
+  try {
+    const legacy = join(process.env.TEAMAI_HOME!, 'cloud.json');
+    const text = '{"url":"https://teamclaude.example","key":"tc-fixture-not-a-key"}\n';
+    await writeFile(legacy, text, { mode: 0o600 });
+    await linkCloud(w.cloud.registration, w.cloud.url);
+    assert(await loadCloud());
+    assert.notEqual(paths().cloud, legacy);
+    assert.equal(await readFile(legacy, 'utf8'), text);
+  } finally { await done(w); }
+});
+
 test('a damaged enrollment file is reported without quoting it', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamai-cloud-bad-')); process.env.TEAMAI_HOME = dir;
-  await writeFile(join(dir, 'cloud.json'), '{"version":1,"privateKey":"MC4CAQAwBQYDK2VwBCIEIDONOTQUOTEME');
+  await writeFile(join(dir, 'teamai-cloud.json'), '{"version":1,"privateKey":"MC4CAQAwBQYDK2VwBCIEIDONOTQUOTEME');
   await assert.rejects(loadCloud(), (error: Error) => !error.message.includes('DONOTQUOTEME') && /does not parse/.test(error.message));
 });
 
