@@ -1,4 +1,5 @@
-import { subscriptionHealthy, type LiveAccountStatus, type OAuthCredential, type PersistedState, type ProbeTemplate, type Provider, type QuotaSnapshot, type RefreshErrorKind, type RefreshSweep, type RuntimeAccount, type Shortfall, type StoredAccount } from './types.js';
+import { rejectedWindow, type SignalLog } from './signals.js';
+import { subscriptionHealthy, type AccountTokenTimes, type LiveAccountStatus, type OAuthCredential, type PersistedState, type ProbeTemplate, type Provider, type QuotaSnapshot, type RefreshErrorKind, type RefreshSweep, type RuntimeAccount, type Shortfall, type StoredAccount } from './types.js';
 
 // An empty exclusion set, for judging an account on its own merits rather than
 // on what one request has already tried.
@@ -32,6 +33,9 @@ export class AccountPool {
   private refreshes = new Map<string, Promise<void>>();
   private sweepInFlight = false;
   private usageRead: Promise<unknown> | null = null;
+  // Typed events for TeamAI Cloud (signals.ts); the runtime sets it. Absent in
+  // tests and tools that build a pool without a relay around it.
+  signals?: SignalLog;
 
   // Accounts still holding Fable budget are kept for Fable. An account measured
   // below this line reserves its remainder; at or above it, it is the preferred
@@ -410,8 +414,21 @@ export class AccountPool {
   // benches the account as an error the dashboard names, until a usage read
   // answers again (refreshUsage) or a probe succeeds.
   markBlocked(account: RuntimeAccount): void {
+    // One event per block, not per read: the usage endpoint is re-read every few minutes while it lasts.
+    if (account.errorKind !== 'blocked') this.signals?.forbidden(this.provider.id, account);
     account.error = 'organization refuses OAuth (subscription past due?) — benched until it answers again';
     account.errorKind = 'blocked';
+  }
+
+  // A 403 that benched the account: another account served the same request,
+  // so the refusal was the account's, not the request's (proxy.ts).
+  signalForbidden(account: RuntimeAccount): void { this.signals?.forbidden(this.provider.id, account); }
+
+  // A quota 429, named by the window that refused it. A response that names no
+  // window gives no event: the cloud refuses one without it.
+  signalQuota(account: RuntimeAccount, headers: Headers, modelOnly: boolean): void {
+    const window = rejectedWindow(this.provider.id, headers, modelOnly);
+    if (window) this.signals?.quota(this.provider.id, account, window.name, account.windows[window.key]?.resetsAt);
   }
 
   // A token refresh that did not go through, recorded with why. A token
@@ -422,6 +439,7 @@ export class AccountPool {
   // and a network blip had the user re-logging for nothing (2026-11-21).
   recordRefreshFailure(account: RuntimeAccount, error: unknown): RefreshErrorKind {
     const kind: RefreshErrorKind = isUnreachable(error) ? 'unreachable' : 'refused';
+    if (kind === 'refused') this.signals?.refused(this.provider.id, account, (error as { status?: number } | null)?.status);
     account.error = kind === 'unreachable' ? `token refresh unreachable (${networkCause(error)}); retrying` : `token refresh failed: ${(error as Error).message}`;
     account.errorKind = kind;
     return kind;
@@ -435,7 +453,7 @@ export class AccountPool {
     // A re-login can replace the credential while this runs; that newer one
     // stays, rather than being overwritten by a result for the old one.
     const started = account.credential;
-    const promise = this.provider.refresh(started).then((next) => { if (account.credential === started) { account.credential = next; if (account.errorKind !== 'blocked') AccountPool.clearError(account); } }).finally(() => this.refreshes.delete(account.id));
+    const promise = this.provider.refresh(started).then((next) => { this.signals?.recovered(this.provider.id, account); if (account.credential === started) { account.credential = next; if (account.errorKind !== 'blocked') AccountPool.clearError(account); } }).finally(() => this.refreshes.delete(account.id));
     this.refreshes.set(account.id, promise);
     return promise;
   }
@@ -779,6 +797,7 @@ export class AccountPool {
         // like the active limit tier, are header-only), so a refresh must not
         // blank what live traffic already taught us.
         account.profile = { ...fetched, orgType: fetched.orgType ?? account.profile?.orgType ?? null, rateLimitTier: fetched.rateLimitTier ?? account.profile?.rateLimitTier ?? null };
+        this.signals?.subscription(this.provider.id, account, fetched.status);
         updated++;
       } catch { /* retain last known profile */ }
     }
@@ -789,6 +808,12 @@ export class AccountPool {
   // reason behind a cooldown, which only this process knows.
   liveStatus(): LiveAccountStatus[] {
     return this.accounts.map((a) => ({ credentialId: a.credentialId, inflight: a.inflight, cooldownUntil: a.cooldownUntil, cooldownReason: a.cooldownReason }));
+  }
+
+  // What only this process can read off the credential, for GET /usage: the
+  // token's expiry, and the login time the pre-team-share fork kept there.
+  tokenTimes(): AccountTokenTimes[] {
+    return this.accounts.map((a) => ({ credentialId: a.credentialId, tokenExpiresAt: a.credential.expiresAt, legacyLoggedInAt: typeof a.credential.loggedInAt === 'number' ? a.credential.loggedInAt : null }));
   }
 
   exportState(target: PersistedState): void {

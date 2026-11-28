@@ -1,0 +1,572 @@
+// `teamai cloud`: enroll this TeamAI install with a TeamAI Cloud server and
+// report its accounts (plan section 13, T1/T3/T4/T7; bs-teamai-cloud
+// docs/security-design.md 4.2-4.7 and 5.1-5.4). The collector reads the relay
+// only through its control port (GET /usage, GET /events, POST /sync) with
+// the client token, and never opens credentials.json: a report has no place
+// for a token, and the collector never holds one to put there. With no relay
+// running, or an older one without /usage, it builds the same report from
+// config.json and state.json, and what only the relay knows (token times,
+// typed events) is left out, which the server reads as not measured.
+//
+// The device signs every report with its own Ed25519 key; the server signs
+// every answer and every command with the key pinned at enrollment. Only a
+// signed answer changes anything here: deleting acknowledged events and
+// results, carrying out commands, setting events aside.
+import { readFile, rm } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { buildUsageReport, type UsageReport } from './usage.js';
+import { atomicWrite, loadConfig, loadState, paths, saveConfig } from './storage.js';
+import { withFileLock } from './process-identity.js';
+import { maskLabel } from './redact.js';
+import { canonicalWindowName, windowNameFor } from './signals.js';
+import {
+  acceptableLabel, checkCommand, CLOUD_PROVIDERS, cloudAccountId, cloudOrigin, COLLECTOR_ID, enrollKey, enrollRequestText, enrollResponseText, eventProblem, fingerprintOf,
+  groupedFingerprint, hmac, keyShapedStrings, looksLikeKey, newDeviceKey, parseRegistration, PLAN, requestSigningText, responseSignatureVerifies, responseSigningText,
+  sameBytes, serverKeyFromSpki, sha256Hex, SHORT_CODE, signWithDeviceKey, TEXT, canonicalB64url, validDateTime,
+  type CloudEvent, type CloudEventKind, type CloudProvider, type CommandReason,
+} from './cloud-protocol.js';
+import type { ProviderId, Signal, StoredAccount, TeamAIConfig } from './types.js';
+
+export interface CommandResult { id: string; result: 'done' | 'rejected' | 'failed'; reason: CommandReason | null }
+// A command as `teamai cloud status` shows it: what came, to which account, and what the device did.
+export interface CommandRecord extends CommandResult { at: string; kind: string; provider?: CloudProvider; account?: string }
+
+export type ReportOutcome = 'sent' | 'stale-seq' | 'events-set-aside' | 'state-refused' | 'unverified' | 'gone' | 'refused' | 'busy' | 'failed' | 'unreachable' | 'unlinked';
+
+export interface CloudStore {
+  version: 1;
+  // The server's public origin; every signed text names it.
+  origin: string;
+  // Ed25519. The private half (PKCS#8 DER, base64url) never leaves this file.
+  publicKey: string;
+  privateKey: string;
+  // The enrollment string, kept until a verified answer so a retry sends the
+  // same public key (plan 13, step 7). It holds the code's secret, so it is
+  // deleted the moment the device is linked.
+  pending?: string;
+  collectorId?: string;
+  machineName?: string;
+  // The server's command key, pinned at enrollment (SPKI DER, base64url).
+  serverPublicKey?: string;
+  serverFingerprint?: string;
+  linkedAt?: string;
+  // Report and event numbers: max(last + 1, now in ms), so a number is never reused (plan 13 rules 2, 4).
+  reportSeq: number;
+  eventSeq: number;
+  // The last relay event read (GET /events?after=).
+  eventCursor: number;
+  // Waiting to be sent, oldest first; deleted only when a signed answer acknowledges them.
+  events: CloudEvent[];
+  results: CommandResult[];
+  // Events a signed 422 refused, or that the server's rules would refuse, kept here (4.6).
+  quarantine: CloudEvent[];
+  quarantined: number;
+  // The last cmdSeq carried out per account, `provider:id` (5.3 step 5).
+  cmdSeqs: Record<string, number>;
+  commands: CommandRecord[];
+  last?: { at: string; outcome: ReportOutcome; status?: number };
+  lastAccepted?: string;
+  staleSeqs?: number;
+  // When the server first answered that this device is unlinked (an unsigned 410).
+  gone?: string;
+  dropped?: number;
+}
+
+const LOCK_WAIT_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_EVENTS_PER_REPORT = 500;
+const MAX_RESULTS_PER_REPORT = 50;
+const MAX_ACCOUNTS_PER_PROVIDER = 50;
+const MAX_BODY_BYTES = 250_000;
+const OUTBOX_LIMIT = 10_000;
+const QUARANTINE_KEPT = 100;
+const COMMANDS_KEPT = 200;
+
+const lockPath = (): string => `${paths().cloud}.lock`;
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+export async function loadCloud(): Promise<CloudStore | null> {
+  let text: string;
+  try { text = await readFile(paths().cloud, 'utf8'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  // A fixed message: JSON.parse quotes the text it fails on, and this file holds the private key.
+  let value: CloudStore;
+  try { value = JSON.parse(text) as CloudStore; } catch { throw new Error(`${paths().cloud} does not parse; run "teamai cloud unlink" and link again`); }
+  if (value?.version !== 1 || typeof value.privateKey !== 'string' || typeof value.origin !== 'string') throw new Error(`${paths().cloud} is not a TeamAI Cloud enrollment file`);
+  return value;
+}
+// Atomic, and 0600 like credentials.json: the file holds the device's private key.
+async function saveCloud(store: CloudStore): Promise<void> { await atomicWrite(paths().cloud, store); }
+async function removeCloud(): Promise<void> { await rm(paths().cloud, { force: true }); }
+
+function newStore(origin: string, registration: string): CloudStore {
+  const key = newDeviceKey();
+  return { version: 1, origin, publicKey: key.publicKey, privateKey: key.privateKey, pending: registration, reportSeq: 0, eventSeq: 0, eventCursor: 0, events: [], results: [], quarantine: [], quarantined: 0, cmdSeqs: {}, commands: [] };
+}
+
+// The collector's version for enrollment and reports: this package's.
+async function packageVersion(): Promise<string> {
+  for (const relative of ['../package.json', '../../package.json']) {
+    try { const value = JSON.parse(await readFile(new URL(relative, import.meta.url), 'utf8')) as { name?: string; version?: string }; if (value.name === 'teamai-cli' && typeof value.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(value.version)) return value.version; } catch { /* try the next */ }
+  }
+  return '0.0.0';
+}
+
+// The device name comes from the server and is only ever printed (4.1).
+const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+const deviceFingerprint = (store: CloudStore): string => fingerprintOf(Buffer.from(store.publicKey, 'base64url'));
+
+async function post(url: string, headers: Record<string, string>, body: string): Promise<{ status: number; bytes: Buffer; header: (name: string) => string | null }> {
+  // No redirects: a signed body is for this server alone.
+  const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  const bytes = Buffer.from(await response.arrayBuffer());
+  return { status: response.status, bytes, header: (name) => response.headers.get(name) };
+}
+
+function parseJson(bytes: Buffer): Record<string, unknown> | null {
+  try { const value: unknown = JSON.parse(bytes.toString('utf8')); return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null; } catch { return null; }
+}
+
+// ---------------------------------------------------------------------------
+// Enrollment (4.2)
+
+export interface LinkResult { machineName: string; collectorId: string; fingerprint: string; origin: string }
+
+export async function linkCloud(registration: string, url: string): Promise<LinkResult> {
+  const origin = cloudOrigin(url);
+  const code = parseRegistration(registration);
+  if (!code) throw new Error('That is not an enrollment string. Copy the whole "teamai cloud link …" line the dashboard showed.');
+  return withFileLock(lockPath(), async () => {
+    const existing = await loadCloud();
+    if (existing?.collectorId) throw new Error(`This device is already linked as ${printable(existing.machineName ?? existing.collectorId)}. Run "teamai cloud unlink" first.`);
+    // The same string again reuses the key it was first sent with, so a lost answer can be fetched again.
+    const store = existing?.pending === registration && existing.origin === origin ? existing : newStore(origin, registration);
+    await saveCloud(store);
+    const version = await packageVersion(); const timestamp = Math.floor(Date.now() / 1000);
+    const text = enrollRequestText(origin, code.codeId, store.publicKey, timestamp, version);
+    const key = enrollKey(code.codeId, code.secret);
+    const body = JSON.stringify({ codeId: code.codeId, collectorVersion: version, publicKey: store.publicKey, timestamp, proof: signWithDeviceKey(store.privateKey, text), mac: hmac(key, text).toString('base64url') });
+    let reply: Awaited<ReturnType<typeof post>>;
+    try { reply = await post(`${origin}/api/v1/collectors`, { 'content-type': 'application/json' }, body); }
+    catch { throw new Error(`Could not reach ${origin}. The device key and the enrollment string are kept: run the same command again to retry.`); }
+    if (reply.status !== 200 && reply.status !== 201) {
+      throw new Error(`The server refused the enrollment (HTTP ${reply.status}). The code may be wrong, used or expired (codes last 15 minutes), or this computer's clock may be off. The key is kept for a retry of the same string; ask for a new code otherwise.`);
+    }
+    const answer = parseJson(reply.bytes);
+    const collectorId = typeof answer?.collectorId === 'string' && COLLECTOR_ID.test(answer.collectorId) ? answer.collectorId : null;
+    const machineName = typeof answer?.machineName === 'string' && answer.machineName.length > 0 && answer.machineName.length <= 160 && TEXT.test(answer.machineName) ? answer.machineName : null;
+    const serverKey = serverKeyFromSpki(answer?.serverPublicKey);
+    const mac = canonicalB64url(answer?.mac, 32);
+    // The answer counts only if the code's key vouches for it (bound to the
+    // body sent and the name) and the server key is the one the enrollment
+    // string names. Otherwise something between here and the server answered,
+    // and nothing it sent is kept (plan 13 step 5).
+    const proven = collectorId !== null && machineName !== null && serverKey !== null && mac !== null
+      && sameBytes(hmac(key, enrollResponseText(origin, collectorId, machineName, String(answer!.serverPublicKey), sha256Hex(body))), mac)
+      && serverKey.fingerprint === code.fingerprint;
+    if (!proven) { await removeCloud(); throw new Error('The enrollment answer did not verify against the enrollment string, so the server key was not trusted and the enrollment data was deleted. Ask for a new code.'); }
+    const linked: CloudStore = { ...store, collectorId: collectorId!, machineName: machineName!, serverPublicKey: String(answer!.serverPublicKey), serverFingerprint: serverKey!.fingerprint, linkedAt: iso(Date.now()) };
+    delete linked.pending;
+    await saveCloud(linked);
+    return { machineName: printable(machineName!), collectorId: collectorId!, fingerprint: groupedFingerprint(deviceFingerprint(linked)), origin };
+  }, LOCK_WAIT_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Reading the relay
+
+interface RelayView {
+  // Whether a relay answered /health on the control port, and whether it said ok.
+  running: boolean;
+  healthy: boolean;
+  report: UsageReport;
+  live: boolean;
+  // Typed events after the cursor; null when the relay cannot give them (not running, or older than /events).
+  signals: { next: number; events: Signal[] } | null;
+}
+
+const controlBase = (config: TeamAIConfig): string => `http://${config.proxy.host}:${config.proxy.controlPort ?? config.proxy.claudePort + 100}`;
+
+async function relayCall(config: TeamAIConfig, path: string, init: { method?: string; timeoutMs?: number } = {}): Promise<{ status: number; json: Record<string, unknown> | null } | null> {
+  try {
+    const response = await fetch(`${controlBase(config)}${path}`, { method: init.method ?? 'GET', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(init.timeoutMs ?? 5_000) });
+    return { status: response.status, json: parseJson(Buffer.from(await response.arrayBuffer())) };
+  } catch { return null; }
+}
+
+async function readRelay(config: TeamAIConfig, cursor: number): Promise<RelayView> {
+  const health = await relayCall(config, '/health', { timeoutMs: 2_000 });
+  const running = health !== null && (health.status === 200 || health.status === 503) && health.json?.status !== undefined;
+  const healthy = running && health!.status === 200;
+  let report: UsageReport | null = null; let signals: RelayView['signals'] = null;
+  if (running) {
+    const usage = await relayCall(config, '/usage?redact=partial');
+    if (usage?.status === 200 && usage.json?.providers && typeof usage.json.providers === 'object') report = usage.json as unknown as UsageReport;
+    const events = await relayCall(config, `/events?after=${cursor}`);
+    if (events?.status === 200 && Number.isSafeInteger(events.json?.next) && Array.isArray(events.json?.events)) signals = { next: events.json!.next as number, events: events.json!.events as Signal[] };
+  }
+  // An older relay (404) or none at all: the same report from the files, as `teamai usage` does.
+  const live = report !== null;
+  report ??= buildUsageReport(config, await loadState(), { source: 'state', level: 'partial' });
+  return { running, healthy, report, live, signals };
+}
+
+// ---------------------------------------------------------------------------
+// Events
+
+function nextEventSeq(store: CloudStore, now: number): number { store.eventSeq = Math.max(store.eventSeq + 1, now); return store.eventSeq; }
+
+// Set events aside on the device and say so in the next report (4.6, D-345).
+function quarantine(store: CloudStore, events: CloudEvent[], now: number): void {
+  if (!events.length) return;
+  store.quarantine = [...store.quarantine, ...events].slice(-QUARANTINE_KEPT);
+  store.quarantined += events.length;
+  store.events.push({ seq: nextEventSeq(store, now), at: iso(now), kind: 'event.quarantined', detail: { count: events.length } });
+}
+
+const SIGNAL_KINDS = new Set<CloudEventKind>(['refresh.refused', 'refresh.recovered', 'request.forbidden', 'quota.rejected', 'subscription.changed']);
+
+// Take the relay's new typed events into the outbox, numbered here (plan 13
+// rule 4). An event the server would refuse is set aside instead of queued.
+function ingest(store: CloudStore, view: RelayView, now: number): void {
+  if (!view.signals) return;
+  // A log that restarted from 1 (state.json removed) is read from its start.
+  let cursor = view.signals.next < store.eventCursor ? 0 : store.eventCursor;
+  const refused: CloudEvent[] = [];
+  for (const signal of view.signals.events) {
+    if (!Number.isSafeInteger(signal?.id) || signal.id <= cursor) continue;
+    cursor = signal.id;
+    // The cloud takes Claude and Codex accounts only.
+    if (!CLOUD_PROVIDERS.includes(signal.provider as CloudProvider) || typeof signal.account !== 'string' || !SIGNAL_KINDS.has(signal.kind)) continue;
+    const at = typeof signal.at === 'string' ? signal.at : iso(Number(signal.at));
+    const detail = signal.detail && typeof signal.detail === 'object' && Object.keys(signal.detail).length ? { ...signal.detail } : undefined;
+    const event: CloudEvent = { seq: nextEventSeq(store, now), at, kind: signal.kind, provider: signal.provider as CloudProvider, accountId: cloudAccountId(signal.provider as CloudProvider, signal.account), ...(detail ? { detail } : {}) };
+    if (eventProblem(event)) refused.push(event); else store.events.push(event);
+  }
+  store.eventCursor = cursor;
+  quarantine(store, refused, now);
+  if (store.events.length > OUTBOX_LIMIT) { const extra = store.events.length - OUTBOX_LIMIT; store.events.splice(0, extra); store.dropped = (store.dropped ?? 0) + extra; }
+}
+
+// ---------------------------------------------------------------------------
+// The report (plan 13 "장비 보고", schema 2)
+
+type Fields = Record<string, unknown>;
+const field = (value: unknown, name: string): unknown => (value && typeof value === 'object' ? (value as Fields)[name] : undefined);
+const cleanText = (value: unknown, max: number): string | null => (typeof value === 'string' && TEXT.test(value) && !looksLikeKey(value) ? value.slice(0, max) : null);
+const isoOrNull = (value: unknown): string | null => (typeof value === 'string' && Number.isFinite(Date.parse(value)) && validDateTime(new Date(Date.parse(value)).toISOString()) ? new Date(Date.parse(value)).toISOString() : null);
+
+// Window names as the cloud writes them (D-342): Claude's already are; Codex's
+// primary/secondary are named by their span. A window without a span is left
+// out, and names two windows would share are left out together.
+function reportWindows(raw: unknown): Record<string, { usage: number | null; resetsAt: string | null }> {
+  const named: Array<[string, { usage: number | null; resetsAt: string | null }]> = [];
+  for (const [name, window] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+    const cloudName = canonicalWindowName(name) ? name : windowNameFor(field(window, 'minutes') as number);
+    if (!cloudName) continue;
+    const usage = field(window, 'usage');
+    named.push([cloudName, { usage: typeof usage === 'number' && Number.isFinite(usage) ? Math.min(1, Math.max(0, usage)) : null, resetsAt: isoOrNull(field(window, 'resetsAt')) }]);
+  }
+  const counts = new Map<string, number>(); for (const [name] of named) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return Object.fromEntries(named.filter(([name]) => counts.get(name) === 1).slice(0, 8));
+}
+
+interface BuiltReport { text: string; seq: number; carried: CloudEvent[]; accounts: number }
+
+function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, version: string, now: number, maxEvents = MAX_EVENTS_PER_REPORT): BuiltReport {
+  const seq = Math.max(store.reportSeq + 1, now);
+  const local = new Map(config.accounts.map((account) => [`${account.provider}\n${account.id}`, account]));
+  const providers: Record<string, unknown> = {}; const tokens: Fields[] = []; let accounts = 0;
+  for (const provider of CLOUD_PROVIDERS) {
+    const group = field(view.report.providers, provider);
+    // A provider the report does not have is left out, so the server keeps what it knows of it.
+    if (!group || !Array.isArray(field(group, 'accounts'))) continue;
+    const entries: Fields[] = [];
+    for (const account of (field(group, 'accounts') as unknown[]).slice(0, MAX_ACCOUNTS_PER_PROVIDER)) {
+      const key = field(account, 'id'); if (typeof key !== 'string') continue;
+      const stored: StoredAccount | undefined = local.get(`${provider}\n${key}`);
+      const id = cloudAccountId(provider, key);
+      const label = field(account, 'label'); const plan = field(account, 'plan'); const errorKind = field(account, 'errorKind'); const inflight = field(account, 'inflight');
+      // Picked one by one, never spread: nothing the relay adds can ride along.
+      entries.push({
+        id,
+        ...(typeof label === 'string' && acceptableLabel(label) ? { label } : {}),
+        enabled: field(account, 'enabled') === true,
+        ownership: (stored?.ownership ?? field(account, 'ownership')) === 'personal' ? 'personal' : 'company',
+        plan: typeof plan === 'string' && PLAN.test(plan) && !looksLikeKey(plan) ? plan : null,
+        windows: reportWindows(field(account, 'windows')),
+        error: cleanText(field(account, 'error'), 200),
+        errorKind: typeof errorKind === 'string' && SHORT_CODE.test(errorKind) ? errorKind : null,
+        cooldownUntil: isoOrNull(field(account, 'cooldownUntil')),
+        ...(Number.isInteger(inflight) && (inflight as number) >= 0 && (inflight as number) <= 100_000 ? { inflight } : {}),
+        available: field(account, 'available') === true,
+      });
+      // Times only, never a token. The expiry comes from a live relay alone; left out otherwise, so the server keeps the last one it had.
+      const expires = field(account, 'tokenExpiresAt');
+      tokens.push({ provider, id, ...(expires !== undefined ? { expiresAt: isoOrNull(expires) } : {}), loggedInAt: isoOrNull(field(account, 'loggedInAt')) ?? isoOrNull(stored?.loggedInAt), refreshExpiresAt: null });
+    }
+    providers[provider] = { summary: { accounts: entries.length, enabled: entries.filter((e) => e.enabled).length, available: entries.filter((e) => e.available).length }, accounts: entries };
+    accounts += entries.length;
+  }
+  const carried = store.events.slice(0, maxEvents);
+  const body = { schema: 2, seq, sentAt: iso(now), relay: { version, healthy: view.healthy }, usage: { source: view.live ? 'live' : 'state', providers }, tokens, events: carried, commandResults: store.results.slice(0, MAX_RESULTS_PER_REPORT) };
+  // Every free string was checked above; this is the server's own check, run
+  // on the whole body, so a slip here shows as a refusal to send rather than a 422.
+  if (keyShapedStrings({ usage: body.usage, tokens, relay: body.relay }).length) throw new Error('a status field looked like a key; the report was not sent');
+  const text = JSON.stringify(body);
+  if (Buffer.byteLength(text) > MAX_BODY_BYTES && maxEvents > 1) return buildReport(store, view, config, version, now, Math.floor(maxEvents / 2));
+  return { text, seq, carried, accounts };
+}
+
+// ---------------------------------------------------------------------------
+// Commands (5.3)
+
+const findAccount = (config: TeamAIConfig, provider: CloudProvider, cloudId: string): StoredAccount | undefined => config.accounts.find((a) => a.provider === provider && cloudAccountId(provider, a.id) === cloudId);
+
+// Make the running relay take the change now. POST /sync re-reads config.json
+// and answers with what the pools hold, which is checked. A relay older than
+// /sync gets /probe, its re-measure (`R`), which syncs first. No relay: the
+// next start reads config.json, so the change already holds.
+async function relayTakes(config: TeamAIConfig, provider: ProviderId, id: string, enabled: boolean): Promise<boolean> {
+  const sync = await relayCall(config, '/sync', { method: 'POST' });
+  if (sync === null) return true;
+  if (sync.status === 200) {
+    const pools = field(sync.json, 'accounts'); if (!Array.isArray(pools)) return false;
+    const held = pools.find((a) => field(a, 'provider') === provider && field(a, 'id') === id);
+    // An account the pools do not hold (no credential) serves nothing: off already, and it cannot be turned on.
+    return held ? field(held, 'enabled') === enabled : !enabled;
+  }
+  if (sync.status === 404) { const probe = await relayCall(config, '/probe', { timeoutMs: 5_000 }); return probe === null || probe.status === 200; }
+  return false;
+}
+
+// Flip `enabled` exactly as `teamai disable/enable` does, then have the relay take it.
+async function setEnabled(provider: ProviderId, id: string, enabled: boolean): Promise<boolean> {
+  const config = await loadConfig();
+  const account = config.accounts.find((a) => a.provider === provider && a.id === id);
+  if (!account) return false;
+  account.enabled = enabled; await saveConfig(config);
+  return relayTakes(config, provider, id, enabled);
+}
+
+interface CommandsOutcome { executed: number; unlinkId: string | null }
+
+async function runCommands(store: CloudStore, raw: unknown[], now: number): Promise<CommandsOutcome> {
+  const outcome: CommandsOutcome = { executed: 0, unlinkId: null };
+  const context = { origin: store.origin, collectorId: store.collectorId!, serverKey: serverKeyFromSpki(store.serverPublicKey)!.key, serverFingerprint: store.serverFingerprint!, now };
+  const record = (entry: Omit<CommandRecord, 'at'>): void => {
+    store.commands = [...store.commands, { ...entry, at: iso(now) }].slice(-COMMANDS_KEPT);
+    store.results.push({ id: entry.id, result: entry.result, reason: entry.reason });
+  };
+  for (const item of raw) {
+    const id = field(item, 'id');
+    // A command sent again before its result was acknowledged gets the same answer; nothing runs twice (5.3 step 5).
+    const seen = typeof id === 'string' ? store.commands.find((c) => c.id === id) : undefined;
+    if (seen) { if (!store.results.some((r) => r.id === seen.id)) store.results.push({ id: seen.id, result: seen.result, reason: seen.reason }); continue; }
+    const checked = checkCommand(item, context);
+    const kind = String(field(item, 'kind') ?? '').slice(0, 40);
+    // A command without a usable id cannot be answered: the report would be refused whole.
+    const named = field(item, 'provider');
+    if ('reason' in checked) { if (checked.id) record({ id: checked.id, kind, ...(CLOUD_PROVIDERS.includes(named as CloudProvider) ? { provider: named as CloudProvider } : {}), result: 'rejected', reason: checked.reason }); continue; }
+    const command = checked.command;
+    if (command.kind === 'collector.unlink') {
+      if (checked.expired) { record({ id: command.id, kind: command.kind, result: 'rejected', reason: 'expired' }); continue; }
+      record({ id: command.id, kind: command.kind, result: 'done', reason: null }); outcome.unlinkId = command.id; continue;
+    }
+    const config = await loadConfig();
+    const account = findAccount(config, command.provider, command.accountId);
+    const label = account ? maskLabel(account.label, 'partial', 0) : undefined;
+    const base = { id: command.id, kind: command.kind, provider: command.provider, ...(label ? { account: label } : {}) };
+    if (!account) { record({ ...base, result: 'rejected', reason: 'unknown_account' }); continue; }
+    if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); continue; }
+    const seqKey = `${command.provider}:${command.accountId}`;
+    if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); continue; }
+    // The number is on disk before anything is done or answered, so a late older command cannot undo this one (5.3 step 6).
+    store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
+    let applied = false;
+    try { applied = await setEnabled(account.provider, account.id, command.kind === 'account.enable'); } catch { applied = false; }
+    record({ ...base, result: applied ? 'done' : 'failed', reason: applied ? null : 'local_error' });
+    outcome.executed++;
+  }
+  return outcome;
+}
+
+// ---------------------------------------------------------------------------
+// One report
+
+export interface ReportSummary { outcome: ReportOutcome; status?: number; retryAfterMs?: number; accounts: number; events: number; results: number; executed: number; live: boolean; digest: string }
+
+// What changes the report in a way worth sending at once (the loop's "right
+// after a state change"): which accounts there are, on or off, usable, in
+// error, and new events. Usage figures move all the time and wait for the minute.
+function digestOf(view: RelayView): string {
+  const rows = Object.entries(view.report.providers ?? {}).flatMap(([provider, group]) => ((field(group, 'accounts') as unknown[]) ?? []).map((a) => [provider, field(a, 'id'), field(a, 'enabled'), field(a, 'available'), field(a, 'errorKind'), field(a, 'ownership')].join('|')));
+  return `${rows.join(';')}#${view.signals?.next ?? '-'}`;
+}
+
+export async function relayDigest(): Promise<string> {
+  const config = await loadConfig(); const store = await loadCloud();
+  return digestOf(await readRelay(config, store?.eventCursor ?? 0));
+}
+
+async function sendReport(store: CloudStore, built: BuiltReport, now: number): Promise<Awaited<ReturnType<typeof post>> | null> {
+  const timestamp = Math.floor(now / 1000);
+  const signature = signWithDeviceKey(store.privateKey, requestSigningText(store.origin, store.collectorId!, timestamp, sha256Hex(built.text)));
+  try {
+    return await post(`${store.origin}/api/v1/collectors/${store.collectorId}/reports`, { 'content-type': 'application/json', 'teamai-collector': store.collectorId!, 'teamai-timestamp': String(timestamp), 'teamai-signature': `ed25519=${signature}` }, built.text);
+  } catch { return null; }
+}
+
+function retryAfter(header: string | null): number | undefined {
+  const seconds = Number(header); return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 86_400) * 1000 : undefined;
+}
+
+// After a signed answer (D-014, D-344): delete the events this report carried
+// up to eventsAckedTo, and give the ones at the positions in eventsRenumber
+// new numbers at the end of the line. An event the report did not carry stays,
+// whatever its number: the server never saw it.
+function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number, renumber: number[], now: number): void {
+  const again = new Set(renumber.map((position) => carried[position]).filter((e): e is CloudEvent => e !== undefined));
+  const done = new Set(carried.filter((e) => e.seq <= ackedTo && !again.has(e)));
+  store.events = store.events.filter((e) => !done.has(e) && !again.has(e));
+  for (const event of again) store.events.push({ ...event, seq: nextEventSeq(store, now) });
+}
+
+export async function reportCloud(): Promise<ReportSummary> {
+  return withFileLock(lockPath(), async () => {
+    const store = await loadCloud();
+    if (!store?.collectorId || !store.serverPublicKey || !store.serverFingerprint) throw new Error('This device is not linked. Run "teamai cloud link <enrollment string> --url <server>" first.');
+    const serverKey = serverKeyFromSpki(store.serverPublicKey); if (!serverKey) throw new Error(`${paths().cloud} holds no usable server key`);
+    const config = await loadConfig(); const now = Date.now();
+    const view = await readRelay(config, store.eventCursor);
+    ingest(store, view, now);
+    const built = buildReport(store, view, config, await packageVersion(), now);
+    // A new number for every send, resends included (plan 13 rule 2), on disk before it goes out.
+    store.reportSeq = built.seq; await saveCloud(store);
+    const summary: ReportSummary = { outcome: 'sent', accounts: built.accounts, events: built.carried.length, results: Math.min(store.results.length, MAX_RESULTS_PER_REPORT), executed: 0, live: view.live, digest: digestOf(view) };
+    const finish = async (outcome: ReportOutcome, status?: number): Promise<ReportSummary> => {
+      store.last = { at: iso(Date.now()), outcome, ...(status !== undefined ? { status } : {}) };
+      if (outcome !== 'gone') delete store.gone;
+      await saveCloud(store); return { ...summary, outcome, ...(status !== undefined ? { status } : {}) };
+    };
+    const reply = await sendReport(store, built, now);
+    if (!reply) return finish('unreachable');
+    // An unsigned 410: the server says the device is unlinked. Nothing is deleted on its word alone (4.7).
+    if (reply.status === 410) { store.gone ??= iso(now); return finish('gone', 410); }
+    if (reply.status !== 200 && reply.status !== 422) {
+      summary.retryAfterMs = retryAfter(reply.header('retry-after'));
+      return finish(reply.status === 401 ? 'refused' : reply.status === 429 || reply.status === 503 ? 'busy' : 'failed', reply.status);
+    }
+    const signedText = responseSigningText(store.origin, store.collectorId, built.seq, sha256Hex(built.text), reply.status, sha256Hex(reply.bytes));
+    const answer = parseJson(reply.bytes);
+    // Nothing is deleted, set aside or carried out on an answer this key did not sign for this very request (5.2).
+    if (!responseSignatureVerifies(serverKey.key, store.serverFingerprint, reply.header('teamai-response-signature'), signedText) || !answer) return finish('unverified', reply.status);
+    store.lastAccepted = iso(now);
+    if (reply.status === 422) {
+      // The server found a key shape. Events it names are set aside here and counted in the next report; a hit elsewhere drops this report only (4.6).
+      const named = new Set((Array.isArray(answer.events) ? answer.events : []).filter((seq): seq is number => Number.isSafeInteger(seq)));
+      const hit = built.carried.filter((e) => named.has(e.seq));
+      store.events = store.events.filter((e) => !hit.includes(e));
+      quarantine(store, hit, now);
+      return finish(hit.length ? 'events-set-aside' : 'state-refused', 422);
+    }
+    const ackedTo = Number.isSafeInteger(answer.eventsAckedTo) ? answer.eventsAckedTo as number : 0;
+    const renumber = Array.isArray(answer.eventsRenumber) ? answer.eventsRenumber.filter((p): p is number => Number.isInteger(p) && p >= 0) : [];
+    const acked = new Set(Array.isArray(answer.commandResultsAcked) ? answer.commandResultsAcked.filter((id): id is string => typeof id === 'string') : []);
+    store.results = store.results.filter((r) => !acked.has(r.id));
+    settleEvents(store, built.carried, ackedTo, renumber, now);
+    if (answer.seqAccepted === false) { store.staleSeqs = (store.staleSeqs ?? 0) + 1; return finish('stale-seq', 200); }
+    const commands = await runCommands(store, Array.isArray(answer.commands) ? answer.commands : [], now);
+    summary.executed = commands.executed;
+    if (commands.unlinkId) {
+      // The result goes out in one more signed report, then the key is deleted whatever comes back, and reporting stops (4.7).
+      await saveCloud(store);
+      const final = buildReport(store, view, config, await packageVersion(), Date.now());
+      store.reportSeq = final.seq; await saveCloud(store);
+      await sendReport(store, final, Date.now());
+      await removeCloud();
+      return { ...summary, outcome: 'unlinked', status: 200 };
+    }
+    return finish('sent', 200);
+  }, LOCK_WAIT_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Status and unlink
+
+export async function cloudStatus(): Promise<string> {
+  const store = await loadCloud();
+  if (!store) return 'TeamAI Cloud: not linked. Run "teamai cloud link <enrollment string> --url <server>".';
+  if (!store.collectorId) return `TeamAI Cloud: enrollment with ${store.origin} not finished. Run the same "teamai cloud link" line again to retry, or "teamai cloud unlink" to drop it.\n  device key     ${groupedFingerprint(deviceFingerprint(store))}`;
+  const lines = [`TeamAI Cloud: linked as ${printable(store.machineName ?? '')} (${store.collectorId})`,
+    `  server         ${store.origin}`,
+    `  device key     ${groupedFingerprint(deviceFingerprint(store))}  (the dashboard shows the same)`,
+    `  server key     ${groupedFingerprint(store.serverFingerprint ?? '')}`,
+    `  linked at      ${store.linkedAt ?? 'unknown'}`,
+    `  last report    ${store.last ? `${store.last.at}  ${store.last.outcome}${store.last.status ? ` (HTTP ${store.last.status})` : ''}` : 'none yet'}`,
+    `  last accepted  ${store.lastAccepted ?? 'none yet'}`,
+    `  waiting        ${store.events.length} event(s), ${store.results.length} command result(s)`,
+    `  set aside      ${store.quarantined} event(s)${store.quarantined ? ' (the server would refuse them; kept here, counted in the reports)' : ''}`];
+  if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
+  if (store.staleSeqs) lines.push(`  warning        the server took ${store.staleSeqs} report(s) as old. If this keeps happening, the device key may be in use elsewhere.`);
+  if (store.gone) lines.push(`  the server says this device is unlinked (since ${store.gone}). Run "teamai cloud unlink" to delete its key here.`);
+  const recent = store.commands.slice(-10).reverse();
+  lines.push(recent.length ? '  commands (latest first):' : '  commands       none received');
+  for (const c of recent) lines.push(`    ${c.at}  ${printable(c.kind)}${c.provider ? ` ${c.provider}` : ''}${c.account ? ` ${c.account}` : ''} → ${c.result}${c.reason ? ` (${c.reason})` : ''}`);
+  return lines.join('\n');
+}
+
+// Deletes the enrollment and the device key here. In phase 1 the server has
+// no device-side unlink: the device stays on the dashboard until an
+// administrator or operator unlinks it there (4.7).
+export async function unlinkCloud(): Promise<string> {
+  return withFileLock(lockPath(), async () => {
+    const store = await loadCloud();
+    if (!store) return 'TeamAI Cloud: not linked; nothing to delete.';
+    await removeCloud();
+    if (!store.collectorId) return 'Dropped the unfinished enrollment and its key.';
+    return `Deleted the enrollment and the device key of ${printable(store.machineName ?? store.collectorId)}. Reporting has stopped. The dashboard keeps the device until it is unlinked there${store.gone ? ' (the server already reported it unlinked)' : ''}.`;
+  }, LOCK_WAIT_MS);
+}
+
+// ---------------------------------------------------------------------------
+// The loop: `teamai cloud run`, and `teamai supervise` when linked
+
+const TICK_MS = 10_000;
+const PERIOD_MS = 60_000;
+const SOON_MS = 2_000;
+const MAX_BACKOFF_MS = 15 * 60_000;
+const GONE_MS = 24 * 60 * 60_000;
+
+// Every minute, and once more right after a state change. A failed or
+// unverified answer stretches the interval (5.2), up to 15 minutes; the
+// server's Retry-After is honoured; an unlinked device reports once a day.
+export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnlinked?: boolean; log?: (line: string) => void } = {}): Promise<void> {
+  const log = options.log ?? ((line: string) => console.error(`[TeamAI] cloud: ${line}`));
+  const stopped = (): boolean => options.signal?.aborted ?? false;
+  const pause = async (ms: number): Promise<void> => { try { await sleep(ms, undefined, { signal: options.signal }); } catch { /* aborted */ } };
+  let nextAt = 0; let failures = 0; let lastDigest: string | null = null; let lastSent = 0; let lastOutcome: string | null = null;
+  while (!stopped()) {
+    let store: CloudStore | null = null;
+    try { store = await loadCloud(); } catch (error) { log((error as Error).message); }
+    if (!store?.collectorId) { if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; } await pause(PERIOD_MS); continue; }
+    const now = Date.now();
+    let due = now >= nextAt;
+    if (!due && failures === 0 && now - lastSent >= TICK_MS) { try { due = (await relayDigest()) !== lastDigest; } catch { /* the relay read failed: wait for the minute */ } }
+    if (due) {
+      let summary: ReportSummary | null = null;
+      try { summary = await reportCloud(); } catch (error) { log(`report not sent: ${(error as Error).message}`); }
+      lastSent = Date.now();
+      const outcome = summary?.outcome ?? 'failed';
+      if (summary) lastDigest = summary.digest;
+      if (outcome !== lastOutcome) log(`report ${outcome}${summary?.status ? ` (HTTP ${summary.status})` : ''}`);
+      lastOutcome = outcome;
+      if (outcome === 'unlinked') { log('the server unlinked this device; its key was deleted'); if (!options.idleWhenUnlinked) return; nextAt = 0; continue; }
+      const ok = outcome === 'sent' || outcome === 'stale-seq' || outcome === 'events-set-aside' || outcome === 'state-refused';
+      failures = ok ? 0 : failures + 1;
+      const backoff = Math.min(PERIOD_MS * 2 ** Math.max(0, failures - 1), MAX_BACKOFF_MS);
+      const pending = summary && (summary.executed > 0 || outcome === 'events-set-aside');
+      nextAt = lastSent + (outcome === 'gone' ? GONE_MS : ok ? (pending ? SOON_MS : PERIOD_MS) : Math.max(backoff, summary?.retryAfterMs ?? 0));
+    }
+    await pause(Math.max(250, Math.min(TICK_MS, nextAt - Date.now())));
+  }
+}

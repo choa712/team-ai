@@ -18,6 +18,8 @@ export const paths = () => ({
   supervisor: join(dataDir(), 'supervisor.json'),
   codexAppBinding: join(dataDir(), 'codex-app-binding.json'),
   events: join(dataDir(), 'events.log'),
+  // TeamAI Cloud enrollment: device key, pinned server key, report outbox (cloud.ts).
+  cloud: join(dataDir(), 'cloud.json'),
 });
 
 export function defaultConfig(): TeamAIConfig {
@@ -146,7 +148,9 @@ async function legacyClaudeAccount(config: TeamAIConfig, credentials: Record<str
   return undefined;
 }
 
-export async function upsertAccount(provider: ProviderId, label: string, credential: OAuthCredential): Promise<StoredAccount> {
+// `personal` marks the account the user's own for TeamAI Cloud (`--private`);
+// without it a re-login keeps whatever ownership the account already had.
+export async function upsertAccount(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean } = {}): Promise<StoredAccount> {
   const config = await loadConfig();
   const credentials = await loadCredentials();
   const key = accountKey(credential);
@@ -156,6 +160,9 @@ export async function upsertAccount(provider: ProviderId, label: string, credent
   // A migrated record keeps its credentialId, so its saved usage history stays attached.
   account.id = key;
   account.label = label || account.label;
+  // A sign-in or import now: the cloud reads it to see a re-login clear a refused refresh.
+  account.loggedInAt = new Date().toISOString();
+  if (options.personal) account.ownership = 'personal';
   if (!existing) config.accounts.push(account);
   credentials[credentialId] = credential;
   await saveCredentials(credentials);
