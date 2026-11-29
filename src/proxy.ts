@@ -227,7 +227,11 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, body: Buffer,
         try { await pool.refresh(account, true); } catch (error) { outcome = pool.recordRefreshFailure(account, error) === 'unreachable' ? 'auth refresh unreachable; retrying' : 'auth refresh refused — re-login needed'; excluded.add(account.id); }
         onChange(`${pool.provider.label} ${req.method} ${path} → ${account.label} ${outcome}`); continue;
       }
-      if (decision.kind === 'quota' || decision.kind === 'model-quota') pool.commitProbeFromQuotaRejection(path, incomingHeaders(req), body, response.headers);
+      if (decision.kind === 'quota' || decision.kind === 'model-quota') {
+        pool.commitProbeFromQuotaRejection(path, incomingHeaders(req), body, response.headers);
+        // A typed event for TeamAI Cloud, named by the window that refused (signals.ts).
+        if (response.status === 429) pool.signalQuota(account, response.headers, decision.kind === 'model-quota');
+      }
       // Only the top model's budget is gone. Benching the account would idle it
       // for days over a window that other models never touch, so it is skipped
       // for this request only — and its Fable window is marked spent so ranking
@@ -282,7 +286,7 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, body: Buffer,
       }
       copyHeaders(response, res); res.writeHead(response.status); res.end(errorBody); onChange(`${pool.provider.label} ${req.method} ${path} → ${account.label} ${response.status}`); return;
     }
-    for (const item of forbidden) { pool.cooldown(item.account, item.ms, 'forbidden'); onChange(`${pool.provider.label} ${item.account.label} benched: 403 while ${account.label} served the same request`); }
+    for (const item of forbidden) { pool.cooldown(item.account, item.ms, 'forbidden'); pool.signalForbidden(item.account); onChange(`${pool.provider.label} ${item.account.label} benched: 403 while ${account.label} served the same request`); }
     pool.commitProbe(path, incomingHeaders(req), body, response.headers);
     copyHeaders(response, res); res.writeHead(response.status);
     // A stream that breaks after the 200 was written used to be logged as a

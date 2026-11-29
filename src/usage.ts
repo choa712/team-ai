@@ -8,7 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AccountPool } from './account-pool.js';
 import { refreshErrorKind, resetTickets, resetTicketsStale } from './frame.js';
 import { isRedactLevel, maskLabel, redactor, type RedactLevel } from './redact.js';
-import { PROVIDER_IDS, type LiveAccountStatus, type PersistedState, type ProviderId, type RefreshErrorKind, type TeamAIConfig } from './types.js';
+import { PROVIDER_IDS, type AccountTokenTimes, type LiveAccountStatus, type PersistedState, type ProviderId, type RefreshErrorKind, type TeamAIConfig } from './types.js';
 
 export interface UsageWindowReport { usage: number | null; resetsAt: string | null; resetsInMs: number | null; minutes?: number | null }
 
@@ -36,6 +36,14 @@ export interface UsageAccountReport {
   measureError: string | null;
   inflight: number | null;
   available: boolean;
+  // TeamAI Cloud (plan section 13, T1/T7). 'personal' when the user declared the
+  // account their own, else 'company'.
+  ownership: 'company' | 'personal';
+  // When the account was last signed in or imported; null when not recorded.
+  loggedInAt: string | null;
+  // The access token's expiry. Only a live report has it (only the relay reads
+  // credentials); absent from a report built from state.json.
+  tokenExpiresAt?: string | null;
 }
 
 export interface UsageProviderReport {
@@ -49,18 +57,21 @@ export interface UsageReport {
   providers: Record<ProviderId, UsageProviderReport>;
 }
 
-export interface UsageReportOptions { source: 'live' | 'state'; level?: RedactLevel; live?: LiveAccountStatus[]; now?: number }
+export interface UsageReportOptions { source: 'live' | 'state'; level?: RedactLevel; live?: LiveAccountStatus[]; tokens?: AccountTokenTimes[]; now?: number }
 
 const iso = (ms: number | null | undefined): string | null => (ms == null || !Number.isFinite(ms) ? null : new Date(ms).toISOString());
+// A stored ISO time, or null when it is missing or does not parse.
+const isoText = (text: string | undefined): string | null => (text && Number.isFinite(Date.parse(text)) ? new Date(Date.parse(text)).toISOString() : null);
 
 export function buildUsageReport(config: TeamAIConfig, state: PersistedState, options: UsageReportOptions): UsageReport {
   const now = options.now ?? Date.now(); const level = options.level ?? 'partial';
   const mask = redactor(config.accounts, level);
   const live = new Map((options.live ?? []).map((status) => [status.credentialId, status]));
+  const tokens = new Map((options.tokens ?? []).map((times) => [times.credentialId, times]));
   const providers = Object.fromEntries(PROVIDER_IDS.map((id) => [id, { summary: { accounts: 0, enabled: 0, available: 0, nextResetAt: null }, accounts: [] }])) as unknown as Record<ProviderId, UsageProviderReport>;
   const nextReset = Object.fromEntries(PROVIDER_IDS.map((id) => [id, null])) as Record<ProviderId, number | null>;
   config.accounts.forEach((account, index) => {
-    const saved = state.accounts[account.credentialId]; const status = live.get(account.credentialId);
+    const saved = state.accounts[account.credentialId]; const status = live.get(account.credentialId); const token = tokens.get(account.credentialId);
     const windows: Record<string, UsageWindowReport> = {};
     for (const [name, window] of Object.entries(saved?.windows ?? {})) {
       // A window whose reset has passed no longer limits anything; the server
@@ -85,6 +96,8 @@ export function buildUsageReport(config: TeamAIConfig, state: PersistedState, op
       resetTickets: account.provider === 'claude' && saved?.resetCredits ? { general: saved.resetCredits.general, fable: saved.resetCredits.fable, nextExpiry: iso(saved.resetCredits.nextExpiry), readAt: iso(saved.resetCredits.readAt), stale: resetTicketsStale(saved.resetCredits, now) } : null,
       cooldownUntil: coolingDown ? iso(cooldownUntil) : null, cooldownReason: coolingDown ? status?.cooldownReason ?? null : null,
       error: error === null ? null : mask(error), errorKind: refreshErrorKind(saved), measureError: saved?.measureError ?? null, inflight: status ? status.inflight : null, available,
+      ownership: account.ownership === 'personal' ? 'personal' : 'company', loggedInAt: isoText(account.loggedInAt) ?? iso(token?.legacyLoggedInAt),
+      ...(options.tokens ? { tokenExpiresAt: iso(token?.tokenExpiresAt) } : {}),
     });
     group.summary.accounts++; if (account.enabled) group.summary.enabled++; if (available) group.summary.available++;
   });

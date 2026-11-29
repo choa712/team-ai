@@ -15,8 +15,9 @@ import { relayedCodexConfig } from './codex-config.js';
 import { launchCommand } from './launch.js';
 import { isRedactLevel } from './redact.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
+import { cloudStatus, linkCloud, reportCloud, runCloudLoop, unlinkCloud } from './cloud.js';
 import { ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
-import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsertAccount } from './storage.js';
+import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
 import { recordedSupervisorPid, runSupervisor } from './supervisor.js';
 import { runTui } from './tui.js';
 import { resolveInvocation } from './invocation.js';
@@ -28,11 +29,15 @@ const [command = 'help', ...args] = invocation;
 function provider(value?: string): ProviderId { const id = PROVIDER_IDS.find((x) => x === value); if (!id) throw new Error(`Provider must be ${PROVIDER_IDS.join(', ')}`); return id; }
 function flag(name: string): string | undefined { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; }
 function hasFlag(name: string): boolean { return args.includes(name); }
+// Arguments that are not flags, skipping the value of a flag that takes one.
+function positional(valueFlags: string[] = []): string[] { return args.filter((arg, i) => !arg.startsWith('--') && !valueFlags.includes(args[i - 1] ?? '')); }
 
 async function main(): Promise<void> {
   switch (command) {
-    case 'login': { const id = args[0] ? provider(args[0]) : await selectProvider('Login provider'); const result = await login(id); const account = await upsertAccount(id, result.label, result.credential); console.log(`Added ${id} account: ${account.label}`); break; }
-    case 'import': { const id = provider(args[0]); const results = await importAuth(id, flag('--from')); if (hasFlag('--dry-run')) { console.log(`Would import ${results.length} ${id} account(s); source and TeamAI state unchanged`); break; } for (const result of results) { const account = await upsertAccount(id, result.label, result.credential); console.log(`Imported ${id} account: ${account.label}`); } break; }
+    case 'login': { const named = positional()[0]; const id = named ? provider(named) : await selectProvider('Login provider'); const result = await login(id); const account = await upsertAccount(id, result.label, result.credential, { personal: hasFlag('--private') }); console.log(`Added ${id} account: ${account.label}${account.ownership === 'personal' ? ' (personal)' : ''}`); break; }
+    case 'import': { const id = provider(positional(['--from'])[0]); const results = await importAuth(id, flag('--from')); if (hasFlag('--dry-run')) { console.log(`Would import ${results.length} ${id} account(s); source and TeamAI state unchanged`); break; } for (const result of results) { const account = await upsertAccount(id, result.label, result.credential, { personal: hasFlag('--private') }); console.log(`Imported ${id} account: ${account.label}${account.ownership === 'personal' ? ' (personal)' : ''}`); } break; }
+    case 'ownership': await ownership(); break;
+    case 'cloud': await cloud(args[0]); break;
     case 'accounts': await accounts(args[0] ? provider(args[0]) : undefined); break;
     case 'enable': await toggle(true); break;
     case 'disable': await toggle(false); break;
@@ -77,12 +82,40 @@ async function selectProvider(promptLabel: string): Promise<ProviderId> {
 async function accounts(filter?: ProviderId): Promise<void> {
   const config = await loadConfig(); const state = await loadState();
   const list = config.accounts.filter((x) => !filter || x.provider === filter);
-  list.forEach((a, i) => { const s = state.accounts[a.credentialId]; const usage = s?.usage == null ? 'unknown' : `${Math.round(s.usage * 100)}%`; console.log(`${String(i + 1).padStart(2)}. ${a.provider.padEnd(7)} ${a.enabled ? 'on ' : 'off'} ${usage.padStart(7)} ${a.priority === null ? 'auto' : `#${a.priority}`} ${a.label}${a.fableOnly ? ' (fable only)' : ''}${resetTicketsNote(s?.resetCredits)}${errorNote(s)}`); });
+  list.forEach((a, i) => { const s = state.accounts[a.credentialId]; const usage = s?.usage == null ? 'unknown' : `${Math.round(s.usage * 100)}%`; console.log(`${String(i + 1).padStart(2)}. ${a.provider.padEnd(7)} ${a.enabled ? 'on ' : 'off'} ${usage.padStart(7)} ${a.priority === null ? 'auto' : `#${a.priority}`} ${a.label}${a.fableOnly ? ' (fable only)' : ''}${a.ownership === 'personal' ? ' (personal)' : ''}${resetTicketsNote(s?.resetCredits)}${errorNote(s)}`); });
 }
 function errorNote(saved: Parameters<typeof refreshErrorKind>[0]): string { const kind = refreshErrorKind(saved); return kind === 'unreachable' ? '  [retrying: token server unreachable]' : kind ? '  [error: re-login needed]' : ''; }
-async function toggle(enabled: boolean): Promise<void> { const id = provider(args[0]); const name = args.slice(1).join(' '); const config = await loadConfig(); const account = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!account) throw new Error('Account not found'); account.enabled = enabled; await saveConfig(config); console.log(`${enabled ? 'Enabled' : 'Disabled'} ${account.label}`); }
-async function fableOnly(): Promise<void> { const id = provider(args[0]); if (id !== 'claude') throw new Error('fable-only applies to Claude accounts only'); const mode = args.at(-1); const name = args.slice(1, -1).join(' '); if (mode !== 'on' && mode !== 'off') throw new Error('Use on or off'); const config = await loadConfig(); const account = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!account) throw new Error('Account not found'); account.fableOnly = mode === 'on' || undefined; await saveConfig(config); console.log(`Fable only ${mode}: ${account.label} (a running relay picks it up on R in the dashboard or teamai restart)`); }
-async function priority(): Promise<void> { const id = provider(args[0]); const rankRaw = args.at(-1); const name = args.slice(1, -1).join(' '); const config = await loadConfig(); const account = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!account) throw new Error('Account not found'); if (!rankRaw || (rankRaw !== 'auto' && (!Number.isInteger(Number(rankRaw)) || Number(rankRaw) < 1))) throw new Error('Priority must be a positive integer or auto'); account.priority = rankRaw === 'auto' ? null : Number(rankRaw); await saveConfig(config); console.log(`Priority ${account.priority ?? 'auto'}: ${account.label}`); }
+async function toggle(enabled: boolean): Promise<void> { const id = provider(args[0]); const name = args.slice(1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); found.enabled = enabled; await saveConfig(config); return found; }); console.log(`${enabled ? 'Enabled' : 'Disabled'} ${account.label}`); }
+async function fableOnly(): Promise<void> { const id = provider(args[0]); if (id !== 'claude') throw new Error('fable-only applies to Claude accounts only'); const mode = args.at(-1); const name = args.slice(1, -1).join(' '); if (mode !== 'on' && mode !== 'off') throw new Error('Use on or off'); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); found.fableOnly = mode === 'on' || undefined; await saveConfig(config); return found; }); console.log(`Fable only ${mode}: ${account.label} (a running relay picks it up on R in the dashboard or teamai restart)`); }
+// TeamAI Cloud reports the account as the user's own (personal) or the company's (plan 13, T7).
+async function ownership(): Promise<void> { const id = provider(args[0]); const mode = args.at(-1); const name = args.slice(1, -1).join(' '); if (mode !== 'personal' && mode !== 'company') throw new Error('Use personal or company'); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); if (mode === 'personal') found.ownership = 'personal'; else delete found.ownership; await saveConfig(config); return found; }); console.log(`Ownership ${mode}: ${account.label}`); }
+
+async function cloud(action?: string): Promise<void> {
+  if (action === 'link') {
+    const registration = args[1]; const url = flag('--url');
+    if (!registration || registration.startsWith('--') || !url) throw new Error('Usage: teamai cloud link <enrollment string> --url <server>');
+    const linked = await linkCloud(registration, url);
+    console.log(`Linked to ${linked.origin} as ${linked.machineName}.\nDevice key fingerprint: ${linked.fingerprint}\nThe dashboard lists this device as newly enrolled with the same fingerprint; compare the two.\nSend a report now with "teamai cloud push"; "teamai cloud run" or "teamai supervise" keep reporting every minute.`);
+    return;
+  }
+  if (action === 'push') {
+    const sent = await reportCloud();
+    console.log(`Report ${sent.outcome}${sent.status ? ` (HTTP ${sent.status})` : ''}: ${sent.accounts} account(s) from ${sent.live ? 'the running relay' : 'state.json'}, ${sent.events} event(s), ${sent.results} command result(s)${sent.executed ? `; carried out ${sent.executed} command(s)` : ''}.`);
+    if (!['sent', 'stale-seq', 'events-set-aside', 'unlinked'].includes(sent.outcome)) process.exitCode = 1;
+    return;
+  }
+  if (action === 'status') { console.log(await cloudStatus()); return; }
+  if (action === 'unlink') { console.log(await unlinkCloud()); return; }
+  if (action === 'run') {
+    const controller = new AbortController(); const stop = (): void => controller.abort();
+    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+    await runCloudLoop({ signal: controller.signal, log: (line) => console.log(`${new Date().toISOString()} ${line}`) });
+    return;
+  }
+  throw new Error('Usage: teamai cloud link <enrollment string> --url <server> | push | status | unlink | run');
+}
+
+async function priority(): Promise<void> { const id = provider(args[0]); const rankRaw = args.at(-1); const name = args.slice(1, -1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); if (!rankRaw || (rankRaw !== 'auto' && (!Number.isInteger(Number(rankRaw)) || Number(rankRaw) < 1))) throw new Error('Priority must be a positive integer or auto'); found.priority = rankRaw === 'auto' ? null : Number(rankRaw); await saveConfig(config); return found; }); console.log(`Priority ${account.priority ?? 'auto'}: ${account.label}`); }
 
 // Live from the server's control port when it answers, else the same report
 // built from state.json — so the command works whether or not a relay runs.
@@ -250,8 +283,8 @@ Usage:
   teamai codex [CODEX_ARGS...]         Start a relayed Codex session
   teamai grok [GROK_ARGS...]           Start a relayed Grok session
   teamai session [CLIENT_ARGS...]      Choose Claude, Codex or Grok
-  teamai login [claude|codex|grok]
-  teamai import <claude|codex|grok> [--from PATH] [--dry-run]
+  teamai login [claude|codex|grok] [--private]
+  teamai import <claude|codex|grok> [--from PATH] [--dry-run] [--private]
   teamai accounts [claude|codex|grok]
   teamai start|restart|status|stop|supervise
   teamai codex-app bind|unbind|status
@@ -261,6 +294,11 @@ Usage:
   teamai enable|disable <provider> <account>
   teamai priority <provider> <account> <rank|auto>
   teamai fable-only claude <account> on|off
+  teamai ownership <provider> <account> personal|company
+                                       What TeamAI Cloud is told about the account
+  teamai cloud link <enrollment string> --url <server>
+  teamai cloud push|status|unlink|run  Report this device's accounts to TeamAI
+                                       Cloud (no token is ever sent)
   teamai capture [--redact partial|full|none] [--out DIR]
                                        Save the dashboard as .txt and .png,
                                        account addresses masked (no TTY needed)

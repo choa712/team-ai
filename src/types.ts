@@ -20,6 +20,13 @@ export interface StoredAccount {
   // model is served while it has Fable budget left. Once its Fable window is
   // spent, Fable spills to the pool and this account serves other models.
   fableOnly?: boolean;
+  // TeamAI Cloud (plan section 13, T7): 'personal' marks an account the user
+  // declared their own (`--private`, `teamai ownership`); absent means company.
+  // It is a declaration the server may override, never a routing input.
+  ownership?: 'personal';
+  // When this account was last signed in or imported (ISO). The cloud report
+  // carries it so a re-login is seen to clear a refused refresh.
+  loggedInAt?: string;
   credentialId: string;
   createdAt: string;
 }
@@ -37,6 +44,10 @@ export interface OAuthCredential {
   // person, but one email can hold a personal plan and a Team seat at once, and
   // each organization has its own subscription and usage limits.
   organizationId?: string;
+  // Written by the pre-team-share fork at each explicit login (epoch ms). This
+  // build no longer writes it; the relay still reads it as the login time of an
+  // account whose config has none.
+  loggedInAt?: number;
 }
 
 export interface TeamAIConfig {
@@ -153,7 +164,18 @@ export interface PersistedState {
   // reject on version grounds, leaving every account unmeasured until real
   // traffic reseeds the template.
   probes?: Partial<Record<ProviderId, ProbeTemplate>>;
+  // Typed account events for TeamAI Cloud (signals.ts), kept until the
+  // collector has read them, so a restart does not drop unread ones.
+  signals?: SignalState;
 }
+
+// One typed account event (plan section 13's table). `account` is the TeamAI
+// account key (StoredAccount.id); the collector turns it into the cloud id.
+export type SignalKind = 'refresh.refused' | 'refresh.recovered' | 'request.forbidden' | 'quota.rejected' | 'subscription.changed';
+export interface Signal { id: number; at: number; kind: SignalKind; provider: ProviderId; account: string; detail?: Record<string, number | string> }
+// next: the id the next event gets. marks: what each account last signalled,
+// so one condition gives one event (a refusal, a subscription code, a window).
+export interface SignalState { next: number; items: Signal[]; marks: Record<string, string> }
 
 // 'unreachable' and 'refused' come from a token refresh. 'blocked' is not a token
 // problem: upstream refuses OAuth for the account's organization (Anthropic does
@@ -198,6 +220,9 @@ export interface LiveAccountStatus {
   cooldownUntil: number | null;
   cooldownReason: RuntimeAccount['cooldownReason'];
 }
+
+// Token times only the relay can read, since only it opens credentials.json.
+export interface AccountTokenTimes { credentialId: string; tokenExpiresAt: number | null; legacyLoggedInAt: number | null }
 
 export interface FailureDecision {
   // 'quota' benches the whole account; 'model-quota' means only the

@@ -273,6 +273,10 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 **额度耗尽时提醒。** 用 cron 或 LaunchAgent 定期读取摘要，在 `available` 降到 0 时发通知；列出 `errorKind` 为 `refused` 的账号，就能知道哪些需要重新 `teamai login`（`unreachable` 表示中继正在自动重试；`blocked` 表示组织拒绝 OAuth，请检查该账号的付款）。`measureError` 说明最近一次用量读取失败的原因（`403`、`timeout`），测量成功后变为 `null`。
 
+## TeamAI Cloud (`teamai cloud`)
+
+> 本节尚未翻译。请参阅英文 README 的 [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud)。`teamai cloud`、`teamai ownership`、`login` 与 `import` 的 `--private`，以及 `GET /usage` 新增的 `ownership`、`loggedInAt`、`tokenExpiresAt` 字段也在那里说明。
+
 ## 配置
 
 配置和凭据存放在 `$TEAMAI_HOME` 中，若未设置则依次回退到 `$XDG_CONFIG_HOME/teamai` 和 `~/.config/teamai`。各代理均绑定在 `127.0.0.1` 上，并要求提供一个自动生成的本地客户端令牌。

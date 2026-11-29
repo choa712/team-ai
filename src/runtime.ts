@@ -9,6 +9,7 @@ import { providers } from './providers.js';
 import { appendLog, defaultConfig, loadConfig, loadCredentials, loadState, paths, providerPort, readCredentialsText, saveCredentialsIfUnchanged, saveState } from './storage.js';
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
+import { serveSignals, SignalLog } from './signals.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
@@ -55,6 +56,10 @@ export async function runServer(): Promise<void> {
   const pools = PROVIDER_IDS.map((id) => new AccountPool(providers[id], config.accounts, credentials, state, config.switchThreshold, config.maxConcurrentPerAccount, config.fableReserveThreshold ?? 0.8));
   if (pools.every((p) => p.accounts.length === 0)) throw new Error('No accounts configured');
   let saveTimer: NodeJS.Timeout | null = null; let saving = Promise.resolve(); const events = [...(state.events || [])].slice(-200); const notices = [...(state.notices || [])].slice(-NOTICE_LIMIT);
+  // Typed account events for TeamAI Cloud, saved with the state; recording one
+  // schedules a save (persist is declared below and only called once requests flow).
+  const signals = new SignalLog(state.signals, () => persist());
+  for (const pool of pools) pool.signals = signals;
   // Every save first adopts any credential the TUI wrote since (a re-login),
   // then writes memory back — so a fresh token is picked up within a save
   // interval instead of being overwritten by the stale one it replaced.
@@ -73,7 +78,7 @@ export async function runServer(): Promise<void> {
     const generation = ++saveGeneration; const current = (): boolean => generation === saveGeneration;
     const snapshot = await readCredentialsText(); const updated = (snapshot ? JSON.parse(snapshot) : {}) as Record<string, OAuthCredential>;
     const adopted = pools.reduce((n, p) => n + p.adoptCredentials(updated), 0); if (adopted) record(`Adopted ${adopted} re-logged credential(s)`, true);
-    const next: PersistedState = { version: 1, accounts: {}, events, notices }; pools.forEach((p) => p.exportState(next)); for (const p of pools) for (const a of p.accounts) updated[a.credentialId] = a.credential;
+    const next: PersistedState = { version: 1, accounts: {}, events, notices, signals: signals.export() }; pools.forEach((p) => p.exportState(next)); for (const p of pools) for (const a of p.accounts) updated[a.credentialId] = a.credential;
     const lines = pendingLog.splice(0);
     const [, written] = await Promise.all([saveState(next, async () => current()), saveCredentialsIfUnchanged(updated, snapshot, current), appendLog(paths().events, lines).catch((error: Error) => console.log(`[TeamAI] activity log unwritable: ${error.message}`))]);
     if (!written && current()) persist('Credentials changed on disk during a save; saving again', true);
@@ -218,15 +223,27 @@ export async function runServer(): Promise<void> {
         const snapshot: PersistedState = { version: 1, accounts: {} }; pools.forEach((p) => p.exportState(snapshot));
         // Labels, enabled flags and the switch threshold can change under a
         // running server (the TUI edits config.json), so read them fresh.
-        return buildUsageReport(await loadConfig(), snapshot, { source: 'live', level, live: pools.flatMap((p) => p.liveStatus()) });
+        return buildUsageReport(await loadConfig(), snapshot, { source: 'live', level, live: pools.flatMap((p) => p.liveStatus()), tokens: pools.flatMap((p) => p.tokenTimes()) });
       });
+      return;
+    }
+    // Typed account events for the TeamAI Cloud collector, after its cursor (signals.ts).
+    if (req.method === 'GET' && url.pathname === '/events') { serveSignals(url, res, signals); return; }
+    // Re-read the fleet from config.json without measuring anything: the cloud
+    // collector flips `enabled` the way `teamai disable` does and asks the pools
+    // to take it now, then checks the answer to see that they did. /probe would
+    // do the same sync but also re-measure, which can spend quota.
+    if (req.method === 'POST' && url.pathname === '/sync') {
+      const result = await syncPools(pools);
+      if (result.added || result.removed) persist(`Fleet updated: ${result.added} added, ${result.removed} removed`, true);
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(result));
       return;
     }
     if (!req.url?.startsWith('/probe')) { res.writeHead(404).end('{}'); return; }
     // Pick up accounts added or removed by the TUI (a separate process) before
     // measuring, so `R` reflects the current fleet without a server restart.
-    const [latestConfig, latestCredentials] = await Promise.all([loadConfig(), loadCredentials()]);
-    const changes = pools.map((p) => p.sync(latestConfig.accounts, latestCredentials)).reduce((a, b) => ({ added: a.added + b.added, removed: a.removed + b.removed }), { added: 0, removed: 0 });
+    const { added, removed } = await syncPools(pools); const changes = { added, removed };
     if (changes.added || changes.removed) {
       persist(`Fleet updated: ${changes.added} added, ${changes.removed} removed`, true);
     }
@@ -266,6 +283,26 @@ export async function runServer(): Promise<void> {
     await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(0);
   };
   process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+}
+
+// POST /sync: take config.json and credentials.json into the pools without
+// measuring anything, and answer with what each pool now holds, so the caller
+// can see an account it switched off is off where routing looks.
+// One update at a time, each reading the files in its own turn: a /probe that
+// read config.json before a /sync applied a block would otherwise apply its older
+// read afterwards and turn the account back on.
+let poolUpdate: Promise<unknown> = Promise.resolve();
+type PoolSync = { added: number; removed: number; accounts: Array<{ provider: ProviderId; id: string; enabled: boolean }> };
+export function syncPools(pools: AccountPool[]): Promise<PoolSync> {
+  const turn = poolUpdate.then(() => applyFiles(pools));
+  poolUpdate = turn.catch(() => undefined);
+  return turn;
+}
+
+async function applyFiles(pools: AccountPool[]): Promise<PoolSync> {
+  const [latestConfig, latestCredentials] = await Promise.all([loadConfig(), loadCredentials()]);
+  const changes = pools.map((p) => p.sync(latestConfig.accounts, latestCredentials)).reduce((a, b) => ({ added: a.added + b.added, removed: a.removed + b.removed }), { added: 0, removed: 0 });
+  return { ...changes, accounts: pools.flatMap((p) => p.accounts.map((a) => ({ provider: p.provider.id, id: a.id, enabled: a.enabled }))) };
 }
 
 // Remove server.json only while it still names this process. A restart lets the

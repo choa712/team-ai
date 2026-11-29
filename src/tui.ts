@@ -6,7 +6,7 @@ import { copyImageToClipboard, revealInFolder } from './desktop.js';
 import { buildFrame, color, DISPLAY_ITEMS, displayOrder, ESC, remeasured, SPINNER, toggleShown, visibleProviders, type FrameMode, type RemeasureView } from './frame.js';
 import type { RedactLevel } from './redact.js';
 import { ownsServerPid, recordedServerPid, releaseServerFile, runningPid } from './runtime.js';
-import { loadConfig, loadState, paths, removeAccount, saveConfig, upsertAccount } from './storage.js';
+import { loadConfig, loadState, paths, removeAccount, saveConfig, upsertAccount, withConfigLock } from './storage.js';
 import { recordedSupervisorPid } from './supervisor.js';
 import type { PersistedState, ProviderId, StoredAccount, TeamAIConfig } from './types.js';
 import type { UsageAccountReport, UsageReport } from './usage.js';
@@ -48,7 +48,7 @@ export async function runTui(): Promise<void> {
   const move = async (delta: number): Promise<void> => { const accounts = await rows(); const index = Math.max(0, accounts.findIndex((a) => a.credentialId === selectedId)); selectedId = accounts[Math.min(accounts.length - 1, Math.max(0, index + delta))]?.credentialId || null; };
   // Only a row on screen can be changed: with its section hidden, the stale
   // selection must not toggle an account nobody can see.
-  const mutate = async (fn: (account: StoredAccount, accounts: StoredAccount[]) => void): Promise<void> => { const config = await loadConfig(); const account = selected(ordering(config, await loadState())); if (!account) return; fn(account, config.accounts); await saveConfig(config); await restartDaemon(); };
+  const mutate = async (fn: (account: StoredAccount, accounts: StoredAccount[]) => void): Promise<void> => { const changed = await withConfigLock(async () => { const config = await loadConfig(); const account = selected(ordering(config, await loadState())); if (!account) return false; fn(account, config.accounts); await saveConfig(config); return true; }); if (changed) await restartDaemon(); };
   // Fleet-wide quota re-measure. The server owns the pools (and the committed
   // probe template), so this asks it over the local control channel rather than
   // restarting it — a restart only re-read profiles and left every bar blank.
@@ -145,7 +145,7 @@ export async function runTui(): Promise<void> {
       if (key === '\x1b[A' || key === 'k') viewCursor = Math.max(0, viewCursor - 1);
       else if (key === '\x1b[B' || key === 'j') viewCursor = Math.min(DISPLAY_ITEMS.length - 1, viewCursor + 1);
       // Display only: saved straight to config, no relay restart.
-      else if (key === ' ' || key === '\r') { const item = DISPLAY_ITEMS[viewCursor]!; const config = await loadConfig(); const now = toggleShown(config, item.key); await saveConfig(config); message = `${item.label} ${now ? 'shown' : 'hidden'}`; }
+      else if (key === ' ' || key === '\r') { const item = DISPLAY_ITEMS[viewCursor]!; const now = await withConfigLock(async () => { const config = await loadConfig(); const shown = toggleShown(config, item.key); await saveConfig(config); return shown; }); message = `${item.label} ${now ? 'shown' : 'hidden'}`; }
     } else if (mode === 'order') {
       if (key === 'a' || key === 'c') { await mutate((account) => { account.priority = null; }); }
       else if (key === '\x1b[A' || key === 'k') await mutate((account) => { account.priority = Math.max(1, (account.priority ?? 2) - 1); });

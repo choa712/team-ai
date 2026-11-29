@@ -325,6 +325,10 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 **Avisar cuando se agote.** Un cron o un LaunchAgent puede consultar el resumen y enviar una notificación cuando `available` llegue a 0, o listar las cuentas cuyo `errorKind` sea `refused` para saber cuáles necesitan `teamai login` de nuevo (`unreachable` significa que el relay está reintentando por su cuenta; `blocked` significa que la organización rechaza OAuth: revisa la facturación de esa cuenta). `measureError` indica por qué falló la última lectura de uso (`403`, `timeout`) y vuelve a `null` en cuanto llega una lectura.
 
+## TeamAI Cloud (`teamai cloud`)
+
+> Esta sección aún no está traducida. Consulte [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) en el README en inglés, que también describe `teamai cloud`, `teamai ownership`, `--private` en `login` e `import`, y los campos `ownership`, `loggedInAt` y `tokenExpiresAt` de `GET /usage`.
+
 ## Configuración
 
 La configuración y las credenciales viven en `$TEAMAI_HOME`, con respaldo en

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { renameSync, writeFileSync } from 'node:fs';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { legacyPorts, listenersHealthy, recordedServerPid, runningPid } from '../src/runtime.js';
+import { legacyPorts, listenersHealthy, recordedServerPid, runningPid, syncPools } from '../src/runtime.js';
+import type { AccountPool } from '../src/account-pool.js';
 import { defaultConfig, paths, saveConfig } from '../src/storage.js';
-import type { TeamAIConfig } from '../src/types.js';
+import type { StoredAccount, TeamAIConfig } from '../src/types.js';
 
 const config = (proxy: Partial<TeamAIConfig['proxy']>): TeamAIConfig => ({ ...defaultConfig(), proxy: { ...defaultConfig().proxy, ...proxy } });
 const defaults = defaultConfig().proxy;
@@ -70,6 +72,29 @@ test('a live PID is unhealthy when the authenticated control port is not answeri
     assert.equal(await runningPid(), null, 'health requires the control endpoint, not only kill(pid, 0)');
   } finally {
     if (control.listening) await new Promise<void>((resolve) => control.close(() => resolve()));
+    if (oldHome === undefined) delete process.env.TEAMAI_HOME; else process.env.TEAMAI_HOME = oldHome;
+  }
+});
+
+test('pool updates run one at a time, each reading config.json in its own turn', async () => {
+  const oldHome = process.env.TEAMAI_HOME;
+  try {
+    process.env.TEAMAI_HOME = await mkdtemp(join(tmpdir(), 'teamai-sync-'));
+    const account = (enabled: boolean): StoredAccount => ({ id: 'acct', provider: 'codex', label: 'a@example.com', enabled, priority: null, credentialId: 'codex:acct', createdAt: '' });
+    await saveConfig({ ...defaultConfig(), accounts: [account(true)] });
+    const applied: boolean[] = [];
+    const pool = {
+      provider: { id: 'codex' }, accounts: [],
+      sync(stored: StoredAccount[]) {
+        applied.push(stored[0]!.enabled);
+        // While the first update applies its read, a block lands in config.json (written the way saveConfig writes).
+        if (applied.length === 1) { const next = `${paths().config}.next`; writeFileSync(next, JSON.stringify({ ...defaultConfig(), accounts: [account(false)] })); renameSync(next, paths().config); }
+        return { added: 0, removed: 0 };
+      },
+    } as unknown as AccountPool;
+    await Promise.all([syncPools([pool]), syncPools([pool])]);
+    assert.deepEqual(applied, [true, false], 'the second update read the file after the first one applied, so the block holds');
+  } finally {
     if (oldHome === undefined) delete process.env.TEAMAI_HOME; else process.env.TEAMAI_HOME = oldHome;
   }
 });

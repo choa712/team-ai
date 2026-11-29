@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { loadConfig, paths } from './storage.js';
 import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile } from './runtime.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
+import { runCloudLoop } from './cloud.js';
 
 const numberFromEnv = (name: string, fallback: number): number => {
   const parsed = Number(process.env[name]);
@@ -156,7 +157,12 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
     if (taken) console.error(`[TeamAI] supervisor took over from unsupervised server pid=${taken}`);
   } catch (error) { await removeOwnRecord(); throw error; }
   let stopping = options.signal?.aborted ?? false; let child: ChildProcess | null = null; let backoffMs = initialBackoffMs;
-  const stop = (): void => { stopping = true; if (child) signalTerm(child); };
+  // TeamAI Cloud reporting rides on the supervisor, which is what launchd keeps
+  // alive. It idles while the device is not linked, so linking later needs no
+  // restart; its failures are its own and never touch the relay.
+  const cloud = new AbortController();
+  const cloudLoop = runCloudLoop({ signal: cloud.signal, idleWhenUnlinked: true }).catch((error: Error) => console.error(`[TeamAI] cloud: stopped: ${error.message}`));
+  const stop = (): void => { stopping = true; cloud.abort(); if (child) signalTerm(child); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   options.signal?.addEventListener('abort', stop, { once: true });
   try {
@@ -180,6 +186,7 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
       if (!stopping) { await wait(backoffMs); backoffMs = Math.min(backoffMs * 2, maxBackoffMs); }
     }
   } finally {
+    cloud.abort(); await cloudLoop;
     process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
     options.signal?.removeEventListener('abort', stop);
     await removeOwnRecord();
