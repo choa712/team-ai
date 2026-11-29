@@ -121,7 +121,8 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // re-reads config.json the way the relay does and answers with its accounts.
 // sync 'stale' answers with every account still on, as a relay that did not take the change;
 // 'reset' drops the connection, as a relay that is there but does not answer.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; calls: string[]; close(): Promise<void> }
+// `onSync` runs when /sync arrives, before it answers: what is on disk while a command is being carried out.
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
   const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
@@ -134,6 +135,7 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
     if (url.pathname === '/usage') return relay.usage === null ? json(404, {}) : json(200, relay.usage);
     if (url.pathname === '/events') { if (!relay.events) return json(404, {}); const after = Number(url.searchParams.get('after')); return json(200, { next: relay.events.next, events: relay.events.events.filter((e) => (e as { id: number }).id > after) }); }
     if (url.pathname === '/sync' && req.method === 'POST') {
+      await relay.onSync?.();
       if (relay.sync === 404) return json(404, {});
       if (relay.sync === 'reset') { req.socket.destroy(); return; }
       const config = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { accounts: Array<{ provider: string; id: string; enabled: boolean }> };

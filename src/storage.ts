@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { claudeOrganization, codexUserId } from './auth.js';
+import { withFileLock } from './process-identity.js';
 import type { OAuthCredential, PersistedState, ProviderId, StoredAccount, TeamAIConfig } from './types.js';
 
 const DEFAULT_GROK_PORT = 3458;
@@ -86,6 +87,10 @@ export async function appendLog(path: string, lines: string[], maxBytes = 8 * 10
 
 export async function loadConfig(): Promise<TeamAIConfig> { return readJson(paths().config, defaultConfig()); }
 export async function saveConfig(config: TeamAIConfig): Promise<void> { await atomicWrite(paths().config, config); }
+// Every read-modify-write of config.json holds this lock from the read to the
+// write. The TeamAI Cloud collector flips `enabled` in the background, and a
+// write from an older read would undo its block or drop an account added since.
+export async function withConfigLock<T>(fn: () => Promise<T>): Promise<T> { return withFileLock(`${paths().config}.lock`, fn); }
 export async function loadCredentials(): Promise<Record<string, OAuthCredential>> { return readJson(paths().credentials, {}); }
 export async function saveCredentials(value: Record<string, OAuthCredential>): Promise<void> { await atomicWrite(paths().credentials, value); }
 // The file exactly as stored, for a writer that must not overwrite what another
@@ -153,6 +158,10 @@ async function legacyClaudeAccount(config: TeamAIConfig, credentials: Record<str
 // `personal` marks the account the user's own for TeamAI Cloud (`--private`);
 // without it a re-login keeps whatever ownership the account already had.
 export async function upsertAccount(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean } = {}): Promise<StoredAccount> {
+  return withConfigLock(() => upsertLocked(provider, label, credential, options));
+}
+
+async function upsertLocked(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean }): Promise<StoredAccount> {
   const config = await loadConfig();
   const credentials = await loadCredentials();
   const key = accountKey(credential);
@@ -173,8 +182,10 @@ export async function upsertAccount(provider: ProviderId, label: string, credent
 }
 
 export async function removeAccount(credentialId: string): Promise<boolean> {
-  const config = await loadConfig(); const credentials = await loadCredentials(); const before = config.accounts.length;
-  config.accounts = config.accounts.filter((account) => account.credentialId !== credentialId); delete credentials[credentialId];
-  if (config.accounts.length === before) return false;
-  await Promise.all([saveConfig(config), saveCredentials(credentials)]); return true;
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const credentials = await loadCredentials(); const before = config.accounts.length;
+    config.accounts = config.accounts.filter((account) => account.credentialId !== credentialId); delete credentials[credentialId];
+    if (config.accounts.length === before) return false;
+    await Promise.all([saveConfig(config), saveCredentials(credentials)]); return true;
+  });
 }

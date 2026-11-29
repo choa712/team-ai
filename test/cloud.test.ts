@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { cloudStatus, linkCloud, loadCloud, nextReportIn, reportCloud, runCloudLoop, unlinkCloud, type ReportSummary } from '../src/cloud.js';
 import { cloudAccountId, cloudOrigin, eventProblem, parseRegistration } from '../src/cloud-protocol.js';
-import { defaultConfig, paths } from '../src/storage.js';
+import { defaultConfig, loadConfig, paths, saveConfig, withConfigLock } from '../src/storage.js';
 import { buildUsageReport } from '../src/usage.js';
 import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, serverKeyPair, type FakeCloud, type FakeRelay } from './cloud-fake.js';
@@ -448,6 +448,71 @@ test('a relay that is there but does not answer gets failed; one that is not run
       assert.deepEqual((await loadCloud())!.results.map((r) => r.result), [expected], relay ? 'the relay may still route on the old flag' : 'the relay starts from config.json');
     } finally { await done(w); }
   }
+});
+
+test('a command is checked against the clock when it runs: one that expired while the answer was on the way is refused', async () => {
+  const w = await world();
+  try {
+    const carol = cloudAccountId('codex', CAROL.id);
+    // Valid for one to two more seconds when the report starts; the answer takes 2.5 seconds.
+    const command = w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'account.disable', provider: 'codex', accountId: carol, expiresAt: inSeconds(2) });
+    w.cloud.answers = [() => ({ status: 200, body: { seqAccepted: true, eventsAckedTo: 0, eventsRenumber: [], commandResultsAcked: [], commands: [command] }, delayMs: 2_500 })];
+    assert.equal((await reportCloud()).executed, 0);
+    assert.deepEqual((await loadCloud())!.results.map((r) => [r.result, r.reason]), [['rejected', 'expired']]);
+    assert.equal((await loadConfig()).accounts.find((a) => a.id === CAROL.id)!.enabled, true, 'nothing ran');
+  } finally { await done(w); }
+});
+
+test('a disable is saved as running before the account is touched, and finished at the next report if the process stopped', async () => {
+  const w = await world();
+  try {
+    const carol = cloudAccountId('codex', CAROL.id); const id = commandId();
+    const seen: Array<string | undefined> = [];
+    w.relay.onSync = async () => { seen.push((await loadCloud())?.running?.id); };
+    w.cloud.commands = [w.cloud.signCommand({ id, cmdSeq: 1, kind: 'account.disable', provider: 'codex', accountId: carol, expiresAt: inSeconds(600) })];
+    await reportCloud();
+    assert.deepEqual(seen, [id], 'on disk while the relay takes it');
+    assert.equal((await loadCloud())!.running, undefined, 'cleared with its result');
+    // The process stopped after saving the number and before the result: the state that leaves behind.
+    const stopped = commandId();
+    const store = (await loadCloud())!;
+    store.cmdSeqs[`codex:${cloudAccountId('codex', BOB.id)}`] = 1;
+    store.running = { id: stopped, kind: 'account.disable', provider: 'codex', localId: BOB.id, account: 'b••@ex•••••.com' };
+    await writeFile(paths().cloud, JSON.stringify(store));
+    w.relay.onSync = undefined;
+    await reportCloud();
+    assert.equal((await loadConfig()).accounts.find((a) => a.id === BOB.id)!.enabled, false, 'finished without being sent again');
+    assert.deepEqual(w.cloud.reports.at(-1)!.body.commandResults.find((r) => r.id === stopped), { id: stopped, result: 'done', reason: null }, 'this report carries its result');
+    // Sent again after all: answered the same, not refused as stale, and not run twice.
+    w.cloud.commands = [w.cloud.signCommand({ id: stopped, cmdSeq: 1, kind: 'account.disable', provider: 'codex', accountId: cloudAccountId('codex', BOB.id), expiresAt: inSeconds(600) })];
+    const syncs = w.relay.calls.filter((c) => c === 'POST /sync').length;
+    await reportCloud();
+    assert.deepEqual((await loadCloud())!.results.map((r) => [r.id, r.result]), [[stopped, 'done']]);
+    assert.equal(w.relay.calls.filter((c) => c === 'POST /sync').length, syncs);
+  } finally { await done(w); }
+});
+
+test('a disable waits for a config change in progress and keeps it: config.json writers share one lock', async () => {
+  const w = await world();
+  try {
+    const carol = cloudAccountId('codex', CAROL.id);
+    w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'account.disable', provider: 'codex', accountId: carol, expiresAt: inSeconds(600) })];
+    let pending: Promise<ReportSummary> | undefined;
+    await withConfigLock(async () => {
+      // Read before the command runs, as a login or the dashboard would, and written after it would have run.
+      const config = await loadConfig();
+      pending = reportCloud();
+      while (w.cloud.reports.length === 0) await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      config.accounts.push({ id: 'erin-key', provider: 'claude', label: 'erin@example.com', enabled: true, priority: null, credentialId: 'claude:erin', createdAt: created });
+      await saveConfig(config);
+    });
+    await pending;
+    const accounts = (await loadConfig()).accounts;
+    assert.equal(accounts.find((a) => a.id === CAROL.id)!.enabled, false, 'the disable holds');
+    assert.ok(accounts.some((a) => a.id === 'erin-key'), 'the account added meanwhile stays');
+    assert.deepEqual((await loadCloud())!.results.map((r) => r.result), ['done']);
+  } finally { await done(w); }
 });
 
 test('a cleanup carried out but not finished (the process stopped) finishes when it comes again', async () => {
