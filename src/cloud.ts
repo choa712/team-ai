@@ -31,10 +31,11 @@ export interface CommandResult { id: string; result: 'done' | 'rejected' | 'fail
 // A command as `teamai cloud status` shows it: what came, to which account, and what the device did.
 export interface CommandRecord extends CommandResult { at: string; kind: string; provider?: CloudProvider; account?: string }
 
-// Saved with the command's number, before the account is touched. If the process
-// stops before the result is recorded, the next report finishes it first: the
-// command passed every check when it came, and a resend of it would now be stale.
-interface RunningCommand { id: string; kind: 'account.disable' | 'account.enable'; provider: CloudProvider; localId: string; account?: string }
+// A disable or enable saved with its number, before the account is touched, and
+// kept until it has a result. If the process stops, the next report goes on with
+// it: it passed every check when it came, and a resend of it would now be stale.
+// `written` records that config.json holds the change; the relay may not yet.
+interface RunningCommand { id: string; kind: 'account.disable' | 'account.enable'; provider: CloudProvider; accountId: string; localId: string; account?: string; expiresAt: string; written?: boolean }
 
 export type ReportOutcome ='sent' | 'stale-seq' | 'events-set-aside' | 'state-refused' | 'unverified' | 'gone' | 'refused' | 'busy' | 'failed' | 'unreachable' | 'unlinked';
 
@@ -68,8 +69,8 @@ export interface CloudStore {
   quarantined: number;
   // The last cmdSeq carried out per account, `provider:id` (5.3 step 5).
   cmdSeqs: Record<string, number>;
-  // A disable or enable whose number is saved but whose result is not yet.
-  running?: RunningCommand;
+  // Disables and enables whose number is saved but whose result is not yet.
+  running?: RunningCommand[];
   commands: CommandRecord[];
   last?: { at: string; outcome: ReportOutcome; status?: number };
   lastAccepted?: string;
@@ -381,17 +382,20 @@ async function relayTakes(config: TeamAIConfig, provider: ProviderId, id: string
   return false;
 }
 
-// Flip `enabled` exactly as `teamai disable/enable` does, then have the relay take it.
-// The read and the write hold the config lock, so a login or a dashboard change
-// made meanwhile is neither lost nor undoes this; the relay wait is outside it.
-async function setEnabled(provider: ProviderId, id: string, enabled: boolean, signal?: AbortSignal): Promise<boolean> {
-  const config = await withConfigLock(async () => {
-    const current = await loadConfig();
-    const account = current.accounts.find((a) => a.provider === provider && a.id === id);
-    if (!account) return null;
-    account.enabled = enabled; await saveConfig(current); return current;
+// Flip `enabled` exactly as `teamai disable/enable` does, under the config lock,
+// so a login or a dashboard change made meanwhile is neither lost nor undoes it.
+// The expiry is checked once the lock is held, since waiting for it takes time.
+// An account already at that value needs no write: a command written just before
+// the process stopped is then finished, even after it expires.
+async function writeEnabled(provider: ProviderId, id: string, enabled: boolean, expiresAt: string): Promise<'written' | 'expired' | 'gone'> {
+  return withConfigLock(async () => {
+    const config = await loadConfig();
+    const account = config.accounts.find((a) => a.provider === provider && a.id === id);
+    if (!account) return 'gone';
+    if (account.enabled === enabled) return 'written';
+    if (!(Date.parse(expiresAt) > Date.now())) return 'expired';
+    account.enabled = enabled; await saveConfig(config); return 'written';
   });
-  return config ? relayTakes(config, provider, id, enabled, signal) : false;
 }
 
 function recordCommand(store: CloudStore, entry: Omit<CommandRecord, 'at'>, at: number): void {
@@ -399,14 +403,37 @@ function recordCommand(store: CloudStore, entry: Omit<CommandRecord, 'at'>, at: 
   store.results.push({ id: entry.id, result: entry.result, reason: entry.reason });
 }
 
-// Carry out the saved running command and record its result. Flipping `enabled`
-// to a fixed value twice does no harm, so one stopped half way is simply done again.
-async function finishRunning(store: CloudStore, signal?: AbortSignal): Promise<void> {
-  const running = store.running; if (!running) return;
-  let applied = false;
-  try { applied = await setEnabled(running.provider, running.localId, running.kind === 'account.enable', signal); } catch { applied = false; }
-  recordCommand(store, { id: running.id, kind: running.kind, provider: running.provider, ...(running.account ? { account: running.account } : {}), result: applied ? 'done' : 'failed', reason: applied ? null : 'local_error' }, Date.now());
-  delete store.running; await saveCloud(store);
+function settleRunning(store: CloudStore, entry: RunningCommand, result: CommandResult['result'], reason: CommandReason | null): void {
+  store.running = (store.running ?? []).filter((e) => e.id !== entry.id);
+  recordCommand(store, { id: entry.id, kind: entry.kind, provider: entry.provider, ...(entry.account ? { account: entry.account } : {}), result, reason }, Date.now());
+}
+
+// One step for a disable or enable under way. The config write happens only
+// before the command expires. Once written, the relay is asked again at every
+// report until it takes the change: only an expired command is answered failed,
+// so a relay that missed one /sync does not leave a block undone for good.
+async function advance(store: CloudStore, entry: RunningCommand, signal?: AbortSignal): Promise<void> {
+  const expired = (): boolean => !(Date.parse(entry.expiresAt) > Date.now());
+  const enabled = entry.kind === 'account.enable';
+  if (!entry.written) {
+    let step: 'written' | 'expired' | 'gone' | 'busy';
+    try { step = await writeEnabled(entry.provider, entry.localId, enabled, entry.expiresAt); } catch { step = 'busy'; }
+    if (step === 'expired') settleRunning(store, entry, 'rejected', 'expired');
+    else if (step === 'gone') settleRunning(store, entry, 'failed', 'local_error');
+    else if (step === 'busy') { if (expired()) settleRunning(store, entry, 'failed', 'local_error'); }
+    else entry.written = true;
+    await saveCloud(store);
+    if (!entry.written) return;
+  }
+  let taken = false;
+  try { taken = await relayTakes(await loadConfig(), entry.provider, entry.localId, enabled, signal); } catch { taken = false; }
+  if (taken) settleRunning(store, entry, 'done', null);
+  else if (expired()) settleRunning(store, entry, 'failed', 'local_error');
+  await saveCloud(store);
+}
+
+async function advanceRunning(store: CloudStore, signal?: AbortSignal): Promise<void> {
+  for (const entry of [...(store.running ?? [])]) await advance(store, entry, signal);
 }
 
 interface CommandsOutcome { executed: number; unlinkId: string | null }
@@ -417,6 +444,8 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
   const record = (entry: Omit<CommandRecord, 'at'>): void => recordCommand(store, entry, now);
   const handle = async (item: unknown): Promise<void> => {
     const id = field(item, 'id');
+    // Sent again while still under way: its result goes out once it has one.
+    if (typeof id === 'string' && store.running?.some((e) => e.id === id)) return;
     // A command sent again before its result was acknowledged gets the same answer; nothing runs twice (5.3 step 5).
     const seen = typeof id === 'string' ? store.commands.find((c) => c.id === id) : undefined;
     if (seen) {
@@ -445,11 +474,14 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     const seqKey = `${command.provider}:${command.accountId}`;
     if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }
     // The number is on disk before anything is done or answered, so a late older command cannot undo this one (5.3 step 6).
-    // The command is saved with it as running, so a stop in between finishes it at the next report instead of losing it.
+    // The command is saved with it as under way, so a stop in between goes on at the next report instead of losing it.
     store.cmdSeqs[seqKey] = command.cmdSeq;
-    store.running = { id: command.id, kind: command.kind, provider: command.provider, localId: account.id, ...(label ? { account: label } : {}) };
+    // A newer command for the account ends an older one still under way for it.
+    for (const older of (store.running ?? []).filter((e) => e.provider === command.provider && e.accountId === command.accountId)) settleRunning(store, older, 'rejected', 'stale');
+    const entry: RunningCommand = { id: command.id, kind: command.kind, provider: command.provider, accountId: command.accountId, localId: account.id, ...(label ? { account: label } : {}), expiresAt: command.expiresAt };
+    store.running = [...(store.running ?? []), entry];
     await saveCloud(store);
-    await finishRunning(store, signal);
+    await advance(store, entry, signal);
     outcome.executed++;
   };
   // Each result is on disk before the next command runs: one applied and then lost would be answered stale when it comes again.
@@ -505,8 +537,8 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     const store = await loadCloud();
     if (!store?.collectorId || !store.serverPublicKey || !store.serverFingerprint) throw new Error('This device is not linked. Run "teamai cloud link <enrollment string> --url <server>" first.');
     const serverKey = serverKeyFromSpki(store.serverPublicKey); if (!serverKey) throw new Error(`${paths().cloud} holds no usable server key`);
-    // A disable or enable the process stopped in the middle of is finished first, so this report carries its result and the state after it.
-    await finishRunning(store, options.signal);
+    // Commands under way (the process stopped, or the relay did not take the change yet) go on first, so this report carries their results and the state after them.
+    await advanceRunning(store, options.signal);
     const config = await loadConfig(); const now = Date.now();
     const view = await readRelay(config, store.eventCursor, options.signal);
     ingest(store, view, now);
@@ -581,6 +613,7 @@ export async function cloudStatus(): Promise<string> {
   if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
   if (store.staleSeqs) lines.push(`  warning        the server took ${store.staleSeqs} report(s) as old. If this keeps happening, the device key may be in use elsewhere.`);
   if (store.gone) lines.push(`  the server says this device is unlinked (since ${store.gone}). Run "teamai cloud unlink" to delete its key here.`);
+  for (const e of store.running ?? []) lines.push(`  under way      ${printable(e.kind)} ${e.provider}${e.account ? ` ${e.account}` : ''} until ${e.expiresAt}${e.written ? ', waiting for the relay to take it' : ''}`);
   const recent = store.commands.slice(-10).reverse();
   lines.push(recent.length ? '  commands (latest first):' : '  commands       none received');
   for (const c of recent) lines.push(`    ${c.at}  ${printable(c.kind)}${c.provider ? ` ${c.provider}` : ''}${c.account ? ` ${c.account}` : ''} → ${c.result}${c.reason ? ` (${c.reason})` : ''}`);

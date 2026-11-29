@@ -469,7 +469,11 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   and the server's cleanup after an administrator unlinks the device. Each must
   carry a valid server signature for this device, be unexpired and newer than
   the last one run for that account; anything else is refused and reported with
-  a fixed reason. Nothing else is ever run.
+  a fixed reason. Nothing else is ever run. The change is written only while
+  the command is unexpired. If the relay does not take it, it is asked again at
+  every report, and the result is `failed` only once the command has expired. A
+  newer command for the same account ends one still under way (`stale`).
+  `status` lists the commands under way.
 - **Files.** `$TEAMAI_HOME/teamai-cloud.json` (mode `0600`) holds the device key, the
   pinned server key, report and event numbers and the outbox. Events and results
   are deleted only when a signed answer acknowledges them, so nothing is lost

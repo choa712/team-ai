@@ -243,8 +243,7 @@ export async function runServer(): Promise<void> {
     if (!req.url?.startsWith('/probe')) { res.writeHead(404).end('{}'); return; }
     // Pick up accounts added or removed by the TUI (a separate process) before
     // measuring, so `R` reflects the current fleet without a server restart.
-    const [latestConfig, latestCredentials] = await Promise.all([loadConfig(), loadCredentials()]);
-    const changes = pools.map((p) => p.sync(latestConfig.accounts, latestCredentials)).reduce((a, b) => ({ added: a.added + b.added, removed: a.removed + b.removed }), { added: 0, removed: 0 });
+    const { added, removed } = await syncPools(pools); const changes = { added, removed };
     if (changes.added || changes.removed) {
       persist(`Fleet updated: ${changes.added} added, ${changes.removed} removed`, true);
     }
@@ -289,7 +288,18 @@ export async function runServer(): Promise<void> {
 // POST /sync: take config.json and credentials.json into the pools without
 // measuring anything, and answer with what each pool now holds, so the caller
 // can see an account it switched off is off where routing looks.
-export async function syncPools(pools: AccountPool[]): Promise<{ added: number; removed: number; accounts: Array<{ provider: ProviderId; id: string; enabled: boolean }> }> {
+// One update at a time, each reading the files in its own turn: a /probe that
+// read config.json before a /sync applied a block would otherwise apply its older
+// read afterwards and turn the account back on.
+let poolUpdate: Promise<unknown> = Promise.resolve();
+type PoolSync = { added: number; removed: number; accounts: Array<{ provider: ProviderId; id: string; enabled: boolean }> };
+export function syncPools(pools: AccountPool[]): Promise<PoolSync> {
+  const turn = poolUpdate.then(() => applyFiles(pools));
+  poolUpdate = turn.catch(() => undefined);
+  return turn;
+}
+
+async function applyFiles(pools: AccountPool[]): Promise<PoolSync> {
   const [latestConfig, latestCredentials] = await Promise.all([loadConfig(), loadCredentials()]);
   const changes = pools.map((p) => p.sync(latestConfig.accounts, latestCredentials)).reduce((a, b) => ({ added: a.added + b.added, removed: a.removed + b.removed }), { added: 0, removed: 0 });
   return { ...changes, accounts: pools.flatMap((p) => p.accounts.map((a) => ({ provider: p.provider.id, id: a.id, enabled: a.enabled }))) };
