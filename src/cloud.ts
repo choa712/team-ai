@@ -341,7 +341,8 @@ export async function announceIdentity(options: { force?: boolean; signal?: Abor
     const store = await loadCloud();
     if (!store?.collectorId || !store.serverFingerprint) return null;
     const now = Date.now();
-    if (!options.force && store.identity?.digest === hostDigest(host)) { store.identity = { ...store.identity, checkedAt: iso(now) }; delete store.identity.retryAt; await saveCloud(store); return 'unchanged'; }
+    // A send whose answer was lost may have reached the server: while a retry is owed the values go again even when they read the same as the last approved ones.
+    if (!options.force && !store.identity?.retryAt && store.identity?.digest === hostDigest(host)) { store.identity = { ...store.identity, checkedAt: iso(now) }; await saveCloud(store); return 'unchanged'; }
     const exchange = await announce(store, host, undefined, store.serverFingerprint, options.signal);
     const outcome: AnnounceOutcome = exchange.approval && exchange.approval.collectorId !== store.collectorId ? 'unverified' : exchange.outcome;
     const record = recordOf(exchange, outcome, now);

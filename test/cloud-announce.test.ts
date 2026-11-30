@@ -313,6 +313,16 @@ test('a linked PC: setup says so and announces its values again; a changed insta
     assert.equal(typeof sent === 'object' && sent?.outcome, 'approved');
     assert.equal((await loadCloud())!.identity?.retryAt, undefined);
     assert.equal(await announceIdentity({ readHost: renamed }), 'not-due');
+    // A lost answer may have changed the server: with a retry owed, values that read as the approved ones go again.
+    const owed = (await loadCloud())!; const approvedHost = (): Promise<typeof HOST> => Promise.resolve({ ...HOST, name: 'renamed-pc' });
+    owed.identity!.checkedAt = new Date(Date.now() - 2 * 86_400_000).toISOString(); await writeFile(paths().cloud, JSON.stringify(owed));
+    assert.equal(await announceIdentity({ readHost: approvedHost }), 'unchanged');
+    const before = w.cloud.announces.length;
+    owed.identity!.retryAt = new Date(Date.now() - 1000).toISOString(); await writeFile(paths().cloud, JSON.stringify(owed));
+    const again = await announceIdentity({ readHost: approvedHost });
+    assert.equal(typeof again === 'object' && again?.outcome, 'approved');
+    assert.equal(w.cloud.announces.length, before + 1);
+    assert.equal((await loadCloud())!.identity?.retryAt, undefined);
     // A cloud check that throws is one doctor line; the lines before it stay.
     const out = (await runDoctor({ readHost: () => Promise.reject(new Error('no host')), random: () => 0 })).map(formatDoctorLine);
     assert.ok(out.some((l) => l.startsWith('[문제] TeamAI Cloud: 상태를 확인하지 못했습니다')) && out.some((l) => l.includes('중계:')) && out.some((l) => l.includes('로그인:')), out.join('\n'));
