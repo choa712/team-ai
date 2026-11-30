@@ -323,6 +323,19 @@ test('a linked PC: setup says so and announces its values again; a changed insta
     assert.equal(typeof again === 'object' && again?.outcome, 'approved');
     assert.equal(w.cloud.announces.length, before + 1);
     assert.equal((await loadCloud())!.identity?.retryAt, undefined);
+    // A 5xx is a passing failure: the changed values go again in an hour, not after a day.
+    const late = (await loadCloud())!; late.identity!.checkedAt = new Date(Date.now() - 2 * 86_400_000).toISOString(); await writeFile(paths().cloud, JSON.stringify(late));
+    w.cloud.announceAnswers.push(() => ({ status: 502, body: { error: 'bad_gateway' } }));
+    const failed = await announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'third-name' }) });
+    assert.equal(typeof failed === 'object' && failed?.outcome, 'failed');
+    const failedIn = Date.parse((await loadCloud())!.identity!.retryAt!) - Date.now();
+    assert.ok(failedIn > 55 * 60_000 && failedIn <= 60 * 60_000, String(failedIn));
+    // Two background loops both find it due: one sends, the other finds the first one's answer under the lock and sends nothing.
+    const both = (await loadCloud())!; both.identity!.retryAt = new Date(Date.now() - 1000).toISOString(); await writeFile(paths().cloud, JSON.stringify(both));
+    const sentBefore = w.cloud.announces.length;
+    const pair = await Promise.all([announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'loop-one' }) }), announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'loop-two' }) })]);
+    assert.equal(w.cloud.announces.length, sentBefore + 1, 'one request for the two loops');
+    assert.equal(pair.filter((r) => r === 'not-due').length, 1);
     // A cloud check that throws is one doctor line; the lines before it stay.
     const out = (await runDoctor({ readHost: () => Promise.reject(new Error('no host')), random: () => 0 })).map(formatDoctorLine);
     assert.ok(out.some((l) => l.startsWith('[문제] TeamAI Cloud: 상태를 확인하지 못했습니다')) && out.some((l) => l.includes('중계:')) && out.some((l) => l.includes('로그인:')), out.join('\n'));

@@ -332,17 +332,24 @@ export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: H
 // answer is the same signed approval; only one for this device and key counts.
 // 'not-due' and 'unchanged' send nothing; null when the device is not linked.
 // A send the server did not get to answer (unreachable, busy, an answer that
-// does not verify) is tried again in an hour, not a day: `retryAt` holds that.
-const IDENTITY_RETRY_SOON: readonly AnnounceOutcome[] = ['unreachable', 'unavailable', 'unverified', 'busy', 'rate-limited'];
+// does not verify, a 5xx, a full source) is tried again in an hour, not a day:
+// `retryAt` holds that.
+const IDENTITY_RETRY_SOON: readonly AnnounceOutcome[] = ['unreachable', 'unavailable', 'unverified', 'busy', 'rate-limited', 'failed', 'source-limit'];
+function identityDue(store: CloudStore): boolean {
+  const checked = Date.parse(store.identity?.checkedAt ?? ''); const retryAt = Date.parse(store.identity?.retryAt ?? '');
+  return Number.isFinite(retryAt) ? Date.now() >= retryAt : !(Date.now() - checked < DAY_MS);
+}
 export async function announceIdentity(options: { force?: boolean; signal?: AbortSignal; readHost?: HostReader } = {}): Promise<AnnounceRecord | 'not-due' | 'unchanged' | null> {
   const peek = await loadCloud();
   if (!peek?.collectorId || !peek.serverFingerprint) return null;
-  const checked = Date.parse(peek.identity?.checkedAt ?? ''); const retryAt = Date.parse(peek.identity?.retryAt ?? '');
-  if (!options.force && (Number.isFinite(retryAt) ? Date.now() < retryAt : Date.now() - checked < DAY_MS)) return 'not-due';
+  if (!options.force && !identityDue(peek)) return 'not-due';
   const host = await (options.readHost ?? readHostIdentity)();
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
     if (!store?.collectorId || !store.serverFingerprint) return null;
+    // Two background loops (supervise and cloud run) can both pass the check above. The second one in finds what the first saved and
+    // sends nothing, so host values it read earlier cannot overwrite the newer ones. A link made meanwhile is another device: next round.
+    if (!options.force && (!identityDue(store) || store.collectorId !== peek.collectorId || store.publicKey !== peek.publicKey)) return 'not-due';
     const now = Date.now();
     // A send whose answer was lost may have reached the server: while a retry is owed the values go again even when they read the same as the last approved ones.
     if (!options.force && !store.identity?.retryAt && store.identity?.digest === hostDigest(host)) { store.identity = { ...store.identity, checkedAt: iso(now) }; await saveCloud(store); return 'unchanged'; }
