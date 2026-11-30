@@ -294,8 +294,10 @@ export interface AnnouncePoll { record: AnnounceRecord; fingerprint: string; lin
 
 // Asks once whether this PC was approved: what the loop does every 10 minutes
 // (hourly after 7 days, daily after a 403 or 410), and setup every minute.
-// Null when no announcement is waiting.
-export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: HostReader; random?: () => number } = {}): Promise<AnnouncePoll | null> {
+// Null when no announcement is waiting. `expect` names the key and server the
+// caller waits with: when another setup replaced them meanwhile the answer is
+// not the caller's, so nothing is asked and null comes back.
+export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: HostReader; random?: () => number; expect?: { publicKey: string; origin: string } } = {}): Promise<AnnouncePoll | null> {
   const peek = await loadCloud();
   if (!peek?.announce || peek.collectorId) return null;
   // Read before the lock: the OS commands can take seconds.
@@ -303,6 +305,7 @@ export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: H
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
     if (!store?.announce || store.collectorId) return null;
+    if (options.expect && (store.publicKey !== options.expect.publicKey || store.origin !== options.expect.origin)) return null;
     const wait = store.announce;
     const exchange = await announce(store, host, wait.value, wait.serverKey, options.signal);
     const now = Date.now(); const fingerprint = groupedFingerprint(deviceFingerprint(store));
@@ -450,14 +453,14 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
   };
   for (;;) {
     let polled: AnnouncePoll | null;
-    try { polled = await pollAnnounce({ signal: options.signal, readHost, random }); } catch (error) { if (options.signal?.aborted) { log('중단했습니다. teamai setup 을 다시 실행하면 같은 키로 이어서 묻습니다.'); return { ok: false, outcome: 'stopped' }; } throw error; }
+    try { polled = await pollAnnounce({ signal: options.signal, readHost, random, expect: { publicKey: prepared.store.publicKey, origin } }); } catch (error) { if (options.signal?.aborted) { log('중단했습니다. teamai setup 을 다시 실행하면 같은 키로 이어서 묻습니다.'); return { ok: false, outcome: 'stopped' }; } throw error; }
     if (!polled) {
       // Nothing is waiting any more. Another process that asks too (supervise's
       // loop, doctor) may have taken the signed approval first: linked with the
       // key setup waited with is this PC approved. Any other state is lost.
       const current = await loadCloud();
       if (current?.collectorId && current.publicKey === prepared.store.publicKey && current.origin === origin) return approved(printable(current.machineName ?? current.collectorId), false);
-      log('기다리던 알림이 이 PC 에서 사라졌습니다 (다른 창에서 teamai cloud unlink 를 실행했을 수 있습니다). teamai setup 을 다시 실행합니다.');
+      log('기다리던 알림이 이 PC 에서 사라졌거나 다른 알림으로 바뀌었습니다 (다른 창에서 teamai cloud unlink 나 teamai setup 을 실행했을 수 있습니다). teamai setup 을 다시 실행합니다.');
       return { ok: false, outcome: 'lost' };
     }
     if (polled.linked) return approved(polled.linked.machineName, true);

@@ -5,7 +5,7 @@
 // unlinked). Nothing printed is a token, a key, an account address in full or
 // a MAC address: addresses are masked as reports mask them, identification
 // values are counted, and only the device key's fingerprint is shown.
-import { access, constants } from 'node:fs/promises';
+import { access, constants, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, packageVersion, pollAnnounce, printable, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
 import { groupedFingerprint, type AnnounceOutcome } from './cloud-protocol.js';
@@ -13,7 +13,7 @@ import { refreshErrorKind } from './frame.js';
 import { describeHost, readHostIdentity } from './host-identity.js';
 import { maskLabel } from './redact.js';
 import { recordedServerPid, runningPid } from './runtime.js';
-import { loadConfig, loadState, paths } from './storage.js';
+import { loadState, paths } from './storage.js';
 import { recordedSupervisorPid } from './supervisor.js';
 import type { TeamAIConfig } from './types.js';
 
@@ -37,13 +37,31 @@ async function onPath(name: string): Promise<boolean> {
   return false;
 }
 
+// config.json as it is on disk. loadConfig answers a missing file with the
+// defaults and does not look at the shape, so doctor reads the file itself:
+// 'missing' when it is not there, 'invalid' when it does not parse or lacks
+// what the checks after it read.
+export async function readConfigFile(): Promise<TeamAIConfig | 'missing' | 'invalid'> {
+  let text: string;
+  try { text = await readFile(paths().config, 'utf8'); } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'invalid'; }
+  try {
+    const value = JSON.parse(text) as Partial<TeamAIConfig> | null;
+    if (!value || typeof value !== 'object' || !Array.isArray(value.accounts) || !value.proxy || typeof value.proxy !== 'object') return 'invalid';
+    if (value.accounts.some((a) => !a || typeof a !== 'object' || typeof a.provider !== 'string' || typeof a.credentialId !== 'string')) return 'invalid';
+    return value as TeamAIConfig;
+  } catch { return 'invalid'; }
+}
+
 // Node, the package, config.json and the command on PATH. `fatal` marks what setup cannot go on without.
 export async function checkInstall(): Promise<DoctorLine[]> {
   const lines: DoctorLine[] = [];
   const node = process.versions.node; const major = Number(node.split('.')[0]);
   if (!(major >= 20)) lines.push({ level: 'problem', area: '설치', text: `Node 20 이상이 필요합니다 (지금 v${node})`, fix: 'Node 20 이상을 설치한 뒤 scripts/install.sh --no-shell 을 다시 실행합니다 (Windows: scripts\\install.cmd)', fatal: true });
   // The parse error is not repeated: it can quote the file, which holds the relay's client token.
-  try { await loadConfig(); } catch { lines.push({ level: 'problem', area: '설치', text: `${paths().config} 을 읽지 못했습니다`, fix: '그 파일을 다른 이름으로 옮긴 뒤 teamai login 으로 다시 만듭니다', fatal: true }); }
+  const config = await readConfigFile();
+  if (config === 'invalid') lines.push({ level: 'problem', area: '설치', text: `${paths().config} 을 읽지 못했거나 내용이 맞지 않습니다`, fix: '그 파일을 다른 이름으로 옮긴 뒤 teamai login 으로 다시 만듭니다', fatal: true });
+  // No file yet is a PC nobody logged in on: setup can still announce it, so it is not fatal.
+  else if (config === 'missing') lines.push({ level: 'problem', area: '설치', text: `${paths().config} 이 없습니다 (로그인한 계정이 없습니다)`, fix: 'teamai login' });
   const command = await onPath('teamai');
   if (!command) lines.push({ level: 'problem', area: '설치', text: 'teamai 명령이 PATH 에 없습니다', fix: '설치 폴더에서 scripts/install.sh --no-shell 을 다시 실행하고, 안내한 폴더를 PATH 에 넣습니다 (Windows: scripts\\install.cmd)' });
   if (!lines.length) lines.push({ level: 'ok', area: '설치', text: `TeamAI ${await packageVersion()}, Node v${node}, teamai 명령 있음` });
@@ -156,10 +174,10 @@ export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; ra
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine[]> {
   const lines = await checkInstall();
-  let config: TeamAIConfig | null = null;
-  try { config = await loadConfig(); } catch { /* reported by checkInstall */ }
+  // A missing or malformed file is reported by checkInstall; the login check needs a real one.
+  const config = await readConfigFile();
   lines.push(await checkRelay());
-  if (config) lines.push(...await checkLogins(config));
+  if (typeof config === 'object') lines.push(...await checkLogins(config));
   lines.push(...await checkCloud(options));
   return lines;
 }

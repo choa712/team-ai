@@ -4,13 +4,13 @@
 // test; the identification values are given, never read from this machine.
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { announceIdentity, cloudStatus, linkCloud, loadCloud, pollAnnounce, reportCloud, runCloudLoop, setupCloud, unlinkCloud, type SetupOptions } from '../src/cloud.js';
 import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
-import { formatDoctorLine, runDoctor } from '../src/doctor.js';
+import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
 import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { fakeCloud, fakeRelay, type AnnounceAnswer, type FakeCloud, type FakeRelay } from './cloud-fake.js';
@@ -335,6 +335,42 @@ test('setup takes an approval another process saved first as its own', async () 
     const lost = setupWith(w, { onSleep: async (count) => { if (count === 1) await unlinkCloud(); } });
     await unlinkCloud();
     assert.deepEqual(await lost.run(), { ok: false, outcome: 'lost' });
+  } finally { await done(w); }
+});
+
+test('setup does not take another setup\'s approval as its own', async () => {
+  const w = await world(); const other = await fakeCloud(); other.announceValue = VALUE;
+  try {
+    // While setup for server A sleeps, another window unlinks and announces to server B, which approves.
+    const first = setupWith(w, { onSleep: async (count) => {
+      if (count !== 1) return;
+      await unlinkCloud();
+      await setupWith(w, { url: other.url, serverKey: other.key.fingerprint, waitMs: 0 }).run();
+      other.approve();
+    } });
+    assert.deepEqual(await first.run(), { ok: false, outcome: 'lost' });
+    assert.ok(!first.lines.some((l) => l.startsWith('승인됐습니다')), first.lines.join('\n'));
+    // B's waiting announcement is untouched: setup A asked nothing with it.
+    const store = (await loadCloud())!;
+    assert.equal(store.origin, new URL(other.url).origin); assert.equal(store.collectorId, undefined);
+  } finally { await done(w); await other.close(); }
+});
+
+test('doctor: a missing or malformed config.json is said by the install check, and the rest still prints', async () => {
+  const w = await world();
+  try {
+    const install = async (): Promise<string[]> => (await checkInstall()).filter((l) => l.text.includes('config.json')).map((l) => `${l.fatal ? 'fatal ' : ''}${formatDoctorLine(l)}`);
+    assert.deepEqual(await install(), []);
+    for (const bad of ['{}', '{"accounts":[],"proxy":null}', '{"accounts":[1],"proxy":{}}', 'not json', 'null']) {
+      await writeFile(join(w.dir, 'config.json'), bad);
+      const lines = await install();
+      assert.equal(lines.length, 1, bad); assert.match(lines[0]!, /^fatal \[문제\] 설치: .*config\.json 을 읽지 못했거나 내용이 맞지 않습니다\. 고칠 명령: /);
+      const all = (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine);
+      assert.ok(all.some((l) => l.includes('TeamAI Cloud')), 'the checks after it still print');
+      assert.ok(!all.some((l) => l.includes('로그인:')), 'the login check is skipped');
+    }
+    await rm(join(w.dir, 'config.json'));
+    assert.deepEqual((await install()).map((l) => l.replace(/설치: .*config/, '설치: config')), ['[문제] 설치: config.json 이 없습니다 (로그인한 계정이 없습니다). 고칠 명령: teamai login']);
   } finally { await done(w); }
 });
 
