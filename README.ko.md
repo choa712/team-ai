@@ -140,7 +140,7 @@ teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json --dry-
 teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json
 ```
 
-`login`이나 `import`에 `--private`를 붙이면 그 계정을 [TeamAI Cloud](#teamai-cloud-teamai-cloud)에 개인 소유로 알립니다. 나중에는 `teamai ownership <제공자> <계정> personal|company`로 바꿉니다. 라우팅에는 영향이 없습니다.
+`login`이나 `import`에 `--private`를 붙이면 그 계정을 [TeamAI Cloud](#teamai-cloud-teamai-cloud)에 개인 소유로 알립니다. 나중에는 `teamai ownership <제공자> <계정> personal|company`로 바꿉니다. 대시보드에서는 선택한 계정에서 `m`을 누르면 바뀌고, 추가 화면(`a`)에서 `m`을 누르면 이제 로그인할 계정이 개인 소유로 표시됩니다. 개인 소유 계정은 주소 뒤에 `private`가 붙고, 이 `owner` 열은 개인 소유 계정이 있는 섹션에만 나타납니다. 라우팅에는 영향이 없어서 두 키 모두 릴레이를 재시작하지 않습니다.
 
 최근 버전의 Claude Code는 자격증명을 `~/.claude/.credentials.json` 대신 macOS 키체인에 저장할 수 있습니다. 그 경우에는 `teamai login`을 쓰세요. `import`는 원본 TeamClaude·Claude Code·Codex 파일을 절대 수정하지 않습니다. TeamAI는 릴레이 세션용으로 격리된 Codex 홈을 따로 유지하므로 사용자의 원래 `~/.codex`는 그대로 남습니다.
 
@@ -187,7 +187,7 @@ Fable 등급 429(`7d_oi`는 거절됐지만 공유 `7d` 창은 아직 허용된 
 
 푸터는 TeamClaude와 동일한 계정 워크플로를 제공합니다 — Claude/Codex/Grok 실행, 선택, 전환, 활성/비활성, 순서, 삭제, 추가/로그인, 재측정(`R`), 종료. `switch`는 선택한 계정을 해당 제공자 풀의 맨 앞에 고정합니다. 순서 모드에서는 순위를 지정하거나 계정을 자동 스케줄링으로 되돌릴 수 있습니다. Claude 프로필을 갱신하면 요금제 등급(`Ultra`(구 Max 20x), `Max 5x`, `Pro` — TeamAI가 모르는 등급은 `OAuth`가 아니라 보고된 이름 그대로)과 `past_due` 같은 비정상 구독 상태가 빨간색으로 표시됩니다. 구독이 연체된 계정(`past_due`, `unpaid`)은 가장 나중에 씁니다. 업스트림이 세션 도중 끊을 수 있으므로, 계속 사용은 하되 정상 계정이 요청을 받을 수 없을 때만 씁니다. Grok 토큰은 요금제를 숫자로만 담고 있어 `7`은 `Super`, 그 밖의 값은 `tier N`으로 표시하며, 이 숫자는 토큰 발급 시점에 고정되므로 요금제 변경은 다음 토큰 갱신 후에 반영됩니다.
 
-`v`는 표시 설정 메뉴를 엽니다. 계정 섹션(Claude, Codex, Grok), 게이지(Claude 5h session·7d overall·7d Fable·리셋 티켓, Codex 첫째·둘째 한도, Grok 주간 한도), plan·state·order·갱신일·측정 시각 열, Activity 로그를 Space나 Enter로 끄고 켤 수 있습니다. 선택은 `config.json`의 `display.hidden`에 저장되어 재시작 후와 `teamai capture`에도 유지되며, 화면 표시만 바꾸고 라우팅에는 영향이 없습니다. 숨긴 섹션에는 커서가 가지 않습니다. 푸터에서는 `s`(맨 앞 고정)를 `pin`, `d`를 `del`로 줄여 표시하며, 힌트가 터미널 너비보다 넓으면 덜 필요한 것부터(`↑↓ move`가 먼저) 빼고 종료와 실행 키는 항상 남깁니다.
+`v`는 표시 설정 메뉴를 엽니다. 계정 섹션(Claude, Codex, Grok), 게이지(Claude 5h session·7d overall·7d Fable·리셋 티켓, Codex 첫째·둘째 한도, Grok 주간 한도), private 라벨, plan·state·order·갱신일·측정 시각 열, Activity 로그를 Space나 Enter로 끄고 켤 수 있습니다. 선택은 `config.json`의 `display.hidden`에 저장되어 재시작 후와 `teamai capture`에도 유지되며, 화면 표시만 바꾸고 라우팅에는 영향이 없습니다. 숨긴 섹션에는 커서가 가지 않습니다. 푸터에서는 `s`(맨 앞 고정)를 `pin`, `d`를 `del`로 줄여 표시하며, 힌트가 터미널 너비보다 넓으면 덜 필요한 것부터(`↑↓ move`가 먼저) 빼고 종료와 실행 키는 항상 남깁니다.
 
 `p`는 대시보드를 캡처해 저장하고, `teamai capture`는 터미널 없이 스크립트나 에이전트에서 같은 일을 합니다. 캡처는 `~/.config/teamai/captures/`(또는 `--out DIR`) 아래 파일 한 쌍으로 남습니다 — 색상을 그대로 담은 텍스트 프레임과, 내장 비트맵 폰트로 그린 같은 프레임의 PNG. Node 외에 필요한 것이 없습니다. 계정 주소는 프레임을 그리기 전에 마스킹되므로 계정 열·푸터·활동 로그 어디에도 남지 않습니다. 기본은 `de•••••••••w@gm•••.com` 형태의 부분 마스킹이고, `--redact full`은 `account #N`으로 바꾸며, `--redact none`은 혼자 볼 캡처를 위해 주소를 그대로 둡니다. 대시보드에서 `p`는 기본 마스킹으로, `P`(shift)는 `account #N`으로 캡처하며, 둘 다 저장에 더해 파일 관리자에서 그 PNG를 선택한 채로 열고 이미지를 클립보드에 복사합니다 — macOS는 바로 되고, Linux는 `xdg-open`과 `wl-copy` 또는 `xclip`이 있을 때 되며, Windows에서는 파일만 저장되고 두 동작은 하지 않습니다. 어느 것이 실제로 됐는지는 푸터에 표시됩니다. 이 README 상단의 이미지도 그렇게 만든 캡처입니다.
 

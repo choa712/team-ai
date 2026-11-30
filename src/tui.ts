@@ -25,7 +25,7 @@ const shortLabel = (label: string): string => (label.length > 16 ? `${label.slic
 
 export async function runTui(): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('TUI requires a terminal');
-  let selectedId: string | null = null; let mode: FrameMode = 'normal'; let message = ''; let busy = false; let closed = false;
+  let selectedId: string | null = null; let mode: FrameMode = 'normal'; let message = ''; let busy = false; let closed = false; let addPrivate = false;
   // Least-spent first by default: the dashboard is mostly read to answer "which
   // account has room left", and that ordering answers it at a glance. 'c' puts
   // it back in configured order for anyone reading it as a roster.
@@ -41,14 +41,14 @@ export async function runTui(): Promise<void> {
   const render = async (): Promise<void> => {
     const config = await loadConfig(); const state = await loadState(); const visibleRows = ordering(config, state); const current = selected(visibleRows); if (current && !visibleRows.some((a) => a.credentialId === selectedId)) selectedId = current.credentialId;
     const width = Math.max(80, process.stdout.columns || 120); const height = Math.max(24, process.stdout.rows || 40);
-    const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, viewCursor, remeasure: remeasureView ?? undefined });
+    const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, viewCursor, remeasure: remeasureView ?? undefined, addPrivate });
     process.stdout.write(`${ESC}H${lines.join('\n')}`);
   };
 
   const move = async (delta: number): Promise<void> => { const accounts = await rows(); const index = Math.max(0, accounts.findIndex((a) => a.credentialId === selectedId)); selectedId = accounts[Math.min(accounts.length - 1, Math.max(0, index + delta))]?.credentialId || null; };
   // Only a row on screen can be changed: with its section hidden, the stale
   // selection must not toggle an account nobody can see.
-  const mutate = async (fn: (account: StoredAccount, accounts: StoredAccount[]) => void): Promise<void> => { const changed = await withConfigLock(async () => { const config = await loadConfig(); const account = selected(ordering(config, await loadState())); if (!account) return false; fn(account, config.accounts); await saveConfig(config); return true; }); if (changed) await restartDaemon(); };
+  const mutate = async (fn: (account: StoredAccount, accounts: StoredAccount[]) => void, restart = true): Promise<StoredAccount | null> => { const changed = await withConfigLock(async () => { const config = await loadConfig(); const account = selected(ordering(config, await loadState())); if (!account) return null; fn(account, config.accounts); await saveConfig(config); return account; }); if (changed && restart) await restartDaemon(); return changed; };
   // Fleet-wide quota re-measure. The server owns the pools (and the committed
   // probe template), so this asks it over the local control channel rather than
   // restarting it — a restart only re-read profiles and left every bar blank.
@@ -127,7 +127,7 @@ export async function runTui(): Promise<void> {
     finally { busy = false; }
   };
 
-  const add = async (provider: ProviderId): Promise<void> => { busy = true; message = `Logging into ${provider}...`; process.stdin.setRawMode(false); await render(); try { const result = await login(provider); const account = await upsertAccount(provider, result.label, result.credential); selectedId = account.credentialId; message = `Added ${account.label}`; await restartDaemon(); } catch (error) { message = (error as Error).message; } finally { process.stdin.setRawMode(true); busy = false; mode = 'normal'; } };
+  const add = async (provider: ProviderId): Promise<void> => { busy = true; message = `Logging into ${provider}...`; process.stdin.setRawMode(false); await render(); try { const result = await login(provider); const account = await upsertAccount(provider, result.label, result.credential, { personal: addPrivate }); selectedId = account.credentialId; message = `Added ${account.label}${account.ownership === 'personal' ? ' (private)' : ''}`; await restartDaemon(); } catch (error) { message = (error as Error).message; } finally { process.stdin.setRawMode(true); busy = false; mode = 'normal'; } };
   const launch = async (provider: ProviderId): Promise<void> => {
     busy = true; process.stdin.setRawMode(false); process.stdout.write(`${ESC}?25h${ESC}?1049l`);
     const cli = fileURLToPath(new URL('./cli.js', import.meta.url)); const result = spawnSync(process.execPath, [cli, 'run', provider], { stdio: 'inherit', env: process.env });
@@ -139,7 +139,7 @@ export async function runTui(): Promise<void> {
     if (busy) return; message = '';
     if (key === '' || (mode === 'normal' && key === 'q')) { closed = true; resolve(); return; }
     if (key === '\x1b') mode = 'normal';
-    else if (mode === 'add') { if (key === '1' || key === 'c') await add('claude'); else if (key === '2' || key === 'x') await add('codex'); else if (key === '3' || key === 'g') await add('grok'); }
+    else if (mode === 'add') { if (key === 'm') addPrivate = !addPrivate; else if (key === '1' || key === 'c') await add('claude'); else if (key === '2' || key === 'x') await add('codex'); else if (key === '3' || key === 'g') await add('grok'); }
     else if (mode === 'delete') { if (key === 'y' || key === '\r') { const account = selected(await rows()); if (account) { await removeAccount(account.credentialId); selectedId = null; message = `Deleted ${account.label}`; await restartDaemon(); } mode = 'normal'; } }
     else if (mode === 'view') {
       if (key === '\x1b[A' || key === 'k') viewCursor = Math.max(0, viewCursor - 1);
@@ -154,9 +154,11 @@ export async function runTui(): Promise<void> {
     } else {
       if (key === '\x1b[A' || key === 'k') await move(-1); else if (key === '\x1b[B' || key === 'j') await move(1);
       else if (key === 'e') await mutate((account) => { account.enabled = !account.enabled; });
+      // Ownership is what TeamAI Cloud is told, never a routing input: saved, no relay restart.
+      else if (key === 'm') { const account = await mutate((found) => { if (found.ownership === 'personal') delete found.ownership; else found.ownership = 'personal'; }, false); if (account) message = `${account.label} ${account.ownership === 'personal' ? 'marked private' : 'no longer private'}`; }
       else if (key === 's') await mutate((account, accounts) => { for (const other of accounts.filter((x) => x.provider === account.provider && x.priority === 0)) other.priority = null; account.priority = 0; });
       else if (key === '1' || key === 'C') await launch('claude'); else if (key === '2' || key === 'X') await launch('codex'); else if (key === '3' || key === 'G') await launch('grok');
-      else if (key === 'o') mode = 'order'; else if (key === 'v') mode = 'view'; else if (key === 'd') mode = 'delete'; else if (key === 'a') mode = 'add'; else if (key === 'R') { await remeasure(); } else if (key === 'p') { await capture('partial'); } else if (key === 'P') { await capture('full'); }
+      else if (key === 'o') mode = 'order'; else if (key === 'v') mode = 'view'; else if (key === 'd') mode = 'delete'; else if (key === 'a') { mode = 'add'; addPrivate = false; } else if (key === 'R') { await remeasure(); } else if (key === 'p') { await capture('partial'); } else if (key === 'P') { await capture('full'); }
       else if (key === 'c') { sortByHeadroom = !sortByHeadroom; message = sortByHeadroom ? 'Sorted by remaining quota' : 'Sorted by configured order'; }
     }
     await render();

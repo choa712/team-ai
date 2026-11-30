@@ -158,7 +158,7 @@ Fable ティアの 429（共有の `7d` ウィンドウはまだ許可されて�
 
 フッターは TeamClaude と同じアカウントワークフローを提供します。Claude/Codex/Grok の起動、選択、切り替え、有効化／無効化、並び替え、削除、追加／ログイン、再計測（`R`）、終了です。`switch` は選択したアカウントをそのプロバイダーのプールの先頭にピン留めします。並び替えモードでは順位を割り当てたり、アカウントを自動スケジューリングに戻したりできます。Claude のプロフィールを更新すると、プランのティア（`Ultra`（旧 Max 20x）、`Max 5x`、`Pro`。TeamAI が知らないティアは `OAuth` ではなく報告された名前のまま）と `past_due` のような不健全なサブスクリプション状態が赤色で表示されます。サブスクリプションが延滞しているアカウント（`past_due`、`unpaid`）は最後に使われます。アップストリームがセッションの途中で止める可能性があるため、引き続き使いはしますが、正常なアカウントがリクエストを受けられないときだけです。 Grok のトークンはプランを数値でしか持たないため、`7` は `Super`、それ以外は `tier N` と表示します。数値はトークン発行時に固定されるため、プラン変更は次のトークン更新後に反映されます。
 
-`v` で表示設定メニューが開きます。アカウントセクション（Claude、Codex、Grok）、各ゲージ（Claude の 5h session・7d overall・7d Fable・リセットチケット、Codex の第 1・第 2 リミット、Grok の週間リミット）、plan・state・order・更新日・計測時刻の列、Activity ログを Space または Enter でオン／オフできます。選択は `config.json` の `display.hidden` に保存され、再起動後や `teamai capture` でも維持されます。変わるのは表示だけでルーティングには影響せず、非表示のセクションにはカーソルが移動しません。フッターでは `s`（先頭に固定）を `pin`、`d` を `del` と短く表示します。ヒントが端末の幅に収まらないときは、必要性の低いもの（まず `↑↓ move`）から省きますが、終了と起動のキーは常に残ります。
+`v` で表示設定メニューが開きます。アカウントセクション（Claude、Codex、Grok）、各ゲージ（Claude の 5h session・7d overall・7d Fable・リセットチケット、Codex の第 1・第 2 リミット、Grok の週間リミット）、private ラベル、plan・state・order・更新日・計測時刻の列、Activity ログを Space または Enter でオン／オフできます。選択は `config.json` の `display.hidden` に保存され、再起動後や `teamai capture` でも維持されます。変わるのは表示だけでルーティングには影響せず、非表示のセクションにはカーソルが移動しません。フッターでは `s`（先頭に固定）を `pin`、`d` を `del` と短く表示します。ヒントが端末の幅に収まらないときは、必要性の低いもの（まず `↑↓ move`）から省きますが、終了と起動のキーは常に残ります。
 
 `p` はダッシュボードをキャプチャして保存し、`teamai capture` は端末なしでスクリプトやエージェントから同じことを行います。キャプチャは `~/.config/teamai/captures/`（または `--out DIR`）配下にファイル一組として残ります。色をそのまま保ったテキストのフレームと、内蔵のビットマップフォントで描いた同じフレームの PNG で、Node 以外に必要なものはありません。アカウントのアドレスはフレームを描く前にマスクされるため、アカウント列・フッター・アクティビティログのどこにも残りません。既定は `de•••••••••w@gm•••.com` 形式の部分マスクで、`--redact full` は `account #N` に置き換え、`--redact none` は自分だけで見るキャプチャのためにアドレスをそのまま残します。ダッシュボードでは `p` が既定のマスク、`P`（shift）が `account #N` でのキャプチャで、どちらも保存に加えてファイルマネージャーでその PNG を選択した状態で開き、画像をクリップボードにコピーします。macOS ではそのまま動作し、Linux では `xdg-open` と `wl-copy` または `xclip` があれば動作し、Windows ではファイルの保存だけを行い、どちらの動作も行いません。実際にどれが行われたかはフッターに表示されます。この README 冒頭の画像もそのようにして作ったキャプチャです。
 
@@ -275,7 +275,7 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 ## TeamAI Cloud (`teamai cloud`)
 
-> この節はまだ翻訳されていません。英語版 README の [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) を参照してください。`teamai cloud`、`teamai ownership`、`login` と `import` の `--private`、`GET /usage` に加わった `ownership`・`loggedInAt`・`tokenExpiresAt` もそちらにあります。
+> この節はまだ翻訳されていません。英語版 README の [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) を参照してください。`teamai cloud`、`teamai ownership`、`login` と `import` の `--private`、ダッシュボードの `m` キーと `private` ラベル、`GET /usage` に加わった `ownership`・`loggedInAt`・`tokenExpiresAt` もそちらにあります。
 
 ## 設定
 

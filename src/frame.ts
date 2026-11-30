@@ -18,6 +18,7 @@ export const DISPLAY_ITEMS: readonly { key: DisplayItem; label: string; group: s
   { key: 'gauge:codex-1', label: 'Codex first limit', group: 'Gauge' },
   { key: 'gauge:codex-2', label: 'Codex second limit', group: 'Gauge' },
   { key: 'gauge:grok', label: 'Grok weekly limit', group: 'Gauge' },
+  { key: 'col:owner', label: 'Private (own account)', group: 'Column' },
   { key: 'col:plan', label: 'Plan', group: 'Column' },
   { key: 'col:state', label: 'State', group: 'Column' },
   { key: 'col:order', label: 'Order', group: 'Column' },
@@ -250,13 +251,16 @@ export interface FrameView {
   viewCursor?: number;
   // Set while `R` runs and for a moment after, so each row shows its progress.
   remeasure?: RemeasureView;
+  // In add mode: whether the account about to be added is marked private (`m`).
+  addPrivate?: boolean;
 }
 
 // The normal-mode key hints. When they do not fit, the ones a user is least
 // likely to need reminding of give way first, so quit and the launch keys stay.
-const DROP_ORDER = ['↑↓ move', 'd del', 'o order', 's pin', 'a add', 'e enable', 'R Reload', 'v view', 'p/P capture'];
+// `m private` goes first: it is set once per account, and the add screen names it anyway.
+const DROP_ORDER = ['m private', '↑↓ move', 'd del', 'o order', 's pin', 'a add', 'e enable', 'R Reload', 'v view', 'p/P capture'];
 function normalHints(width: number, sortByHeadroom: boolean): string {
-  let hints = ['1 Claude', '2 Codex', '3 Grok', '↑↓ move', 's pin', 'e enable', 'o order', 'd del', 'a add', 'p/P capture', 'R Reload', 'v view', `c ${sortByHeadroom ? 'quota' : 'config'}-sort`, 'q quit'];
+  let hints = ['1 Claude', '2 Codex', '3 Grok', '↑↓ move', 's pin', 'e enable', 'm private', 'o order', 'd del', 'a add', 'p/P capture', 'R Reload', 'v view', `c ${sortByHeadroom ? 'quota' : 'config'}-sort`, 'q quit'];
   for (const drop of DROP_ORDER) { if (` ${hints.join('  ')}`.length <= width) break; hints = hints.filter((hint) => hint !== drop); }
   return ` ${hints.join('  ')}`;
 }
@@ -305,7 +309,10 @@ export function buildFrame(config: TeamAIConfig, state: PersistedState, view: Fr
     const claudeGauges = (claudeSession ? 1 : 0) + (on('gauge:7d') ? 1 : 0) + (on('gauge:fable') ? 1 : 0);
     // The tickets column costs 8 cells: only when some account holds tickets and the row still
     // fits — head + one gauge per window + renewal and age (up to 19) + the column itself.
-    const rowWithResets = headWidth + claudeGauges * (barWidth + 1) + (on('col:renewal') ? 7 : 0) + (on('col:age') ? 12 : 0) + 8;
+    // The private label column takes 8 cells, so a section only spends them
+    // when one of its accounts is marked the user's own.
+    const showOwner = on('col:owner') && group.some((account) => account.ownership === 'personal');
+    const rowWithResets = headWidth + (showOwner ? 8 : 0) + claudeGauges * (barWidth + 1) + (on('col:renewal') ? 7 : 0) + (on('col:age') ? 12 : 0) + 8;
     const showResets = provider === 'claude' && on('gauge:resets') && rowWithResets <= width && group.some((account) => resetTickets(state.accounts[account.credentialId]?.resetCredits) !== '');
     // Grok has one weekly window; its title names the span the billing period reports.
     const grokSpan = group.map((account) => state.accounts[account.credentialId]?.windows?.weekly?.minutes).find(Boolean);
@@ -313,11 +320,12 @@ export function buildFrame(config: TeamAIConfig, state: PersistedState, view: Fr
       ? `${claudeSession ? slot('5h session') : ''}${on('gauge:7d') ? slot('7d overall') : ''}${on('gauge:fable') ? slot('7d Fable') : ''}${showResets ? ` ${fit('resets', 7)}` : ''}`
       : provider === 'grok' ? (on('gauge:grok') ? slot(`${windowLabel(grokSpan, 'weekly')} limit`) : '')
       : Array.from({ length: codexWindowCount }, (_, index) => index).filter(codexSlotOn).map((index) => slot(spanAt(index))).join('');
-    lines.push(color(90, fit(`  ${fit('account', 24)}${headCells('plan', 'state', 'order')}${usageTitles}`, width)));
+    lines.push(color(90, fit(`  ${fit('account', 24)}${showOwner ? ` ${fit('owner', 7)}` : ''}${headCells('plan', 'state', 'order')}${usageTitles}`, width)));
     for (const account of group) {
       const saved = state.accounts[account.credentialId]; const profile = saved?.profile; const cursor = account.credentialId === selectedId ? color(36, '>') : ' '; const enabled = account.enabled ? (saved?.error ? (refreshErrorKind(saved) === 'unreachable' ? color(33, 'retrying') : refreshErrorKind(saved) === 'blocked' ? color(31, 'blocked') : color(31, 'error')) : saved?.cooldownUntil && saved.cooldownUntil > Date.now() ? color(33, 'cooldown') : account.fableOnly && account.provider === 'claude' && (Object.entries(saved?.windows ?? {}).find(([name]) => /^7d_[a-z0-9]+$/i.test(name))?.[1]?.usage ?? 0) < 1 ? color(35, 'fable') : color(32, 'active')) : color(90, 'disabled'); const rank = account.priority == null ? 'auto' : `#${account.priority}`;
       const plan = provider === 'claude' && profile && !healthy(profile) ? color(31, profile.status || 'inactive') : provider === 'claude' ? claudeTier(profile) : provider === 'codex' ? codexPlan(profile) : grokPlan(profile);
-      const head = `${cursor} ${fit(account.label, 24)}${headCells(plan, enabled, rank)}`;
+      const owner = !showOwner ? '' : account.ownership === 'personal' ? ` ${color(35, 'private')}` : ' '.repeat(8);
+      const head = `${cursor} ${fit(account.label, 24)}${owner}${headCells(plan, enabled, rank)}`;
       const measured = !on('col:age') ? '' : view.remeasure ? ` ${progress(view.remeasure, account.credentialId)}` : ` ${age(saved?.measuredAt, saved?.measureError)}`;
       if (provider === 'claude') {
         const session = saved?.windows?.['5h']; const weekly = saved?.windows?.['7d']; const fable = saved?.windows?.['7d_oi'] || Object.entries(saved?.windows || {}).find(([name]) => name.startsWith('7d_'))?.[1]; const renew = renewal(profile); const renewColored = renew === 'D-DAY' || /^D-[0-3]$/.test(renew) ? color(31, renew) : /^D-[4-7]$/.test(renew) ? color(33, renew) : color(32, renew);
@@ -358,7 +366,7 @@ export function buildFrame(config: TeamAIConfig, state: PersistedState, view: Fr
     : mode === 'order' ? ' ORDER: ↑↓ rank   a/c auto   Enter/Esc done'
       : mode === 'delete' ? ' DELETE selected account? y/Enter confirm   Esc cancel'
         : mode === 'view' ? ' VIEW: ↑↓ select   Space/Enter show/hide   Esc done'
-          : ' ADD: 1 Claude login   2 Codex login   3 Grok login   Esc cancel';
+          : ` ADD: 1 Claude login   2 Codex login   3 Grok login   m private: ${view.addPrivate ? 'on' : 'off'}   Esc cancel`;
   // The message is the part that matters when there is one — a capture path,
   // a failure — so when both do not fit it is the key hints that give way.
   const status = message ? `   ${message}` : '';
