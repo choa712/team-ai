@@ -236,3 +236,34 @@ test('a blocked account, a failed read and an R in progress each show in their r
   const over = plainFrame(buildFrame(config, state, { width: 140, selectedId: null, mode: 'normal', message: '', sortByHeadroom: false, remeasure: { startedAt, finishedAt: Date.now(), tick: 9, live } }));
   assert.match(row(over, 'late@x'), /✗ blocked/); assert.match(row(over, 'slow@x'), /✗ no reading/);
 });
+
+test('private label: only a section holding an own account gets the owner column, and v hides it', () => {
+  const mine: StoredAccount = { ...account('claude', 'me@example.com'), ownership: 'personal' };
+  const config = { ...defaultConfig(), accounts: [mine, account('claude', 'team@example.com'), account('codex', 'x@example.com')] };
+  const state = usage({ 'me@example.com': 0.2, 'team@example.com': 0.4, 'x@example.com': 0.5 });
+  const draw = () => buildFrame(config, state, { width: 120, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true }).map(plain);
+  const lines = draw();
+  assert.ok(lines.every((line) => [...line].length <= 120), 'no line wider than the frame');
+  const titles = lines.filter((line) => line.trimStart().startsWith('account '));
+  assert.equal(titles.length, 2);
+  assert.match(titles[0]!, /account\s+owner\s+plan/, 'the Claude section names the column');
+  assert.ok(!titles[1]!.includes('owner'), 'a section without an own account spends no cells on it');
+  const row = (label: string) => lines.find((line) => line.includes(label))!;
+  assert.match(row('me@example.com'), /me@example\.com\s+private\s/);
+  assert.ok(!row('team@example.com').includes('private'));
+  // The company row keeps the cells blank, so plan, state and the gauges stay in their columns.
+  assert.equal(row('team@example.com').indexOf('%'), row('me@example.com').indexOf('%'));
+  toggleShown(config, 'col:owner');
+  assert.ok(!draw().some((line) => line.includes('private') || line.includes('owner')));
+});
+
+test('private label: the add footer says whether the next login is marked private, normal hints name m', () => {
+  const config = { ...defaultConfig(), accounts: [account('claude', 'c@example.com')] };
+  const draw = (mode: 'normal' | 'add', addPrivate?: boolean) => buildFrame(config, usage({ 'c@example.com': 0.1 }), { width: 160, selectedId: null, mode, message: '', sortByHeadroom: true, addPrivate }).map(plain).at(-1)!;
+  assert.match(draw('add'), /3 Grok login\s+m private: off\s+Esc cancel/);
+  assert.match(draw('add', true), /m private: on/);
+  assert.match(draw('normal'), /m private/);
+  // On a 120-column terminal it is the first hint to give way, so the ones shown before it stay.
+  const narrow = plain(buildFrame(config, usage({ 'c@example.com': 0.1 }), { width: 120, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true }).at(-1)!);
+  assert.ok(!narrow.includes('m private')); assert.match(narrow, /d del/);
+});

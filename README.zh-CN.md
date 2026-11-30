@@ -158,7 +158,7 @@ Fable 档的 429（`7d_oi` 被拒，而共享的 `7d` 窗口仍为允许）只�
 
 底栏提供与 TeamClaude 相同的账号操作流程：启动 Claude/Codex/Grok、选择、切换、启用／禁用、排序、删除、添加／登录、重新测量（`R`）以及退出。`switch` 会把选中的账号固定到其所属服务商账号池的最前面；排序模式下可以指定名次，也可以把某个账号交回自动调度。刷新 Claude 资料时会显示套餐等级（`Ultra`（原 Max 20x）、`Max 5x`、`Pro`；TeamAI 不认识的等级按上报的名称显示，而不是 `OAuth`），并以红色标出 `past_due` 这类异常的订阅状态。订阅欠费的账号（`past_due`、`unpaid`）最后才用：它仍会提供服务，但只在没有正常账号能接下请求时使用，因为上游可能在会话中途将其切断。 Grok 的令牌只以数字表示套餐：`7` 显示为 `Super`，其他值显示为 `tier N`；该数字在令牌签发时固定，因此套餐变更要在下一次令牌刷新后才会显示。
 
-按 `v` 打开显示设置菜单：账号分区（Claude、Codex、Grok）、各个仪表（Claude 的 5h session、7d overall、7d Fable、重置券；Codex 的第一、第二限额；Grok 的每周限额）、plan／state／order／续费日／测量时间列以及 Activity 日志，都可以用空格或回车开关。选择保存在 `config.json` 的 `display.hidden` 中，重启后和 `teamai capture` 里同样生效；它只改变显示内容，不影响路由，光标也会跳过隐藏的分区。底栏把 `s`（置顶固定）简写为 `pin`，`d` 简写为 `del`；当提示宽度超过终端时，会先去掉最不常用的提示（首先是 `↑↓ move`），而退出键和启动键始终保留。
+按 `v` 打开显示设置菜单：账号分区（Claude、Codex、Grok）、各个仪表（Claude 的 5h session、7d overall、7d Fable、重置券；Codex 的第一、第二限额；Grok 的每周限额）、private 标签、plan／state／order／续费日／测量时间列以及 Activity 日志，都可以用空格或回车开关。选择保存在 `config.json` 的 `display.hidden` 中，重启后和 `teamai capture` 里同样生效；它只改变显示内容，不影响路由，光标也会跳过隐藏的分区。底栏把 `s`（置顶固定）简写为 `pin`，`d` 简写为 `del`；当提示宽度超过终端时，会先去掉最不常用的提示（首先是 `↑↓ move`），而退出键和启动键始终保留。
 
 `p` 会把仪表盘截取并保存，`teamai capture` 则可以在没有终端的情况下从脚本或代理完成同样的事。每次截取会在 `~/.config/teamai/captures/`（或 `--out DIR`）下留下一对文件：保留原有颜色的文本帧，以及用内置位图字体绘制的同一帧 PNG，除 Node 之外不需要任何东西。账号地址在绘制帧之前就已被遮盖，因此账号列、页脚和活动日志中都不会残留。默认是 `de•••••••••w@gm•••.com` 这样的部分遮盖；`--redact full` 会替换为 `account #N`；`--redact none` 则保留地址，用于只给自己看的截取。在仪表盘中，`p` 使用默认遮盖，`P`（shift）则以 `account #N` 截取；两者除了保存之外，还会在文件管理器中定位到该 PNG，并把图片复制到剪贴板——macOS 上开箱即用，Linux 上需要安装 `xdg-open` 以及 `wl-copy` 或 `xclip`；Windows 上只保存文件，这两步都不会执行。页脚会说明哪些操作实际完成了。本 README 顶部的图片就是这样得到的一次截取。
 
@@ -275,7 +275,7 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 ## TeamAI Cloud (`teamai cloud`)
 
-> 本节尚未翻译。请参阅英文 README 的 [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud)。`teamai cloud`、`teamai ownership`、`login` 与 `import` 的 `--private`，以及 `GET /usage` 新增的 `ownership`、`loggedInAt`、`tokenExpiresAt` 字段也在那里说明。
+> 本节尚未翻译。请参阅英文 README 的 [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud)。`teamai cloud`、`teamai ownership`、`login` 与 `import` 的 `--private`、仪表盘的 `m` 键与 `private` 标签，以及 `GET /usage` 新增的 `ownership`、`loggedInAt`、`tokenExpiresAt` 字段也在那里说明。
 
 ## 配置
 

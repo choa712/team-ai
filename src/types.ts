@@ -7,7 +7,7 @@ export type ProviderId = typeof PROVIDER_IDS[number];
 export type DisplayItem =
   | 'section:claude' | 'section:codex' | 'section:grok'
   | 'gauge:5h' | 'gauge:7d' | 'gauge:fable' | 'gauge:resets' | 'gauge:codex-1' | 'gauge:codex-2' | 'gauge:grok'
-  | 'col:plan' | 'col:state' | 'col:order' | 'col:renewal' | 'col:age'
+  | 'col:owner' | 'col:plan' | 'col:state' | 'col:order' | 'col:renewal' | 'col:age'
   | 'activity';
 
 export interface StoredAccount {
