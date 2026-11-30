@@ -303,6 +303,19 @@ test('a linked PC: setup says so and announces its values again; a changed insta
     const changed = await announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'renamed-pc' }) });
     assert.equal(typeof changed === 'object' && changed?.outcome, 'unverified');
     assert.equal((await loadCloud())!.collectorId, w.cloud.collectorId);
+    // A send that got no usable answer is tried again in an hour, not held for the day.
+    const renamed = (): Promise<typeof HOST> => Promise.resolve({ ...HOST, name: 'renamed-pc' });
+    const held = (await loadCloud())!; const retryIn = Date.parse(held.identity!.retryAt!) - Date.now();
+    assert.ok(retryIn > 55 * 60_000 && retryIn <= 60 * 60_000, String(retryIn));
+    assert.equal(await announceIdentity({ readHost: renamed }), 'not-due');
+    held.identity!.retryAt = new Date(Date.now() - 1000).toISOString(); await writeFile(paths().cloud, JSON.stringify(held));
+    const sent = await announceIdentity({ readHost: renamed });
+    assert.equal(typeof sent === 'object' && sent?.outcome, 'approved');
+    assert.equal((await loadCloud())!.identity?.retryAt, undefined);
+    assert.equal(await announceIdentity({ readHost: renamed }), 'not-due');
+    // A cloud check that throws is one doctor line; the lines before it stay.
+    const out = (await runDoctor({ readHost: () => Promise.reject(new Error('no host')), random: () => 0 })).map(formatDoctorLine);
+    assert.ok(out.some((l) => l.startsWith('[문제] TeamAI Cloud: 상태를 확인하지 못했습니다')) && out.some((l) => l.includes('중계:')) && out.some((l) => l.includes('로그인:')), out.join('\n'));
   } finally { await done(w); }
 });
 

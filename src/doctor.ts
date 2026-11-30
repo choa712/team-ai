@@ -181,6 +181,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
   if (typeof config === 'object') {
     try { lines.push(...await checkLogins(config)); } catch { lines.push({ level: 'problem', area: '로그인', text: `계정 상태를 읽지 못했습니다 (${paths().config} 이나 ${paths().state} 의 내용이 맞지 않습니다)`, fix: 'teamai status 로 계정이 보이는지 확인하고, 보이지 않으면 teamai login 으로 다시 등록합니다', fixLabel: '할 일' }); }
   }
-  lines.push(...await checkCloud(options));
+  // A lock another teamai command holds too long, or a save that fails, is one line too.
+  try { lines.push(...await checkCloud(options)); } catch { lines.push({ level: 'problem', area: 'TeamAI Cloud', text: '상태를 확인하지 못했습니다 (다른 teamai 명령이 연결 정보를 쓰는 중이거나, 이 PC 의 식별값을 읽지 못했습니다)', fix: '잠시 뒤 teamai doctor 를 다시 실행합니다. 그래도 같으면 teamai cloud status 의 내용을 관리자에게 알립니다', fixLabel: '할 일' }); }
   return lines;
 }

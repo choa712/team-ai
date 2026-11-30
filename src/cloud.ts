@@ -89,7 +89,7 @@ export interface CloudStore {
   announce?: AnnounceWait;
   // Linked: when the identification values were last looked at and announced
   // again (once a day at most). A hash of what the server last took, never the values.
-  identity?: { digest?: string; checkedAt?: string; last?: AnnounceRecord };
+  identity?: { digest?: string; checkedAt?: string; last?: AnnounceRecord; retryAt?: string };
 }
 
 // One announcement as the device keeps it: never a value from the host or the answer, only the result.
@@ -328,22 +328,26 @@ export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: H
 // changed, once a day at most, and whenever setup or doctor runs (force). The
 // answer is the same signed approval; only one for this device and key counts.
 // 'not-due' and 'unchanged' send nothing; null when the device is not linked.
+// A send the server did not get to answer (unreachable, busy, an answer that
+// does not verify) is tried again in an hour, not a day: `retryAt` holds that.
+const IDENTITY_RETRY_SOON: readonly AnnounceOutcome[] = ['unreachable', 'unavailable', 'unverified', 'busy', 'rate-limited'];
 export async function announceIdentity(options: { force?: boolean; signal?: AbortSignal; readHost?: HostReader } = {}): Promise<AnnounceRecord | 'not-due' | 'unchanged' | null> {
   const peek = await loadCloud();
   if (!peek?.collectorId || !peek.serverFingerprint) return null;
-  const checked = Date.parse(peek.identity?.checkedAt ?? '');
-  if (!options.force && Date.now() - checked < DAY_MS) return 'not-due';
+  const checked = Date.parse(peek.identity?.checkedAt ?? ''); const retryAt = Date.parse(peek.identity?.retryAt ?? '');
+  if (!options.force && (Number.isFinite(retryAt) ? Date.now() < retryAt : Date.now() - checked < DAY_MS)) return 'not-due';
   const host = await (options.readHost ?? readHostIdentity)();
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
     if (!store?.collectorId || !store.serverFingerprint) return null;
     const now = Date.now();
-    if (!options.force && store.identity?.digest === hostDigest(host)) { store.identity = { ...store.identity, checkedAt: iso(now) }; await saveCloud(store); return 'unchanged'; }
+    if (!options.force && store.identity?.digest === hostDigest(host)) { store.identity = { ...store.identity, checkedAt: iso(now) }; delete store.identity.retryAt; await saveCloud(store); return 'unchanged'; }
     const exchange = await announce(store, host, undefined, store.serverFingerprint, options.signal);
     const outcome: AnnounceOutcome = exchange.approval && exchange.approval.collectorId !== store.collectorId ? 'unverified' : exchange.outcome;
     const record = recordOf(exchange, outcome, now);
     const digest = outcome === 'approved' ? hostDigest(exchange.sent) : store.identity?.digest;
-    store.identity = { ...(digest ? { digest } : {}), checkedAt: iso(now), last: record };
+    const soon = IDENTITY_RETRY_SOON.includes(outcome) ? iso(now + Math.max(60 * MINUTE_MS, (exchange.retryAfterSec ?? 0) * 1000)) : undefined;
+    store.identity = { ...(digest ? { digest } : {}), checkedAt: iso(now), last: record, ...(soon ? { retryAt: soon } : {}) };
     await saveCloud(store);
     return record;
   }, LOCK_WAIT_MS);
