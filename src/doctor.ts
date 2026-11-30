@@ -47,7 +47,7 @@ export async function readConfigFile(): Promise<TeamAIConfig | 'missing' | 'inva
   try {
     const value = JSON.parse(text) as Partial<TeamAIConfig> | null;
     if (!value || typeof value !== 'object' || !Array.isArray(value.accounts) || !value.proxy || typeof value.proxy !== 'object') return 'invalid';
-    if (value.accounts.some((a) => !a || typeof a !== 'object' || typeof a.provider !== 'string' || typeof a.credentialId !== 'string')) return 'invalid';
+    if (value.accounts.some((a) => !a || typeof a !== 'object' || typeof a.provider !== 'string' || typeof a.credentialId !== 'string' || typeof a.label !== 'string')) return 'invalid';
     return value as TeamAIConfig;
   } catch { return 'invalid'; }
 }
@@ -177,7 +177,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
   // A missing or malformed file is reported by checkInstall; the login check needs a real one.
   const config = await readConfigFile();
   lines.push(await checkRelay());
-  if (typeof config === 'object') lines.push(...await checkLogins(config));
+  // One check failing must not take the lines already gathered with it. The error is not quoted: it can carry file contents.
+  if (typeof config === 'object') {
+    try { lines.push(...await checkLogins(config)); } catch { lines.push({ level: 'problem', area: '로그인', text: `계정 상태를 읽지 못했습니다 (${paths().config} 이나 ${paths().state} 의 내용이 맞지 않습니다)`, fix: 'teamai status 로 계정이 보이는지 확인하고, 보이지 않으면 teamai login 으로 다시 등록합니다', fixLabel: '할 일' }); }
+  }
   lines.push(...await checkCloud(options));
   return lines;
 }

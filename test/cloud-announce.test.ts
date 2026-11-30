@@ -356,12 +356,28 @@ test('setup does not take another setup\'s approval as its own', async () => {
   } finally { await done(w); await other.close(); }
 });
 
+test('setup does not take an approval checked under another install line\'s server key', async () => {
+  const w = await world();
+  try {
+    // While setup waits with the right fingerprint, another window runs setup for the same server with a different one.
+    const wrong = 'f'.repeat(20);
+    const first = setupWith(w, { onSleep: async (count) => {
+      if (count !== 1) return;
+      await setupWith(w, { serverKey: wrong, waitMs: 0 }).run();
+      w.cloud.approve();
+    } });
+    assert.deepEqual(await first.run(), { ok: false, outcome: 'lost' });
+    assert.ok(!first.lines.some((l) => l.startsWith('승인됐습니다')), first.lines.join('\n'));
+    assert.equal((await loadCloud())!.collectorId, undefined);
+  } finally { await done(w); }
+});
+
 test('doctor: a missing or malformed config.json is said by the install check, and the rest still prints', async () => {
   const w = await world();
   try {
     const install = async (): Promise<string[]> => (await checkInstall()).filter((l) => l.text.includes('config.json')).map((l) => `${l.fatal ? 'fatal ' : ''}${formatDoctorLine(l)}`);
     assert.deepEqual(await install(), []);
-    for (const bad of ['{}', '{"accounts":[],"proxy":null}', '{"accounts":[1],"proxy":{}}', 'not json', 'null']) {
+    for (const bad of ['{}', '{"accounts":[],"proxy":null}', '{"accounts":[1],"proxy":{}}', '{"accounts":[{"provider":"claude","credentialId":"c"}],"proxy":{}}', 'not json', 'null']) {
       await writeFile(join(w.dir, 'config.json'), bad);
       const lines = await install();
       assert.equal(lines.length, 1, bad); assert.match(lines[0]!, /^fatal \[문제\] 설치: .*config\.json 을 읽지 못했거나 내용이 맞지 않습니다\. 고칠 명령: /);
@@ -369,6 +385,12 @@ test('doctor: a missing or malformed config.json is said by the install check, a
       assert.ok(all.some((l) => l.includes('TeamAI Cloud')), 'the checks after it still print');
       assert.ok(!all.some((l) => l.includes('로그인:')), 'the login check is skipped');
     }
+    // A state file the login check cannot read becomes one line; the lines around it stay.
+    await writeFile(join(w.dir, 'config.json'), JSON.stringify({ ...defaultConfig(), accounts: ACCOUNTS }));
+    await writeFile(join(w.dir, 'state.json'), '{"version":1}');
+    const broken = (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine);
+    assert.ok(broken.some((l) => l.startsWith('[문제] 로그인: 계정 상태를 읽지 못했습니다')), broken.join('\n'));
+    assert.ok(broken.some((l) => l.includes('중계:')) && broken.some((l) => l.includes('TeamAI Cloud')));
     await rm(join(w.dir, 'config.json'));
     assert.deepEqual((await install()).map((l) => l.replace(/설치: .*config/, '설치: config')), ['[문제] 설치: config.json 이 없습니다 (로그인한 계정이 없습니다). 고칠 명령: teamai login']);
   } finally { await done(w); }
