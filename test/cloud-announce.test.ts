@@ -336,6 +336,14 @@ test('a linked PC: setup says so and announces its values again; a changed insta
     const pair = await Promise.all([announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'loop-one' }) }), announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'loop-two' }) })]);
     assert.equal(w.cloud.announces.length, sentBefore + 1, 'one request for the two loops');
     assert.equal(pair.filter((r) => r === 'not-due').length, 1);
+    // Setup on a linked PC: a server that no longer takes the device fails the run and keeps the key; a passing failure does not.
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const released = setupWith(w);
+    assert.deepEqual(await released.run(), { ok: false, outcome: 'gone' });
+    assert.ok(released.lines.some((l) => l.includes('장비 등록이 해제됐습니다')) && released.lines.some((l) => l.startsWith('할 일: ')), released.lines.join('\n'));
+    assert.equal((await loadCloud())!.collectorId, w.cloud.collectorId);
+    w.cloud.announceAnswers.push(() => ({ status: 502, body: { error: 'bad_gateway' } }));
+    assert.deepEqual(await setupWith(w).run(), { ok: true, outcome: 'already-linked' });
     // A cloud check that throws is one doctor line; the lines before it stay.
     const out = (await runDoctor({ readHost: () => Promise.reject(new Error('no host')), random: () => 0 })).map(formatDoctorLine);
     assert.ok(out.some((l) => l.startsWith('[문제] TeamAI Cloud: 상태를 확인하지 못했습니다')) && out.some((l) => l.includes('중계:')) && out.some((l) => l.includes('로그인:')), out.join('\n'));

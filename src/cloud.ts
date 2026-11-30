@@ -447,7 +447,14 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     log(`이미 연결돼 있습니다. 장비 이름 ${name}, 서버 ${store.origin}.`);
     log(`장비 키 지문: ${groupedFingerprint(deviceFingerprint(store))}`);
     const again = await announceIdentity({ force: true, signal: options.signal, readHost });
-    if (again && typeof again === 'object') log(again.outcome === 'approved' ? `식별값을 다시 알렸습니다 (${describeHost(host)}).` : `식별값을 다시 알리지 못했습니다. ${announceAdvice(again, groupedFingerprint(deviceFingerprint(store))).cause}.`);
+    if (again && typeof again === 'object' && again.outcome !== 'approved') {
+      const advice = announceAdvice(again, groupedFingerprint(deviceFingerprint(store)));
+      log(`식별값을 다시 알리지 못했습니다. ${advice.cause}.`);
+      // The server said it does not take this device (released, rejected, refused): setup fails so an install script does not read it as done.
+      // Nothing is deleted on these unsigned answers. Any other result (no answer, 5xx, an answer that does not verify) leaves the link as it
+      // is and the background loop sends the values again, so setup still ends well.
+      if (again.outcome === 'gone' || again.outcome === 'rejected' || again.outcome === 'refused') { log(`할 일: ${advice.action}.`); return { ok: false, outcome: again.outcome }; }
+    } else if (again && typeof again === 'object') log(`식별값을 다시 알렸습니다 (${describeHost(host)}).`);
     return { ok: true, outcome: 'already-linked' };
   }
 
