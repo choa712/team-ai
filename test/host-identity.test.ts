@@ -11,6 +11,8 @@ const WIRED = '10:20:30:40:50:01';
 const WIFI = '20:30:40:50:60:02';
 const WIFI_PRIVATE = '5a:30:40:50:60:99';
 const DOCK = '10:20:30:40:50:03';
+// A global-looking address someone set by hand: only the permanent address may stand for the card.
+const SET_BY_HAND = '10:66:66:66:66:01';
 
 function probe(platform: NodeJS.Platform, files: Record<string, string>, commands: Record<string, string | null>, host = 'test-pc', kernel = '1.0'): HostProbe & { runs: Array<[string, string[]]> } {
   const runs: Array<[string, string[]]> = [];
@@ -81,8 +83,13 @@ test('Linux: device-backed Ethernet and Wi-Fi only, the permanent address when t
     '/sys/class/net/docker0/type': '1\n', '/sys/class/net/docker0/address': '02:42:ac:11:00:01\n',
     '/sys/class/net/veth1a2b/type': '1\n', '/sys/class/net/veth1a2b/address': '10:88:88:88:88:01\n',
     '/sys/class/net/tun0/type': '65534\n',
-    '/sys/class/net/enp3s0/device/vendor': '0x8086\n', '/sys/class/net/enp3s0/type': '1\n', '/sys/class/net/enp3s0/address': `${WIRED}\n`,
-    '/sys/class/net/wlp2s0/device/vendor': '0x8086\n', '/sys/class/net/wlp2s0/phy80211/name': 'phy0\n', '/sys/class/net/wlp2s0/type': '1\n', '/sys/class/net/wlp2s0/address': `${WIFI_PRIVATE}\n`,
+    // addr_assign_type 0: the kernel says the address is the card's own.
+    '/sys/class/net/enp3s0/device/vendor': '0x8086\n', '/sys/class/net/enp3s0/type': '1\n', '/sys/class/net/enp3s0/address': `${WIRED}\n`, '/sys/class/net/enp3s0/addr_assign_type': '0\n',
+    '/sys/class/net/wlp2s0/device/vendor': '0x8086\n', '/sys/class/net/wlp2s0/phy80211/name': 'phy0\n', '/sys/class/net/wlp2s0/type': '1\n', '/sys/class/net/wlp2s0/address': `${WIFI_PRIVATE}\n`, '/sys/class/net/wlp2s0/addr_assign_type': '1\n',
+    // 3: set by hand, and iproute2 gives no permanent address for it (an older kernel).
+    '/sys/class/net/enp4s0/device/vendor': '0x8086\n', '/sys/class/net/enp4s0/type': '1\n', '/sys/class/net/enp4s0/address': `${SET_BY_HAND}\n`, '/sys/class/net/enp4s0/addr_assign_type': '3\n',
+    // No addr_assign_type to read: not known to be the card's own.
+    '/sys/class/net/enp5s0/device/vendor': '0x8086\n', '/sys/class/net/enp5s0/type': '1\n', '/sys/class/net/enp5s0/address': '10:66:66:66:66:02\n',
     '/sys/class/net/wwan0/device/vendor': '0x1199\n', '/sys/class/net/wwan0/type': '65534\n', '/sys/class/net/wwan0/address': '10:77:77:77:77:01\n',
     '/sys/class/net/enx0050/device/vendor': '0x0bda\n', '/sys/class/net/enx0050/type': '1\n', '/sys/class/net/enx0050/address': '00:50:56:00:00:01\n',
     '/etc/os-release': 'NAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\n',
@@ -90,7 +97,8 @@ test('Linux: device-backed Ethernet and Wi-Fi only, the permanent address when t
   const ipJson = JSON.stringify([{ ifname: 'lo', address: '00:00:00:00:00:00' }, { ifname: 'enp3s0', address: WIRED }, { ifname: 'wlp2s0', address: WIFI_PRIVATE, permaddr: WIFI }]);
   const linux = probe('linux', files, { ip: ipJson }, 'build-box', '6.5.0-35-generic');
   const host = await readHostIdentity(linux);
-  // docker0, veth, lo and tun have no device; wwan is not Ethernet; the 00:50:56 adapter is VMware's.
+  // docker0, veth, lo and tun have no device; wwan is not Ethernet; the 00:50:56 adapter is VMware's;
+  // enp4s0 and enp5s0 run on addresses not known to be their own, and have no permanent one.
   assert.deepEqual(host, { name: 'build-box', osFamily: 'linux', osVersion: 'ubuntu-22.04', macs: [WIRED, WIFI] });
   assert.deepEqual(linux.runs, [['ip', ['-j', 'link', 'show']]]);
 
@@ -114,7 +122,10 @@ test('Windows: Get-NetAdapter -Physical, the permanent address first; Bluetooth,
     { PermanentAddress: '107777777702', MacAddress: '10-77-77-77-77-02', NdisPhysicalMedium: 14, NdisMedium: 0, Virtual: true },
     { PermanentAddress: '00155D000001', MacAddress: '00-15-5D-00-00-01', NdisPhysicalMedium: 14, NdisMedium: 0, Virtual: false },
     // A USB adapter that leaves the physical medium unspecified but runs 802.3.
-    { PermanentAddress: '', MacAddress: DOCK.replaceAll(':', '-').toUpperCase(), NdisPhysicalMedium: 0, NdisMedium: 0, Virtual: false },
+    { PermanentAddress: DOCK.replaceAll(':', '').toUpperCase(), MacAddress: DOCK.replaceAll(':', '-').toUpperCase(), NdisPhysicalMedium: 0, NdisMedium: 0, Virtual: false },
+    // No permanent address to read: the address it runs on may be one set by hand, so the adapter is left out.
+    { PermanentAddress: '', MacAddress: SET_BY_HAND.replaceAll(':', '-').toUpperCase(), NdisPhysicalMedium: 14, NdisMedium: 0, Virtual: false },
+    { MacAddress: '10-66-66-66-66-02', NdisPhysicalMedium: 9, NdisMedium: 0, Virtual: false },
   ];
   const windows = probe('win32', {}, { 'powershell.exe': JSON.stringify(adapters) }, 'DESKTOP-TEST01', '10.0.26100');
   const host = await readHostIdentity(windows);
@@ -122,6 +133,7 @@ test('Windows: Get-NetAdapter -Physical, the permanent address first; Bluetooth,
   assert.deepEqual(windows.runs, [['powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_ADAPTER_COMMAND]]], 'fixed text, no outside value in it');
   // One adapter comes back as an object, not an array.
   assert.deepEqual(parseWindowsAdapters(JSON.stringify(adapters[0])).map((a) => a.mac), [WIRED]);
+  assert.deepEqual(parseWindowsAdapters(JSON.stringify(adapters.slice(-2))), [], 'no permanent address, nothing sent');
   // PowerShell blocked or missing: nothing is guessed from other sources.
   assert.deepEqual((await readHostIdentity(probe('win32', {}, { 'powershell.exe': null }, 'DESKTOP-TEST01', '10.0.26100'))).macs, []);
 });

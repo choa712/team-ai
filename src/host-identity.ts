@@ -5,12 +5,14 @@
 // interface is left out. Whatever cannot be read is sent empty, which the
 // dashboard shows as not measured; a read never throws.
 //
-// macOS: `networksetup -listallhardwareports` gives each hardware port's own
-// address even while Wi-Fi uses a private one. Linux: adapters backed by a
-// device in /sys/class/net, with `ip -j link`'s permaddr when the interface
-// runs on another address. Windows: `Get-NetAdapter -Physical` and its
-// PermanentAddress. OS commands run with execFile, an argument list and a time
-// limit; never through a shell.
+// Only an address the OS reports as the card's own is sent; the address an
+// adapter runs on is never taken in its place. macOS: `networksetup
+// -listallhardwareports` gives each hardware port's own address even while
+// Wi-Fi uses a private one. Linux: adapters backed by a device in
+// /sys/class/net, with `ip -j link`'s permaddr, or the running address when
+// addr_assign_type says it is permanent. Windows: `Get-NetAdapter -Physical`
+// and its PermanentAddress. OS commands run with execFile, an argument list and
+// a time limit; never through a shell.
 import { execFile } from 'node:child_process';
 import { access, readdir, readFile } from 'node:fs/promises';
 import { hostname, release } from 'node:os';
@@ -129,7 +131,11 @@ async function linuxAdapters(probe: HostProbe): Promise<Adapter[]> {
     if (!await probe.exists(`${base}/device`)) continue;
     if ((await probe.readText(`${base}/type`))?.trim() !== '1') continue;
     const wireless = await probe.exists(`${base}/wireless`) || await probe.exists(`${base}/phy80211`);
-    const mac = permanent.get(name) ?? (await probe.readText(`${base}/address`))?.trim();
+    // The address the interface runs on counts only when the kernel says it is
+    // the card's own (addr_assign_type 0); one that was set or randomised can look
+    // burned-in. Without that, only iproute2's permanent address may stand for the card.
+    const own = (await probe.readText(`${base}/addr_assign_type`))?.trim() === '0';
+    const mac = permanent.get(name) ?? (own ? (await probe.readText(`${base}/address`))?.trim() : undefined);
     if (mac) adapters.push({ mac, kind: wireless ? 'wireless' : 'wired' });
   }
   return adapters;
@@ -152,7 +158,9 @@ export function parseWindowsAdapters(json: string | null): Adapter[] {
     if (adapter.Virtual === true) continue;
     const medium = adapter.NdisPhysicalMedium;
     const kind = medium === 14 || (medium === 0 && adapter.NdisMedium === 0) ? 'wired' : medium === 9 || medium === 1 ? 'wireless' : null;
-    const mac = normalizeMac(adapter.PermanentAddress) ?? normalizeMac(adapter.MacAddress);
+    // The permanent address only. The one the adapter runs on may have been set
+    // by hand and still look burned-in, so an adapter without it is left out.
+    const mac = normalizeMac(adapter.PermanentAddress);
     if (kind && mac) adapters.push({ mac, kind });
   }
   return adapters;

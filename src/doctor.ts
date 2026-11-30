@@ -7,7 +7,7 @@
 // values are counted, and only the device key's fingerprint is shown.
 import { access, constants } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
-import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, packageVersion, pollAnnounce, printable, type AnnounceRecord, type CloudStore, type HostReader } from './cloud.js';
+import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, packageVersion, pollAnnounce, printable, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
 import { groupedFingerprint, type AnnounceOutcome } from './cloud-protocol.js';
 import { refreshErrorKind } from './frame.js';
 import { describeHost, readHostIdentity } from './host-identity.js';
@@ -86,12 +86,19 @@ function announceLine(record: AnnounceRecord, fingerprint: string, looping: bool
   return { level, area: 'TeamAI Cloud', text: advice.cause, fix: action, fixLabel: '할 일' };
 }
 
-const REPORT_PROBLEMS: Record<string, { text: string; fix: string }> = {
-  refused: { text: '서버가 마지막 보고를 거부했습니다 (서명이나 이 PC 의 시계)', fix: '시계를 자동으로 맞추게 한 뒤 teamai cloud push 로 다시 보냅니다' },
-  unverified: { text: '마지막 보고의 응답 서명을 이 PC 가 믿는 서버 키로 확인하지 못했습니다', fix: '관리자에게 서버 키 지문을 확인합니다' },
-  gone: { text: '서버가 이 장비를 해제됐다고 답했습니다', fix: '관리자에게 확인합니다. 다시 써야 하면 teamai cloud unlink 뒤에 teamai setup 을 다시 실행합니다' },
-  failed: { text: '마지막 보고가 실패했습니다', fix: 'teamai cloud push 로 다시 보내 결과를 봅니다' },
-  unreachable: { text: '마지막 보고가 서버에 닿지 못했습니다', fix: '네트워크와 서버 주소를 확인한 뒤 teamai cloud push 로 다시 보냅니다' },
+// Every way a report can end other than taken ('sent'); the type makes a new outcome fail to compile until it has a line.
+// `persist` is what to do when the result has lasted ten minutes past the last report the server took.
+type ReportResult = { level: DoctorLevel; text: string; fix: string; fixLabel?: DoctorLine['fixLabel']; persist?: string };
+const REPORT_RESULTS: Record<Exclude<ReportOutcome, 'sent' | 'unlinked'>, ReportResult> = {
+  'state-refused': { level: 'problem', text: '서버가 마지막 보고를 받지 않았습니다 (보고 안에 키처럼 보이는 값이 있다고 답했습니다)', fix: 'teamai usage --json 의 오류 칸에 키처럼 긴 값이 있는지 본 뒤 teamai cloud push 로 다시 보냅니다. 계속되면 이 줄을 관리자에게 전합니다' },
+  'stale-seq': { level: 'problem', text: '서버가 마지막 보고를 이미 받은 번호로 보았습니다 (같은 장비 키를 다른 PC 에서 쓰거나 이 PC 의 시계가 뒤로 갔을 수 있습니다)', fix: 'TeamAI 폴더를 다른 PC 에 복사했는지 확인하고, 시계를 자동으로 맞춘 뒤 teamai cloud push' },
+  refused: { level: 'problem', text: '서버가 마지막 보고를 거부했습니다 (서명이나 이 PC 의 시계)', fix: '시계를 자동으로 맞추게 한 뒤 teamai cloud push 로 다시 보냅니다' },
+  unverified: { level: 'problem', text: '마지막 보고의 응답 서명을 이 PC 가 믿는 서버 키로 확인하지 못했습니다', fix: '관리자에게 서버 키 지문을 확인합니다' },
+  gone: { level: 'problem', text: '서버가 이 장비를 해제됐다고 답했습니다', fix: '관리자에게 확인합니다. 다시 써야 하면 teamai cloud unlink 뒤에 teamai setup 을 다시 실행합니다' },
+  failed: { level: 'problem', text: '마지막 보고가 실패했습니다', fix: 'teamai cloud push 로 다시 보내 결과를 봅니다' },
+  unreachable: { level: 'problem', text: '마지막 보고가 서버에 닿지 못했습니다', fix: '네트워크와 서버 주소를 확인한 뒤 teamai cloud push 로 다시 보냅니다' },
+  busy: { level: 'wait', text: '서버가 바빠 마지막 보고를 받지 않았습니다', fix: 'PC 가 서버가 정한 시간 뒤에 다시 보냅니다', fixLabel: '할 일', persist: '서버가 계속 바쁩니다. 관리자에게 서버 상태를 알립니다' },
+  'events-set-aside': { level: 'info', text: '서버가 사건 몇 개를 받지 않아 이 PC 에 따로 두었습니다', fix: '다음 보고가 나머지를 보냅니다. 할 일이 없습니다', fixLabel: '할 일', persist: 'teamai cloud push 로 다시 보내 결과를 봅니다' },
 };
 
 async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
@@ -122,15 +129,25 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
     if (again.outcome === 'not-found') lines.push({ level: 'info', area: 'TeamAI Cloud', text: '이 서버에는 식별값을 알리는 창구가 없어 알리지 못했습니다', fix: '보고는 그대로 갑니다. 할 일이 없습니다', fixLabel: '할 일' });
     else lines.push(announceLine(again, fingerprint, looping));
   }
+  // The last try and the last report the server took are told apart: a report refused every minute is fresh but not working.
   const last = store.last;
-  const problem = last ? REPORT_PROBLEMS[last.outcome] : undefined;
+  const sentAt = store.lastSent ?? (last?.outcome === 'sent' ? last.at : undefined);
+  const minutesSince = (at: string): number => Math.floor((Date.now() - Date.parse(at)) / MINUTE_MS);
+  const goneTold = last?.outcome === 'gone' && again !== null && typeof again === 'object' && again.outcome === 'gone';
   if (!last) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: '아직 보고를 보낸 적이 없습니다', fix: 'teamai cloud push' });
-  else if (problem && !(last.outcome === 'gone' && again && typeof again === 'object' && again.outcome === 'gone')) lines.push({ level: 'problem', area: 'TeamAI Cloud', ...problem });
-  else {
-    const minutes = Math.floor((Date.now() - Date.parse(last.at)) / MINUTE_MS);
-    if (minutes >= 10) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `마지막 보고가 ${minutes}분 전입니다`, fix: looping ? 'teamai supervise 가 도는데 보고가 멈췄습니다. teamai cloud push 로 원인을 봅니다' : 'teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)' });
+  else if (!goneTold) {
+    const tried = minutesSince(last.at);
+    const sentAgo = sentAt ? minutesSince(sentAt) : null;
+    const stale = sentAgo === null || sentAgo >= 10;
+    const taken = sentAgo === null ? '서버가 받아들인 보고가 아직 없습니다' : `서버가 받아들인 마지막 보고가 ${sentAgo}분 전입니다`;
+    // A try ten minutes old means nothing is reporting: no loop runs, or it is stuck.
+    const loopFix = looping ? 'teamai supervise 가 도는데 보고가 멈췄습니다. teamai cloud push 로 원인을 봅니다' : 'teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)';
+    const result = last.outcome === 'sent' || last.outcome === 'unlinked' ? undefined : REPORT_RESULTS[last.outcome];
+    if (result?.level === 'problem') lines.push({ level: 'problem', area: 'TeamAI Cloud', text: stale ? `${result.text}. ${taken}` : result.text, fix: result.fix, ...(result.fixLabel ? { fixLabel: result.fixLabel } : {}) });
+    else if (stale) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `${taken} (마지막 시도 ${tried}분 전, ${last.outcome})`, fix: tried >= 10 ? loopFix : result?.persist ?? 'teamai cloud push 로 다시 보내 결과를 봅니다' });
+    else if (result) lines.push({ level: result.level, area: 'TeamAI Cloud', text: result.text, fix: result.fix, ...(result.fixLabel ? { fixLabel: result.fixLabel } : {}) });
   }
-  if (!lines.some((l) => l.level === 'problem' || l.level === 'wait')) lines.unshift({ level: 'ok', area: 'TeamAI Cloud', text: `연결됨. 장비 이름 ${name}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}${last ? `, 마지막 보고 ${last.at}` : ''}` });
+  if (!lines.some((l) => l.level === 'problem' || l.level === 'wait')) lines.unshift({ level: 'ok', area: 'TeamAI Cloud', text: `연결됨. 장비 이름 ${name}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}${sentAt ? `, 서버가 받아들인 마지막 보고 ${sentAt}` : ''}` });
   lines.push({ level: 'info', area: 'TeamAI Cloud', text: `알린 식별값: ${describeHost(host)}` });
   return lines;
 }

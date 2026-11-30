@@ -76,7 +76,10 @@ export interface CloudStore {
   running?: RunningCommand[];
   commands: CommandRecord[];
   last?: { at: string; outcome: ReportOutcome; status?: number };
+  // When a signed answer last verified (it may still have refused the report),
+  // and when the server last took a report (outcome 'sent'): doctor tells the two apart.
   lastAccepted?: string;
+  lastSent?: string;
   staleSeqs?: number;
   // When the server first answered that this device is unlinked (an unsigned 410).
   gone?: string;
@@ -363,8 +366,9 @@ export function announceAdvice(record: Pick<AnnounceRecord, 'outcome' | 'status'
     case 'rate-limited': return { cause: `요청이 잦아 서버가 잠시 받지 않습니다.${wait}`, action: '기다리면 PC 가 다시 묻습니다' };
     case 'unavailable': return { cause: '서버가 지금 승인 응답을 만들지 못했습니다', action: '기다리면 PC 가 다시 묻습니다. 계속되면 관리자에게 알립니다' };
     case 'bad-request': {
-      const names: Record<string, string> = { 'host.name': 'PC 이름', 'host.osFamily': 'OS 종류', 'host.osVersion': 'OS 판', 'host.macs': 'MAC 주소' };
-      const listed = (record.fields ?? []).map((f) => names[f] ?? f).join(', ');
+      // The three values the plan names; the server's two OS fields read as one.
+      const names: Record<string, string> = { 'host.name': 'PC 이름', 'host.osFamily': 'OS', 'host.osVersion': 'OS', 'host.macs': 'MAC 주소' };
+      const listed = [...new Set((record.fields ?? []).map((f) => names[f] ?? f))].join(', ');
       return { cause: `서버가 알림의 모양을 받지 않았습니다${listed ? ` (${listed})` : ''}. 그 칸을 비워 한 번 더 보냈는데도 받지 않았습니다`, action: 'PC 가 다음 주기에 원래 값으로 다시 묻습니다. 계속되면 이 줄을 관리자에게 전합니다' };
     }
     case 'unverified': return { cause: '서버의 응답을 설치 한 줄의 서버 키로 확인하지 못해 아무것도 저장하지 않았습니다', action: '관리자에게 서버 키 지문이 맞는지 확인합니다. PC 는 간격을 늘려 다시 묻습니다' };
@@ -435,19 +439,28 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
   log(`알릴 식별값: ${describeHost(host)}`);
   const started = now(); const until = started + (options.waitMs ?? 10 * MINUTE_MS);
   let failures = 0; let toldFingerprint = false;
+  const approved = async (machineName: string, savedHere: boolean): Promise<{ ok: true; outcome: 'approved' }> => {
+    log(savedHere ? `승인됐습니다. 장비 이름 ${machineName}. 서버 키를 확인하고 연결 정보를 저장했습니다.` : `승인됐습니다. 장비 이름 ${machineName}. 함께 도는 teamai supervise 나 teamai doctor 가 먼저 확인하고 저장했습니다.`);
+    try {
+      const sent = await reportCloud({ signal: options.signal });
+      log(sent.outcome === 'sent' ? `첫 보고를 보냈습니다 (계정 ${sent.accounts}개).` : `첫 보고를 보내지 못했습니다 (${sent.outcome}${sent.status ? `, HTTP ${sent.status}` : ''}). teamai cloud push 로 다시 보냅니다.`);
+    } catch (error) { log(`첫 보고를 보내지 못했습니다 (${(error as Error).message}). teamai cloud push 로 다시 보냅니다.`); }
+    log('앞으로의 보고는 teamai supervise 나 teamai cloud run 이 1분마다 보냅니다.');
+    return { ok: true, outcome: 'approved' };
+  };
   for (;;) {
     let polled: AnnouncePoll | null;
     try { polled = await pollAnnounce({ signal: options.signal, readHost, random }); } catch (error) { if (options.signal?.aborted) { log('중단했습니다. teamai setup 을 다시 실행하면 같은 키로 이어서 묻습니다.'); return { ok: false, outcome: 'stopped' }; } throw error; }
-    if (!polled) { log('기다리던 알림이 이 PC 에서 사라졌습니다 (다른 창에서 teamai cloud unlink 를 실행했을 수 있습니다). teamai setup 을 다시 실행합니다.'); return { ok: false, outcome: 'lost' }; }
-    if (polled.linked) {
-      log(`승인됐습니다. 장비 이름 ${polled.linked.machineName}. 서버 키를 확인하고 연결 정보를 저장했습니다.`);
-      try {
-        const sent = await reportCloud({ signal: options.signal });
-        log(sent.outcome === 'sent' ? `첫 보고를 보냈습니다 (계정 ${sent.accounts}개).` : `첫 보고를 보내지 못했습니다 (${sent.outcome}${sent.status ? `, HTTP ${sent.status}` : ''}). teamai cloud push 로 다시 보냅니다.`);
-      } catch (error) { log(`첫 보고를 보내지 못했습니다 (${(error as Error).message}). teamai cloud push 로 다시 보냅니다.`); }
-      log('앞으로의 보고는 teamai supervise 나 teamai cloud run 이 1분마다 보냅니다.');
-      return { ok: true, outcome: 'approved' };
+    if (!polled) {
+      // Nothing is waiting any more. Another process that asks too (supervise's
+      // loop, doctor) may have taken the signed approval first: linked with the
+      // key setup waited with is this PC approved. Any other state is lost.
+      const current = await loadCloud();
+      if (current?.collectorId && current.publicKey === prepared.store.publicKey && current.origin === origin) return approved(printable(current.machineName ?? current.collectorId), false);
+      log('기다리던 알림이 이 PC 에서 사라졌습니다 (다른 창에서 teamai cloud unlink 를 실행했을 수 있습니다). teamai setup 을 다시 실행합니다.');
+      return { ok: false, outcome: 'lost' };
     }
+    if (polled.linked) return approved(polled.linked.machineName, true);
     const record = polled.record;
     if (record.outcome === 'pending') {
       log(toldFingerprint ? `아직 승인 대기 중입니다 (${Math.floor((now() - started) / MINUTE_MS)}분 지남).` : `승인 대기 중입니다. 관리자에게 이 지문을 알려 주세요: ${fingerprint}`);
@@ -824,6 +837,7 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     const summary: ReportSummary = { outcome: 'sent', accounts: built.accounts, events: built.carried.length, results: Math.min(store.results.length, MAX_RESULTS_PER_REPORT), executed: 0, live: view.live, digest: digestOf(view) };
     const finish = async (outcome: ReportOutcome, status?: number): Promise<ReportSummary> => {
       store.last = { at: iso(Date.now()), outcome, ...(status !== undefined ? { status } : {}) };
+      if (outcome === 'sent') store.lastSent = store.last.at;
       if (outcome !== 'gone') delete store.gone;
       await saveCloud(store); return { ...summary, outcome, ...(status !== undefined ? { status } : {}) };
     };

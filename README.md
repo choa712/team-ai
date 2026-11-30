@@ -468,16 +468,21 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   once). Nothing is reported before that: no accounts, no usage, no events.
   Not approved within the 10 minutes, the PC goes on asking while `teamai
   supervise` or `teamai cloud run` runs: every 10 minutes, every hour after 7
-  days, once a day after a refusal (403) or an unlink (410). On a PC that is
-  already linked, `setup` says so and announces the identification values again.
+  days, once a day after a refusal (403) or an unlink (410). When `teamai
+  supervise` or `teamai doctor` takes the approval first, `setup` reads the
+  saved link and finishes as approved. On a PC that is already linked, `setup`
+  says so and announces the identification values again.
 - **Identification values.** The host name (sent only if it fits the server's
   name rules, else empty), the OS family and version, and up to four burned-in
   MAC addresses, wired and wireless in turn: from `networksetup
   -listallhardwareports` on macOS (each port's own address, even while Wi-Fi
-  uses a private one), from device-backed interfaces in `/sys/class/net` with
-  `ip -j link`'s permanent address on Linux, and from `Get-NetAdapter
-  -Physical`'s PermanentAddress on Windows. Private and random Wi-Fi addresses,
-  virtual adapters, bridges and VPN interfaces are left out. A value that cannot
+  uses a private one), from device-backed interfaces in `/sys/class/net` on
+  Linux (`ip -j link`'s permanent address, or the running address only when the
+  kernel marks it the card's own, `addr_assign_type` 0), and from `Get-NetAdapter
+  -Physical`'s PermanentAddress on Windows. The address an adapter runs on never
+  stands in for its permanent one: an adapter whose own address cannot be read is
+  left out. Private and random Wi-Fi addresses, virtual adapters, bridges and VPN
+  interfaces are left out too. A value that cannot
   be read is sent empty and shows as not measured. They are display values for
   the administrator, not proof of anything. After approval they go again when
   they change (looked at once a day) and whenever `setup` or `doctor` runs. The
@@ -488,9 +493,10 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   cleanup command or `teamai cloud unlink` does. `Retry-After` is followed up to
   an hour; missing, unreadable or longer means the usual interval, and every
   wait gets 0-30% more at random so held-back PCs do not return together. A 400
-  that names identification fields makes the PC send once more with those fields
-  empty, and it sends its own values again next time; a 400 naming any other
-  field is not followed.
+  that names any of the three identification values (PC name, OS, MAC
+  addresses; the server names the OS in two fields, and either one empties the
+  whole OS) makes the PC send once more with those values empty, and it sends its
+  own values again next time; a 400 naming any other field is not followed.
 - **`teamai doctor`.** One line per check, `[정상]` (fine), `[안내]` (a note),
   `[대기]` (waiting) or `[문제]` (a problem, with the command that fixes it):
   the install (Node 20+, `config.json`, `teamai` on PATH), the relay (running and
@@ -498,8 +504,11 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   them), and TeamAI Cloud. A waiting PC asks the server at once and gets one of
   the plan's results: waiting, rejected, full, source limit, busy, refused,
   unlinked. For a refusal (401) it first compares the server's `Date` header with
-  this computer's clock. A linked PC announces its identification values and has
-  its last report checked. It prints no token, key, full account address or MAC
+  this computer's clock. A linked PC announces its identification values, and
+  its last report attempt and the last report the server took are checked apart:
+  a report refused every minute (`state-refused`, `stale-seq`, `refused` and so
+  on) is a problem with its cause, and none taken for 10 minutes is a problem
+  even while the attempts are fresh. It prints no token, key, full account address or MAC
   address: the identification values are counted, and the device key
   fingerprint is shown. It exits with 1 when any line is a problem.
 - **Enrolling with a code.** An administrator issues a one-time enrollment string on the

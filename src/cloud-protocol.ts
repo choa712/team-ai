@@ -139,7 +139,7 @@ export function announceResponseText(origin: string, publicKey: string, timestam
 // shows an empty one as not measured.
 export type OsFamily = 'macos' | 'windows' | 'linux';
 export interface AnnounceHost { name: string | null; osFamily: OsFamily | null; osVersion: string | null; macs: string[] }
-// The only fields a 400 may make the device blank, and what each blanks to.
+// The server's names for the three identification values a 400 may name (the OS takes two).
 export const HOST_FIELDS = ['host.name', 'host.osFamily', 'host.osVersion', 'host.macs'] as const;
 export type HostField = typeof HOST_FIELDS[number];
 
@@ -176,15 +176,19 @@ export function hostProblems(host: AnnounceHost): HostField[] {
 }
 
 // A 400 is unsigned, so anything on the way could have made it up. It may
-// blank the identification values for that one request and nothing else: a
-// field list naming anything outside the four, or none, is not followed (null).
-// Null too when blanking would send the same request again.
+// blank the three identification values for that one request and nothing
+// else (plan 13): the PC name, the OS and the MAC addresses. The server names
+// the OS in two fields (host.osFamily, host.osVersion; its announce/protocol.ts
+// checkHost); either one blanks the OS as a whole. A field list naming
+// anything outside these, or none, is not followed (null). Null too when
+// blanking would send the same request again.
 export function blankHostFields(host: AnnounceHost, fields: unknown): AnnounceHost | null {
   if (!Array.isArray(fields) || fields.length === 0 || !fields.every((f) => (HOST_FIELDS as readonly unknown[]).includes(f))) return null;
+  const os = fields.includes('host.osFamily') || fields.includes('host.osVersion');
   const blanked: AnnounceHost = {
     name: fields.includes('host.name') ? null : host.name,
-    osFamily: fields.includes('host.osFamily') ? null : host.osFamily,
-    osVersion: fields.includes('host.osVersion') ? null : host.osVersion,
+    osFamily: os ? null : host.osFamily,
+    osVersion: os ? null : host.osVersion,
     macs: fields.includes('host.macs') ? [] : host.macs,
   };
   return JSON.stringify(blanked) === JSON.stringify(host) ? null : blanked;

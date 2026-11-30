@@ -42,11 +42,11 @@ async function world(options: { open?: boolean } = {}): Promise<World> {
 async function done(w: World): Promise<void> { await w.relay.close(); await w.cloud.close(); }
 
 // Setup with a clock that moves only when it sleeps, so ten minutes of asking take no time.
-function setupWith(w: World, extra: Partial<SetupOptions> & { onSleep?: (count: number) => void } = {}): { run: () => ReturnType<typeof setupCloud>; lines: string[]; sleeps: number[] } {
+function setupWith(w: World, extra: Partial<SetupOptions> & { onSleep?: (count: number) => void | Promise<void> } = {}): { run: () => ReturnType<typeof setupCloud>; lines: string[]; sleeps: number[] } {
   const lines: string[] = []; const sleeps: number[] = []; let clock = Date.now();
   const options: SetupOptions = {
     url: w.cloud.url, serverKey: w.cloud.key.fingerprint, announce: VALUE, log: (line) => lines.push(line), readHost, random: () => 0.5,
-    now: () => clock, sleep: async (ms) => { sleeps.push(ms); clock += ms; extra.onSleep?.(sleeps.length); },
+    now: () => clock, sleep: async (ms) => { sleeps.push(ms); clock += ms; await extra.onSleep?.(sleeps.length); },
     ...extra,
   };
   return { run: () => setupCloud(options), lines, sleeps };
@@ -188,6 +188,14 @@ test('a 400 blanks only the identification values it names, for that one request
     assert.equal(w.cloud.announces.length - before, 2);
     assert.deepEqual(twice?.record.fields, ['host.osVersion']);
     assert.equal((await loadCloud())?.announce?.value, VALUE, 'nothing deleted');
+
+    // OS is one of the three values (plan 13): the server names its two fields apart, and either blanks both.
+    for (const named of ['host.osVersion', 'host.osFamily']) {
+      const start = w.cloud.announces.length;
+      w.cloud.announceAnswers.push(() => ({ status: 400, body: { error: 'bad_request', fields: [named] } }));
+      await pollAnnounce({ readHost });
+      assert.deepEqual(w.cloud.announces[start + 1]!.body.host, { ...HOST, osFamily: null, osVersion: null }, named);
+    }
   } finally { await done(w); }
 });
 
@@ -312,6 +320,54 @@ test('the loop asks while waiting and starts reporting once approved', async () 
     controller.abort(); await loop;
     assert.equal(w.cloud.reports.length, 1, lines.join('\n'));
     assert.deepEqual(lines.slice(0, 2), ['announce approved (HTTP 200)', 'approved as test-mbp (dev); reporting starts']);
+  } finally { await done(w); }
+});
+
+test('setup takes an approval another process saved first as its own', async () => {
+  const w = await world();
+  try {
+    // While setup sleeps, supervise's loop (or doctor) asks, gets the approval and saves it.
+    const setup = setupWith(w, { onSleep: async (count) => { if (count === 1) { w.cloud.approve(); assert.ok((await pollAnnounce({ readHost }))?.linked); } } });
+    assert.deepEqual(await setup.run(), { ok: true, outcome: 'approved' });
+    assert.ok(setup.lines.some((l) => l.startsWith('승인됐습니다. 장비 이름 test-mbp (dev)')), setup.lines.join('\n'));
+    assert.equal((await loadCloud())!.collectorId, w.cloud.collectorId);
+    // The key it waited with is gone meanwhile: that is still lost, not approved.
+    const lost = setupWith(w, { onSleep: async (count) => { if (count === 1) await unlinkCloud(); } });
+    await unlinkCloud();
+    assert.deepEqual(await lost.run(), { ok: false, outcome: 'lost' });
+  } finally { await done(w); }
+});
+
+test('doctor: a report the server keeps refusing is a problem with its cause, even when the last try was just now', async () => {
+  const w = await world();
+  try {
+    await linkCloud(w.cloud.registration, w.cloud.url);
+    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    const ageLastSent = async (minutes: number): Promise<void> => { const store = (await loadCloud())! as unknown as Record<string, unknown>; store.lastSent = new Date(Date.now() - minutes * 60_000).toISOString(); await writeFile(paths().cloud, JSON.stringify(store)); };
+    assert.equal((await reportCloud()).outcome, 'sent');
+    let out = await doctor();
+    assert.ok(out[0]!.startsWith('[정상] TeamAI Cloud: 연결됨'), out.join('\n'));
+    const refusals: Array<[(report: { body: { seq: number } }) => unknown, string, RegExp]> = [
+      [() => ({ status: 422, body: { error: 'secret_shaped', events: [] } }), 'state-refused', /^\[문제\] TeamAI Cloud: 서버가 마지막 보고를 받지 않았습니다.*고칠 명령: /],
+      [() => ({ status: 200, body: { seqAccepted: false, eventsAckedTo: 0, eventsRenumber: [], commandResultsAcked: [], commands: [] } }), 'stale-seq', /^\[문제\] TeamAI Cloud: 서버가 마지막 보고를 이미 받은 번호로 보았습니다.*고칠 명령: /],
+    ];
+    for (const [reply, outcome, expected] of refusals) {
+      w.cloud.answers.push(reply as never);
+      assert.equal((await reportCloud()).outcome, outcome);
+      out = await doctor();
+      assert.ok(out.some((l) => expected.test(l)), `${outcome}\n${out.join('\n')}`);
+      assert.equal(out.some((l) => l.startsWith('[정상] TeamAI Cloud: 연결됨')), false, `${outcome}: not shown as fine`);
+    }
+    // Busy right after a report was taken is waiting; busy for half an hour is a problem.
+    assert.equal((await reportCloud()).outcome, 'sent');
+    w.cloud.answers.push(() => ({ status: 503, body: { error: 'busy' }, signature: 'none', headers: { 'retry-after': '30' } }));
+    assert.equal((await reportCloud()).outcome, 'busy');
+    out = await doctor();
+    assert.ok(out.some((l) => l.startsWith('[대기] TeamAI Cloud: 서버가 바빠 마지막 보고를 받지 않았습니다')), out.join('\n'));
+    assert.equal(out.some((l) => l.startsWith('[문제]')), false, out.join('\n'));
+    await ageLastSent(30);
+    out = await doctor();
+    assert.ok(out.some((l) => /^\[문제\] TeamAI Cloud: 서버가 받아들인 마지막 보고가 30분 전입니다 \(마지막 시도 0분 전, busy\)/.test(l)), out.join('\n'));
   } finally { await done(w); }
 });
 
