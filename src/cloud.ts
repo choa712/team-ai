@@ -297,7 +297,7 @@ export interface AnnouncePoll { record: AnnounceRecord; fingerprint: string; lin
 // Null when no announcement is waiting. `expect` names the key, the server and
 // the server key fingerprint the caller waits with: when another setup replaced them meanwhile the answer is
 // not the caller's, so nothing is asked and null comes back.
-export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: HostReader; random?: () => number; expect?: { publicKey: string; origin: string; serverKey: string } } = {}): Promise<AnnouncePoll | null> {
+export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: HostReader; random?: () => number; expect?: { publicKey: string; origin: string; serverKey: string }; onlyWhenDue?: boolean } = {}): Promise<AnnouncePoll | null> {
   const peek = await loadCloud();
   if (!peek?.announce || peek.collectorId) return null;
   // Read before the lock: the OS commands can take seconds.
@@ -307,6 +307,9 @@ export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: H
     if (!store?.announce || store.collectorId) return null;
     if (options.expect && (store.publicKey !== options.expect.publicKey || store.origin !== options.expect.origin || store.announce.serverKey !== options.expect.serverKey)) return null;
     const wait = store.announce;
+    // The background loops ask only when the saved time has come. Two of them (supervise and cloud run) can both
+    // see it due; the second one in finds the first one's answer here and keeps the wait the server asked for.
+    if (options.onlyWhenDue && wait.last && wait.nextAt && Date.now() < Date.parse(wait.nextAt)) return { record: wait.last, fingerprint: groupedFingerprint(deviceFingerprint(store)), nextAt: wait.nextAt };
     const exchange = await announce(store, host, wait.value, wait.serverKey, options.signal);
     const now = Date.now(); const fingerprint = groupedFingerprint(deviceFingerprint(store));
     const record = recordOf(exchange, exchange.outcome, now);
@@ -983,7 +986,7 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
       const due = Date.parse(store.announce.nextAt ?? '');
       if (due > Date.now()) { await pause(Math.max(250, Math.min(TICK_MS, due - Date.now()))); continue; }
       let polled: AnnouncePoll | null = null;
-      try { polled = await pollAnnounce({ signal: options.signal, readHost: options.readHost }); } catch (error) { if (!stopped()) log(`announce not sent: ${(error as Error).message}`); await pause(PERIOD_MS); continue; }
+      try { polled = await pollAnnounce({ signal: options.signal, readHost: options.readHost, onlyWhenDue: true }); } catch (error) { if (!stopped()) log(`announce not sent: ${(error as Error).message}`); await pause(PERIOD_MS); continue; }
       const outcome = polled?.linked ? 'approved' : polled?.record.outcome;
       if (outcome && outcome !== lastOutcome) log(`announce ${outcome}${polled?.record.status ? ` (HTTP ${polled.record.status})` : ''}`);
       lastOutcome = outcome ?? lastOutcome;

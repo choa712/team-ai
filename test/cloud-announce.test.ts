@@ -361,6 +361,29 @@ test('setup takes an approval another process saved first as its own', async () 
   } finally { await done(w); }
 });
 
+test('two background loops: the second one in keeps the wait the first one saved, and doctor sees an approval saved meanwhile', async () => {
+  const w = await world();
+  try {
+    await setupWith(w, { waitMs: 0 }).run();
+    // The first loop asked and saved a long wait; the second, entering late, does not ask again.
+    w.cloud.announceAnswers.push(() => ({ status: 503, body: { error: 'pending_full' }, headers: { 'retry-after': '3600' } }));
+    const first = await pollAnnounce({ readHost, random: () => 0 });
+    const asked = w.cloud.announces.length;
+    const second = await pollAnnounce({ readHost, onlyWhenDue: true, random: () => 0 });
+    assert.equal(w.cloud.announces.length, asked, 'no second request');
+    assert.equal(second?.nextAt, first?.nextAt);
+    assert.ok(Date.parse(second!.nextAt!) - Date.now() > 50 * 60_000);
+    // Setup and doctor ask now whatever the saved time says.
+    await pollAnnounce({ readHost, random: () => 0 });
+    assert.equal(w.cloud.announces.length, asked + 1);
+    // Doctor read "waiting", then another process saved the approval while it read the host values.
+    w.cloud.approve();
+    const out = (await runDoctor({ readHost: async () => { assert.ok((await pollAnnounce({ readHost }))?.linked); return HOST; }, random: () => 0 })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    assert.ok(!out.some((l) => l.includes('연결되어 있지 않습니다')), out.join('\n'));
+    assert.ok(out.length > 0);
+  } finally { await done(w); }
+});
+
 test('setup does not take another setup\'s approval as its own', async () => {
   const w = await world(); const other = await fakeCloud(); other.announceValue = VALUE;
   try {

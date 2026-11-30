@@ -131,11 +131,16 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
   if (!store.collectorId && store.announce) {
     // Asking now is what doctor is for: the answer is the plan's result table.
     const polled = await pollAnnounce({ signal: options.signal, readHost: () => Promise.resolve(host), random: options.random });
-    if (!polled) return [{ level: 'info', area: 'TeamAI Cloud', text: '연결되어 있지 않습니다', fix: '관리자가 알린 teamai setup 한 줄을 실행합니다', fixLabel: '할 일' }];
-    if (polled.linked) lines.push({ level: 'ok', area: 'TeamAI Cloud', text: `방금 승인을 확인했습니다. 장비 이름 ${polled.linked.machineName}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}`, fix: 'teamai cloud push 로 첫 보고를 보냅니다 (teamai supervise 나 teamai cloud run 이 돌면 저절로 보냅니다)', fixLabel: '할 일' });
+    if (!polled) {
+      // Nothing waits any more: another process (supervise's loop, setup) may have saved the approval meanwhile. Read again before saying unlinked.
+      store = await loadCloud();
+      if (!store?.collectorId) return [{ level: 'info', area: 'TeamAI Cloud', text: '연결되어 있지 않습니다', fix: '관리자가 알린 teamai setup 한 줄을 실행합니다', fixLabel: '할 일' }];
+    } else if (polled.linked) lines.push({ level: 'ok', area: 'TeamAI Cloud', text: `방금 승인을 확인했습니다. 장비 이름 ${polled.linked.machineName}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}`, fix: 'teamai cloud push 로 첫 보고를 보냅니다 (teamai supervise 나 teamai cloud run 이 돌면 저절로 보냅니다)', fixLabel: '할 일' });
     else lines.push(announceLine(polled.record, fingerprint, looping));
-    lines.push({ level: 'info', area: 'TeamAI Cloud', text: `서버 ${store.origin}, 장비 키 지문 ${fingerprint}, 알린 식별값: ${describeHost(host)}` });
-    return lines;
+    if (polled) {
+      lines.push({ level: 'info', area: 'TeamAI Cloud', text: `서버 ${store.origin}, 장비 키 지문 ${fingerprint}, 알린 식별값: ${describeHost(host)}` });
+      return lines;
+    }
   }
   if (!store.collectorId) return [{ level: 'problem', area: 'TeamAI Cloud', text: `${store.origin} 와의 등록이 끝나지 않았습니다`, fix: '같은 teamai cloud link 줄을 다시 실행하거나, teamai cloud unlink 뒤에 teamai setup 을 실행합니다' }];
 
