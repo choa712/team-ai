@@ -25,8 +25,24 @@ export const es256 = (key: KeyObject, text: string): string => sign('sha256', Bu
 export type Answer = { status: number; body: unknown; signature?: 'good' | 'none' | 'other-key' | 'wrong-status'; delayMs?: number; headers?: Record<string, string> };
 export interface ReceivedReport { text: string; body: Record<string, unknown> & { seq: number; events: Array<{ seq: number; kind: string; provider?: string; accountId?: string; detail?: Record<string, unknown> }>; commandResults: Array<{ id: string; result: string; reason: string | null }> } }
 
+// The announce window (4.10). A test answer replaces the server's own when it
+// returns one: `signature` says how the 200 is signed, or forged.
+export type AnnounceSignature = 'good' | 'none' | 'other-key' | 'wrong-status' | 'other-request' | 'other-server-key';
+export type AnnounceAnswer = { status: number; body: unknown; headers?: Record<string, string>; signature?: AnnounceSignature };
+export interface ReceivedAnnounce { text: string; body: Record<string, unknown> & { publicKey: string; host?: { name: string | null; osFamily: string | null; osVersion: string | null; macs: string[] } }; timestamp: number }
+export type AnnounceState = 'pending' | 'approved' | 'rejected' | 'unlinked';
+
 export interface FakeCloud {
   url: string; origin: string; registration: string; key: ServerKeyPair; collectorId: string; machineName: string;
+  // The team's announce value while the window is open; null when closed.
+  announceValue: string | null;
+  announces: ReceivedAnnounce[];
+  announceAnswers: Array<(request: ReceivedAnnounce) => AnnounceAnswer | undefined>;
+  // What the server knows of each announced key (base64url).
+  keys: Map<string, AnnounceState>;
+  // Approves the only waiting key (or the one named): its next ask gets the signed approval, and its reports verify.
+  approve(publicKey?: string): void;
+  setState(state: AnnounceState, publicKey?: string): void;
   enrollRequests: Array<{ publicKey: string }>; reports: ReceivedReport[];
   // How the next enrollment is answered: normal, another server key, a wrong HMAC, or an error status.
   enrollMode: 'ok' | 'other-key' | 'bad-mac' | number;
@@ -46,11 +62,76 @@ export async function fakeCloud(): Promise<FakeCloud> {
   const enrollKey = createHash('sha256').update(`teamai-cloud-enroll-key-v1\n${codeId}\n${secret}`).digest();
   const collectorId = `col_${randomBytes(16).toString('hex')}`;
   let devicePublicKey: KeyObject | null = null;
-  const fake = { enrollRequests: [], reports: [], enrollMode: 'ok', answers: [], commands: [] } as unknown as FakeCloud;
+  const fake = { enrollRequests: [], reports: [], enrollMode: 'ok', answers: [], commands: [], announceValue: null, announces: [], announceAnswers: [], keys: new Map() } as unknown as FakeCloud;
   let origin = '';
   const responseText = (seq: number, requestBody: Buffer, status: number, responseBody: string) => ['teamai-cloud-response-v1', origin, collectorId, String(seq), sha256Hex(requestBody), String(status), sha256Hex(responseBody)].join('\n');
+  const deviceKeyOf = (publicKey: string): KeyObject => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: publicKey }, format: 'jwk' });
+  const json = (res: import('node:http').ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void => { res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(value)); };
+
+  // The window's checks in the design's order (4.10 "알리는 창구"), and the table of what each key's state answers.
+  function announceWindow(req: IncomingMessage, raw: Buffer, res: import('node:http').ServerResponse): void {
+    const refused = () => json(res, 401, { error: 'announce_refused' });
+    if ((req.url ?? '').includes('?')) return json(res, 400, { error: 'bad_request' });
+    const timestamp = String(req.headers['teamai-timestamp'] ?? '');
+    const signature = /^ed25519=([A-Za-z0-9_-]{86})$/.exec(String(req.headers['teamai-signature'] ?? ''))?.[1];
+    if (!/^(0|[1-9][0-9]{0,11})$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 || !signature) return refused();
+    if (!String(req.headers['content-type']).startsWith('application/json')) return json(res, 415, { error: 'unsupported_media_type' });
+    let parsed: ReceivedAnnounce['body'];
+    try { parsed = JSON.parse(raw.toString('utf8')); } catch { return json(res, 400, { error: 'bad_request' }); }
+    const allowed = ['publicKey', 'collectorVersion', 'serverKey', 'announce', 'host'];
+    if (Object.keys(parsed).some((k) => !allowed.includes(k)) || typeof parsed.publicKey !== 'string' || typeof parsed.collectorVersion !== 'string' || typeof parsed.serverKey !== 'string') return json(res, 400, { error: 'bad_request' });
+    const host = parsed.host;
+    if (host !== undefined && Object.keys(host).some((k) => !['name', 'osFamily', 'osVersion', 'macs'].includes(k))) return json(res, 400, { error: 'bad_request' });
+    // The shape rules of "식별값", written out here: one bad field refuses the whole announcement, by name only.
+    const fields: string[] = [];
+    const name = host?.name;
+    if (name != null && !(/^[\p{Script=Hangul}\p{Script=Latin}\p{Script=Han}0-9][\p{Script=Hangul}\p{Script=Latin}\p{Script=Han}0-9 _().-]{0,63}$/u.test(name))) fields.push('host.name');
+    if (host?.osFamily != null && !['macos', 'windows', 'linux'].includes(host.osFamily)) fields.push('host.osFamily');
+    if (host?.osVersion != null && !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/.test(host.osVersion)) fields.push('host.osVersion');
+    const macs = host?.macs ?? [];
+    if (macs.length > 4 || !macs.every((m) => /^[0-9a-f][048c](:[0-9a-f]{2}){5}$/.test(m) && m !== '00:00:00:00:00:00') || new Set(macs).size !== macs.length) fields.push('host.macs');
+    if (fields.length) return json(res, 400, { error: 'bad_request', fields });
+    if (parsed.serverKey !== key.fingerprint) return refused();
+    const keyBytes = Buffer.from(parsed.publicKey, 'base64url');
+    if (keyBytes.length !== 32 || keyBytes.toString('base64url') !== parsed.publicKey) return refused();
+    const text = ['teamai-cloud-announce-v1', origin, 'POST', '/api/v1/collectors/announce', parsed.publicKey, timestamp, sha256Hex(raw)].join('\n');
+    if (!verify(null, Buffer.from(text), deviceKeyOf(parsed.publicKey), Buffer.from(signature, 'base64url'))) return refused();
+    const request: ReceivedAnnounce = { text: raw.toString('utf8'), body: parsed, timestamp: Number(timestamp) };
+    fake.announces.push(request);
+    const override = fake.announceAnswers.shift()?.(request);
+    const state = fake.keys.get(parsed.publicKey);
+    let answer: AnnounceAnswer;
+    if (override) answer = override;
+    else if (state === 'approved') answer = { status: 200, body: { status: 'approved', collectorId, machineName: fake.machineName, serverPublicKey: key.spki }, signature: 'good' };
+    else if (state === 'pending') answer = { status: 202, body: { status: 'pending' } };
+    else if (state === 'rejected') answer = { status: 403, body: { error: 'announce_rejected' } };
+    else if (state === 'unlinked') answer = { status: 410, body: { error: 'unlinked' } };
+    else if (fake.announceValue !== null && parsed.announce === fake.announceValue) { fake.keys.set(parsed.publicKey, 'pending'); answer = { status: 202, body: { status: 'pending' } }; }
+    else answer = { status: 401, body: { error: 'announce_refused' } };
+    const answerText = JSON.stringify(answer.body);
+    const headers: Record<string, string> = { 'content-type': 'application/json', ...(answer.headers ?? {}) };
+    if (answer.status === 200 && answer.signature !== 'none') {
+      const mode = answer.signature ?? 'good';
+      const other = serverKeyPair();
+      const signingKey = mode === 'other-key' || mode === 'other-server-key' ? other.privateKey : key.privateKey;
+      const signed = ['teamai-cloud-announce-response-v1', origin, parsed.publicKey, mode === 'other-request' ? String(Number(timestamp) - 1) : timestamp, sha256Hex(raw), mode === 'wrong-status' ? '201' : '200', sha256Hex(answerText)].join('\n');
+      headers['teamai-response-signature'] = `es256=${es256(signingKey, signed)}; kid=${mode === 'other-server-key' ? other.fingerprint : key.fingerprint}`;
+      headers['cache-control'] = 'no-store';
+      if (mode === 'other-server-key') {
+        // An answer whose own server key matches its own signature: only the install line's fingerprint can tell.
+        const forged = JSON.stringify({ ...(answer.body as object), serverPublicKey: other.spki });
+        headers['teamai-response-signature'] = `es256=${es256(other.privateKey, signed.split('\n').slice(0, 6).concat(sha256Hex(forged)).join('\n'))}; kid=${other.fingerprint}`;
+        res.writeHead(200, headers).end(forged);
+        return;
+      }
+      if (mode === 'good' && state === 'approved') devicePublicKey = deviceKeyOf(parsed.publicKey);
+    }
+    res.writeHead(answer.status, headers).end(answerText);
+  }
+
   const server = createServer(async (req, res) => {
     const raw = await body(req);
+    if (req.method === 'POST' && (req.url ?? '').split('?')[0] === '/api/v1/collectors/announce') { announceWindow(req, raw, res); return; }
     if (req.method === 'POST' && req.url === '/api/v1/collectors') {
       const request = JSON.parse(raw.toString('utf8')) as { codeId: string; collectorVersion: string; publicKey: string; timestamp: number; proof: string; mac: string };
       fake.enrollRequests.push({ publicKey: request.publicKey });
@@ -61,6 +142,8 @@ export async function fakeCloud(): Promise<FakeCloud> {
       if (typeof fake.enrollMode === 'number') { res.writeHead(fake.enrollMode).end('{}'); return; }
       if (!macOk || !proofOk || Math.abs(Date.now() / 1000 - request.timestamp) > 300) { res.writeHead(401).end(JSON.stringify({ error: 'enrollment_rejected' })); return; }
       devicePublicKey = deviceKey;
+      // A key enrolled by code is a device's key: the announce window answers it with the signed approval (4.10).
+      fake.keys.set(request.publicKey, 'approved');
       const served = fake.enrollMode === 'other-key' ? serverKeyPair().spki : key.spki;
       const responseMac = createHmac('sha256', fake.enrollMode === 'bad-mac' ? randomBytes(32) : enrollKey).update(['teamai-cloud-enroll-response-v1', origin, collectorId, fake.machineName, served, sha256Hex(raw)].join('\n')).digest('base64url');
       res.writeHead(201, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ collectorId, machineName: fake.machineName, serverPublicKey: served, mac: responseMac }));
@@ -107,6 +190,12 @@ export async function fakeCloud(): Promise<FakeCloud> {
     },
     signUnlink(id: string, expiresAt: string) {
       return { id, kind: 'collector.unlink', expiresAt, kid: key.fingerprint, sig: es256(key.privateKey, ['teamai-cloud-command-v1', origin, collectorId, id, '0', 'collector.unlink', '', expiresAt].join('\n')) };
+    },
+    approve(publicKey?: string) { fake.setState('approved', publicKey); },
+    setState(state: AnnounceState, publicKey?: string) {
+      const target = publicKey ?? [...fake.keys.keys()].at(-1);
+      if (!target) throw new Error('no key has announced');
+      fake.keys.set(target, state);
     },
     close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
   });

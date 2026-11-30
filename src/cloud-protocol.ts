@@ -122,6 +122,152 @@ export function responseSignatureVerifies(key: KeyObject, fingerprint: string, h
 }
 
 // ---------------------------------------------------------------------------
+// A PC announcing itself (4.10)
+
+export const ANNOUNCE_PATH = '/api/v1/collectors/announce';
+// The team's announce value (B-022): 16 Crockford base32 characters in groups
+// of four. The server compares it byte for byte, so only this spelling is sent.
+export const ANNOUNCE_VALUE = /^[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}$/;
+// The server key fingerprint the install line carries (the same 20 hex digits as an enrollment string's).
+export const SERVER_KEY_FINGERPRINT = /^[0-9a-f]{20}$/;
+
+export function announceRequestText(origin: string, publicKey: string, timestamp: number, bodySha256: string): string { return ['teamai-cloud-announce-v1', origin, 'POST', ANNOUNCE_PATH, publicKey, String(timestamp), bodySha256].join('\n'); }
+// Only the approved answer is signed: bound to the request's key, time and body, and to the answer's status and body.
+export function announceResponseText(origin: string, publicKey: string, timestamp: number, requestBodySha256: string, status: number, responseBodySha256: string): string { return ['teamai-cloud-announce-response-v1', origin, publicKey, String(timestamp), requestBodySha256, String(status), responseBodySha256].join('\n'); }
+
+// The identification values (D-356, B-024). Each may be empty; the server
+// shows an empty one as not measured.
+export type OsFamily = 'macos' | 'windows' | 'linux';
+export interface AnnounceHost { name: string | null; osFamily: OsFamily | null; osVersion: string | null; macs: string[] }
+// The only fields a 400 may make the device blank, and what each blanks to.
+export const HOST_FIELDS = ['host.name', 'host.osFamily', 'host.osVersion', 'host.macs'] as const;
+export type HostField = typeof HOST_FIELDS[number];
+
+// The server's rules for the PC name (its enroll/code.ts and text.ts): folded
+// with NFKC, runs of spacing made one space (U+FEFF kept, so the invisible
+// check sees it), 1-64 code points of Hangul, Latin, Han, digits, the space
+// and - _ . ( ), starting with a letter or digit. Null when it would not pass.
+const SPACING = new RegExp(`[^\\S${String.fromCodePoint(0xfeff)}]+`, 'gu');
+const INVISIBLE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
+const STARTS_WITH_LETTER = /^[\p{Script=Hangul}\p{Script=Latin}\p{Script=Han}0-9]/u;
+const NAME_ALLOWED = /^[\p{Script=Hangul}\p{Script=Latin}\p{Script=Han}0-9 _().-]+$/u;
+export function canonicalHostName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const name = raw.normalize('NFKC').replace(SPACING, ' ').replace(/^ | $/g, '');
+  const length = Array.from(name).length;
+  return length >= 1 && length <= 64 && !INVISIBLE.test(name) && STARTS_WITH_LETTER.test(name) && NAME_ALLOWED.test(name) ? name : null;
+}
+export const OS_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+
+// A burned-in address only: lower-case pairs, the multicast and locally
+// administered bits of the first byte off (a Wi-Fi private address and most
+// virtual adapters set the second), not all zero. The server takes no other.
+const MAC = /^[0-9a-f][048c](?::[0-9a-f]{2}){5}$/;
+export function burnedInMac(mac: string): boolean { return MAC.test(mac) && mac !== '00:00:00:00:00:00'; }
+
+// Field names the server would put in a 400 for this host; empty when it would take it.
+export function hostProblems(host: AnnounceHost): HostField[] {
+  const fields: HostField[] = [];
+  if (host.name !== null && canonicalHostName(host.name) !== host.name) fields.push('host.name');
+  if (host.osFamily !== null && !['macos', 'windows', 'linux'].includes(host.osFamily)) fields.push('host.osFamily');
+  if (host.osVersion !== null && !OS_VERSION.test(host.osVersion)) fields.push('host.osVersion');
+  if (host.macs.length > 4 || !host.macs.every(burnedInMac) || new Set(host.macs).size !== host.macs.length) fields.push('host.macs');
+  return fields;
+}
+
+// A 400 is unsigned, so anything on the way could have made it up. It may
+// blank the identification values for that one request and nothing else: a
+// field list naming anything outside the four, or none, is not followed (null).
+// Null too when blanking would send the same request again.
+export function blankHostFields(host: AnnounceHost, fields: unknown): AnnounceHost | null {
+  if (!Array.isArray(fields) || fields.length === 0 || !fields.every((f) => (HOST_FIELDS as readonly unknown[]).includes(f))) return null;
+  const blanked: AnnounceHost = {
+    name: fields.includes('host.name') ? null : host.name,
+    osFamily: fields.includes('host.osFamily') ? null : host.osFamily,
+    osVersion: fields.includes('host.osVersion') ? null : host.osVersion,
+    macs: fields.includes('host.macs') ? [] : host.macs,
+  };
+  return JSON.stringify(blanked) === JSON.stringify(host) ? null : blanked;
+}
+
+// What an announcement ended in. The first seven are plan section 13's results
+// for `teamai doctor`; the rest are the device's own.
+export type AnnounceOutcome =
+  | 'pending' | 'rejected' | 'pending-full' | 'source-limit' | 'busy' | 'refused' | 'gone'
+  | 'approved' | 'rate-limited' | 'unavailable' | 'bad-request' | 'unverified' | 'not-found' | 'failed' | 'unreachable';
+
+// The answer as its status and error code say. 200 is only a candidate: it
+// counts once its signature verifies (verifyApproval).
+export function classifyAnnounce(status: number, body: Record<string, unknown> | null): AnnounceOutcome {
+  const error = body?.error;
+  switch (status) {
+    case 200: return 'approved';
+    case 202: return 'pending';
+    case 400: return 'bad-request';
+    case 401: return 'refused';
+    case 403: return 'rejected';
+    case 404: return 'not-found';
+    case 410: return 'gone';
+    case 429: return error === 'source_limit' ? 'source-limit' : 'rate-limited';
+    case 503: return error === 'pending_full' ? 'pending-full' : error === 'busy' ? 'busy' : 'unavailable';
+    default: return 'failed';
+  }
+}
+
+// `Retry-After` in whole seconds, honoured up to an hour: the answer is
+// unsigned, so it may not hold the device back longer (plan 13). Missing,
+// unreadable or longer than that is null, and the usual interval applies.
+export function retryAfterSeconds(header: string | null | undefined): number | null {
+  if (typeof header !== 'string' || !/^[0-9]{1,7}$/.test(header.trim())) return null;
+  const seconds = Number(header.trim());
+  return seconds >= 1 && seconds <= 3600 ? seconds : null;
+}
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const THROTTLED: readonly AnnounceOutcome[] = ['source-limit', 'pending-full', 'busy', 'rate-limited', 'unavailable'];
+
+export interface Approval { collectorId: string; machineName: string; serverPublicKey: string; serverFingerprint: string }
+
+// The three checks before an approval is taken (4.10 "승인을 아는 법"): the
+// server key in the answer has the install line's fingerprint, that key signed
+// the answer, and the signed text names this very request (key, time, body)
+// and the answer's status and bytes. Null for anything else.
+export function verifyApproval(input: { origin: string; publicKey: string; timestamp: number; requestBody: string; status: number; responseBytes: Buffer; header: string | null; expectedFingerprint: string }): Approval | null {
+  if (input.status !== 200) return null;
+  let answer: Record<string, unknown>;
+  try { const value: unknown = JSON.parse(input.responseBytes.toString('utf8')); if (!value || typeof value !== 'object' || Array.isArray(value)) return null; answer = value as Record<string, unknown>; } catch { return null; }
+  if (answer.status !== 'approved' || typeof answer.collectorId !== 'string' || !COLLECTOR_ID.test(answer.collectorId)) return null;
+  const machineName = answer.machineName;
+  if (typeof machineName !== 'string' || machineName.length === 0 || machineName.length > 160 || !TEXT.test(machineName)) return null;
+  const key = serverKeyFromSpki(answer.serverPublicKey);
+  if (!key || key.fingerprint !== input.expectedFingerprint) return null;
+  const text = announceResponseText(input.origin, input.publicKey, input.timestamp, sha256Hex(input.requestBody), 200, sha256Hex(input.responseBytes));
+  if (!responseSignatureVerifies(key.key, key.fingerprint, input.header, text)) return null;
+  return { collectorId: answer.collectorId, machineName, serverPublicKey: String(answer.serverPublicKey), serverFingerprint: key.fingerprint };
+}
+
+// When to ask again (4.10 "승인을 아는 법"). `teamai setup` asks every minute
+// in the foreground; after that every 10 minutes, every hour once 7 days have
+// passed since the first announcement, and once a day after a 403 or 410 (or a
+// server without the window). An answer that failed to verify, or none at all,
+// doubles the wait up to the hour. A 429 or 503 Retry-After that is longer is
+// followed. Every wait gets 0-30% more at random, so PCs held back together do
+// not all come back at the same moment.
+export function nextAnnounceIn(input: { outcome: AnnounceOutcome; foreground: boolean; sinceMs: number; now: number; failures: number; retryAfterSec: number | null; random: () => number }): { delayMs: number; failures: number } {
+  const { outcome } = input;
+  if (outcome === 'approved') return { delayMs: 0, failures: 0 };
+  const jitter = 1 + Math.min(Math.max(input.random(), 0), 0.999_999) * 0.3;
+  if (outcome === 'rejected' || outcome === 'gone' || outcome === 'not-found') return { delayMs: Math.round(DAY * jitter), failures: 0 };
+  const usual = input.foreground ? MINUTE : input.now - input.sinceMs >= 7 * DAY ? HOUR : 10 * MINUTE;
+  let failures = 0; let base = usual;
+  if (!['pending', ...THROTTLED].includes(outcome)) { failures = input.failures + 1; base = Math.min(usual * 2 ** failures, Math.max(usual, HOUR)); }
+  if (THROTTLED.includes(outcome) && input.retryAfterSec !== null) base = Math.max(base, input.retryAfterSec * 1000);
+  return { delayMs: Math.round(base * jitter), failures };
+}
+
+// ---------------------------------------------------------------------------
 // Account ids
 
 // The server keys an account by provider and a UUID (plan 13, D-334). TeamAI's

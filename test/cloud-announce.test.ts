@@ -1,0 +1,362 @@
+// A PC announcing itself to TeamAI Cloud and waiting for approval (bs-teamai-cloud
+// docs/security-design.md 4.10, plan 13 T9 and T10), against the stand-in
+// server in cloud-fake.ts. Every key, value, address and account is made up per
+// test; the identification values are given, never read from this machine.
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { announceIdentity, cloudStatus, linkCloud, loadCloud, pollAnnounce, reportCloud, runCloudLoop, setupCloud, unlinkCloud, type SetupOptions } from '../src/cloud.js';
+import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
+import { formatDoctorLine, runDoctor } from '../src/doctor.js';
+import { defaultConfig, paths } from '../src/storage.js';
+import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
+import { fakeCloud, fakeRelay, type AnnounceAnswer, type FakeCloud, type FakeRelay } from './cloud-fake.js';
+
+const HOST: AnnounceHost = { name: 'test-pc', osFamily: 'macos', osVersion: '15.2', macs: ['10:20:30:40:50:01', '20:30:40:50:60:02'] };
+const readHost = (): Promise<AnnounceHost> => Promise.resolve(HOST);
+const VALUE = 'ABCD-EFGH-JKMN-PQRS';
+const ACCOUNTS: StoredAccount[] = [
+  { id: 'acct-1:org-1', provider: 'claude', label: 'alice@example.com', enabled: true, priority: null, credentialId: 'claude:alice', createdAt: '2026-11-01T00:00:00.000Z' },
+  { id: 'ws-1:user-1', provider: 'codex', label: 'bob@example.com', enabled: true, priority: null, credentialId: 'codex:bob', createdAt: '2026-11-01T00:00:00.000Z' },
+];
+const STATE: PersistedState = { version: 1, accounts: { 'claude:alice': { usage: 0.5, resetsAt: null, cooldownUntil: null, lastUsed: null, error: 'refresh rejected (401)', errorKind: 'refused' } } } as unknown as PersistedState;
+
+interface World { dir: string; cloud: FakeCloud; relay: FakeRelay; secrets: string[] }
+
+async function world(options: { open?: boolean } = {}): Promise<World> {
+  const dir = await mkdtemp(join(tmpdir(), 'teamai-announce-')); process.env.TEAMAI_HOME = dir;
+  const token = `tai-${randomBytes(24).toString('base64url')}`;
+  const relay = await fakeRelay(dir, token);
+  const config: TeamAIConfig = { ...defaultConfig(), proxy: { ...defaultConfig().proxy, clientToken: token, controlPort: relay.port }, accounts: ACCOUNTS.map((a) => ({ ...a })) };
+  await writeFile(join(dir, 'config.json'), JSON.stringify(config));
+  const secrets = [token, `sk-ant-oat01-${randomBytes(30).toString('base64url')}`];
+  await writeFile(join(dir, 'credentials.json'), JSON.stringify({ 'claude:alice': { accessToken: secrets[1], refreshToken: 'r', expiresAt: 0, accountId: 'acct-1' } }));
+  await writeFile(join(dir, 'state.json'), JSON.stringify(STATE));
+  const cloud = await fakeCloud();
+  if (options.open !== false) cloud.announceValue = VALUE;
+  return { dir, cloud, relay, secrets };
+}
+async function done(w: World): Promise<void> { await w.relay.close(); await w.cloud.close(); }
+
+// Setup with a clock that moves only when it sleeps, so ten minutes of asking take no time.
+function setupWith(w: World, extra: Partial<SetupOptions> & { onSleep?: (count: number) => void } = {}): { run: () => ReturnType<typeof setupCloud>; lines: string[]; sleeps: number[] } {
+  const lines: string[] = []; const sleeps: number[] = []; let clock = Date.now();
+  const options: SetupOptions = {
+    url: w.cloud.url, serverKey: w.cloud.key.fingerprint, announce: VALUE, log: (line) => lines.push(line), readHost, random: () => 0.5,
+    now: () => clock, sleep: async (ms) => { sleeps.push(ms); clock += ms; extra.onSleep?.(sleeps.length); },
+    ...extra,
+  };
+  return { run: () => setupCloud(options), lines, sleeps };
+}
+
+test('the announce texts are the server\'s, line for line', () => {
+  assert.equal(announceRequestText('https://teamai.example.test', 'PUBKEY', 1_700_000_000, 'ab'.repeat(32)), ['teamai-cloud-announce-v1', 'https://teamai.example.test', 'POST', '/api/v1/collectors/announce', 'PUBKEY', '1700000000', 'ab'.repeat(32)].join('\n'));
+  assert.equal(announceResponseText('https://teamai.example.test', 'PUBKEY', 1_700_000_000, 'aa', 200, 'bb'), ['teamai-cloud-announce-response-v1', 'https://teamai.example.test', 'PUBKEY', '1700000000', 'aa', '200', 'bb'].join('\n'));
+});
+
+test('setup checks the three values before anything is made or sent', async () => {
+  const w = await world();
+  try {
+    const bad: Array<Partial<SetupOptions>> = [
+      { url: 'http://teamai.example.com' }, { url: 'https://teamai.example.com/path' },
+      { serverKey: 'abc' }, { serverKey: `${w.cloud.key.fingerprint}0` }, { serverKey: 'g'.repeat(20) },
+      { announce: VALUE.toLowerCase() }, { announce: VALUE.replaceAll('-', '') }, { announce: 'ABCD-EFGH-JKMN-PQRI' }, { announce: `${VALUE} ` }, { announce: `${VALUE}-ABCD` },
+    ];
+    for (const options of bad) {
+      await assert.rejects(setupWith(w, options).run(), /--url|--server-key|--announce/, JSON.stringify(options));
+    }
+    assert.equal(w.cloud.announces.length, 0, 'nothing was sent');
+    assert.equal(await loadCloud(), null, 'no key was made');
+  } finally { await done(w); }
+});
+
+test('setup announces, waits, and takes the signed approval; reports go on with the same key', async () => {
+  const w = await world();
+  try {
+    const setup = setupWith(w, { onSleep: (count) => { if (count === 2) w.cloud.approve(); } });
+    const result = await setup.run();
+    assert.deepEqual(result, { ok: true, outcome: 'approved' });
+    const store = await loadCloud(); assert(store);
+    const fingerprint = groupedFingerprint(createdFingerprint(store.publicKey));
+    assert.ok(setup.lines.includes(`승인 대기 중입니다. 관리자에게 이 지문을 알려 주세요: ${fingerprint}`), setup.lines.join('\n'));
+    assert.ok(setup.lines.some((l) => l.startsWith('승인됐습니다. 장비 이름 test-mbp (dev)')));
+    assert.ok(setup.lines.some((l) => l.startsWith('첫 보고를 보냈습니다')), setup.lines.join('\n'));
+    assert.equal(store.collectorId, w.cloud.collectorId); assert.equal(store.serverFingerprint, w.cloud.key.fingerprint);
+    assert.equal(store.announce, undefined, 'the announce value is gone once approved');
+    assert.equal((await readFile(paths().cloud, 'utf8')).includes(VALUE), false);
+    assert.equal((await readFile(paths().cloud, 'utf8')).includes(HOST.macs[0]!), false, 'no identification value is kept on disk');
+    // Three asks, one key; each body only the window's fields, the values as given.
+    assert.equal(w.cloud.announces.length, 3);
+    assert.equal(new Set(w.cloud.announces.map((a) => a.body.publicKey)).size, 1);
+    for (const a of w.cloud.announces) {
+      assert.deepEqual(Object.keys(a.body).sort(), ['announce', 'collectorVersion', 'host', 'publicKey', 'serverKey']);
+      assert.deepEqual(a.body.host, HOST);
+      assert.doesNotMatch(a.text, /accounts|usage|events|token|alice|sk-ant/);
+    }
+    // Asked once a minute plus up to 30% (random 0.5 here: 15%).
+    assert.deepEqual(setup.sleeps, [69_000, 69_000]);
+    // The first report went out signed by the announced key, and the next one does too.
+    assert.equal(w.cloud.reports.length, 1);
+    assert.equal((await reportCloud()).outcome, 'sent');
+    for (const secret of w.secrets) assert.equal(w.cloud.reports.some((r) => r.text.includes(secret)), false);
+  } finally { await done(w); }
+});
+
+// The device key's fingerprint as the dashboard computes it: SHA-256 of the raw key, 20 hex digits.
+function createdFingerprint(publicKey: string): string { return createHash('sha256').update(Buffer.from(publicKey, 'base64url')).digest('hex').slice(0, 20); }
+
+test('an approval that does not verify against the install line\'s key is not taken, and nothing changes', async () => {
+  for (const signature of ['none', 'other-key', 'wrong-status', 'other-request', 'other-server-key'] as const) {
+    const w = await world();
+    try {
+      await setupWith(w, { waitMs: 0 }).run();
+      const before = await loadCloud(); assert(before?.announce);
+      const approved = { status: 'approved', collectorId: w.cloud.collectorId, machineName: 'forged', serverPublicKey: w.cloud.key.spki };
+      w.cloud.announceAnswers.push(() => ({ status: 200, body: approved, signature }));
+      const polled = await pollAnnounce({ readHost });
+      assert.equal(polled?.record.outcome, 'unverified', signature);
+      const after = await loadCloud(); assert(after);
+      assert.equal(after.collectorId, undefined, `${signature}: no device id`);
+      assert.equal(after.serverPublicKey, undefined, `${signature}: no server key`);
+      assert.equal(after.publicKey, before.publicKey, `${signature}: the key stays`);
+      assert.equal(after.announce?.value, VALUE, `${signature}: still waiting`);
+      await assert.rejects(reportCloud(), /waiting for an administrator/, 'no report before a signed approval');
+    } finally { await done(w); }
+  }
+  // A 200 that is not an approval, signed or not, is the same.
+  const w = await world();
+  try {
+    await setupWith(w, { waitMs: 0 }).run();
+    w.cloud.announceAnswers.push(() => ({ status: 200, body: { status: 'pending' }, signature: 'good' }));
+    assert.equal((await pollAnnounce({ readHost }))?.record.outcome, 'unverified');
+    assert.equal((await loadCloud())?.collectorId, undefined);
+  } finally { await done(w); }
+});
+
+test('403 and 410 delete nothing and slow the asking to once a day', async () => {
+  for (const [state, outcome] of [['rejected', 'rejected'], ['unlinked', 'gone']] as const) {
+    const w = await world();
+    try {
+      await setupWith(w, { waitMs: 0 }).run();
+      const before = await loadCloud();
+      w.cloud.setState(state);
+      const asked = Date.now();
+      const polled = await pollAnnounce({ readHost, random: () => 0 });
+      assert.equal(polled?.record.outcome, outcome);
+      const after = await loadCloud(); assert(after?.announce);
+      assert.equal(after.publicKey, before!.publicKey, `${outcome}: the key is kept`);
+      const next = Date.parse(after.announce.nextAt!) - asked;
+      assert.ok(next >= 24 * 3_600_000 - 1_000 && next <= 24 * 3_600_000 + 5_000, `${outcome}: ${next}`);
+      // Setup says what happened and stops; the key is still there.
+      const setup = setupWith(w);
+      assert.deepEqual(await setup.run(), { ok: false, outcome });
+      assert.match(setup.lines.at(-1)!, outcome === 'rejected' ? /관리자가 이 PC 를 거절했습니다\. 할 일: .*teamai cloud unlink/ : /장비 등록이 해제됐습니다/);
+      assert.equal((await loadCloud())?.publicKey, before!.publicKey);
+    } finally { await done(w); }
+  }
+});
+
+test('a 400 blanks only the identification values it names, for that one request; the next ask sends them again', async () => {
+  const w = await world();
+  try {
+    await setupWith(w, { waitMs: 0 }).run();
+    const start = w.cloud.announces.length;
+    w.cloud.announceAnswers.push(() => ({ status: 400, body: { error: 'bad_request', fields: ['host.name', 'host.macs'] } }));
+    assert.equal((await pollAnnounce({ readHost }))?.record.outcome, 'pending');
+    const [refused, retried] = w.cloud.announces.slice(start);
+    assert.deepEqual(refused!.body.host, HOST);
+    assert.deepEqual(retried!.body.host, { ...HOST, name: null, macs: [] }, 'blanked, the rest as it was');
+    assert.equal(retried!.body.publicKey, refused!.body.publicKey);
+    await pollAnnounce({ readHost });
+    assert.deepEqual(w.cloud.announces.at(-1)!.body.host, HOST, 'the original values next time');
+
+    // Anything outside the four, no list, or a list that blanks nothing new: not followed.
+    for (const body of [{ error: 'bad_request', fields: ['publicKey'] }, { error: 'bad_request', fields: ['host.name', 'serverKey'] }, { error: 'bad_request' }, { error: 'bad_request', fields: [] }, { error: 'bad_request', fields: 'host.name' }]) {
+      const before = w.cloud.announces.length;
+      w.cloud.announceAnswers.push(() => ({ status: 400, body }));
+      const polled = await pollAnnounce({ readHost });
+      assert.equal(polled?.record.outcome, 'bad-request', JSON.stringify(body));
+      assert.equal(w.cloud.announces.length - before, 1, `${JSON.stringify(body)}: no second request`);
+    }
+    // Two 400s in a row: two requests, then the next ask; the names are kept for doctor.
+    const before = w.cloud.announces.length;
+    w.cloud.announceAnswers.push(() => ({ status: 400, body: { error: 'bad_request', fields: ['host.osVersion'] } }), () => ({ status: 400, body: { error: 'bad_request', fields: ['host.osVersion'] } }));
+    const twice = await pollAnnounce({ readHost });
+    assert.equal(w.cloud.announces.length - before, 2);
+    assert.deepEqual(twice?.record.fields, ['host.osVersion']);
+    assert.equal((await loadCloud())?.announce?.value, VALUE, 'nothing deleted');
+  } finally { await done(w); }
+});
+
+test('Retry-After is followed up to an hour; every wait gets 0-30% more', async () => {
+  for (const [header, expected] of [['120', 120], ['3600', 3600], [' 60 ', 60], ['3601', null], ['999999', null], ['0', null], ['-5', null], ['1.5', null], ['abc', null], ['', null], [null, null], ['Wed, 21 Oct 2026 07:28:00 GMT', null]] as const) {
+    assert.equal(retryAfterSeconds(header), expected, String(header));
+  }
+  const now = Date.now(); const day = 86_400_000;
+  const next = (outcome: AnnounceOutcome, extra: Partial<Parameters<typeof nextAnnounceIn>[0]> = {}) => nextAnnounceIn({ outcome, foreground: false, sinceMs: now, now, failures: 0, retryAfterSec: null, random: () => 0, ...extra }).delayMs;
+  assert.equal(next('pending'), 600_000);
+  assert.ok(next('pending', { random: () => 0.999_999 }) <= 780_000 && next('pending', { random: () => 0.999_999 }) > 779_000);
+  assert.equal(next('pending', { foreground: true }), 60_000);
+  assert.equal(next('pending', { sinceMs: now - 8 * day }), 3_600_000, 'hourly after 7 days');
+  assert.equal(next('rejected'), day); assert.equal(next('gone'), day);
+  assert.equal(next('source-limit', { retryAfterSec: 3600 }), 3_600_000);
+  assert.equal(next('pending-full', { retryAfterSec: 3600, random: () => 0.5 }), 4_140_000, 'the hour, plus its share of the random wait');
+  assert.equal(next('busy', { retryAfterSec: 30 }), 600_000, 'a shorter Retry-After does not hurry the usual interval');
+  assert.equal(next('busy', { retryAfterSec: null }), 600_000);
+  // A missing or unverifiable answer doubles the wait up to the hour.
+  assert.deepEqual([1, 2, 3, 4].map((f) => nextAnnounceIn({ outcome: 'unverified', foreground: false, sinceMs: now, now, failures: f - 1, retryAfterSec: null, random: () => 0 })), [{ delayMs: 1_200_000, failures: 1 }, { delayMs: 2_400_000, failures: 2 }, { delayMs: 3_600_000, failures: 3 }, { delayMs: 3_600_000, failures: 4 }]);
+
+  // Against the server: the stored time of the next ask.
+  for (const [headers, low, high] of [[{ 'retry-after': '3600' }, 3600, 4680], [{ 'retry-after': '999999' }, 600, 780], [{}, 600, 780]] as const) {
+    const w = await world();
+    try {
+      await setupWith(w, { waitMs: 0 }).run();
+      w.cloud.announceAnswers.push(() => ({ status: 429, body: { error: 'source_limit' }, headers: { ...headers } }));
+      const asked = Date.now();
+      const polled = await pollAnnounce({ readHost });
+      assert.equal(polled?.record.outcome, 'source-limit');
+      const wait = (Date.parse((await loadCloud())!.announce!.nextAt!) - asked) / 1000;
+      assert.ok(wait >= low - 1 && wait <= high + 5, `${JSON.stringify(headers)}: ${wait}s`);
+    } finally { await done(w); }
+  }
+});
+
+test('setup stops waiting in the foreground when the server asks for longer than its ten minutes', async () => {
+  const w = await world();
+  try {
+    w.cloud.announceAnswers.push(() => ({ status: 503, body: { error: 'pending_full' }, headers: { 'retry-after': '3600' } }));
+    const setup = setupWith(w);
+    assert.deepEqual(await setup.run(), { ok: false, outcome: 'waiting' });
+    assert.equal(w.cloud.announces.length, 1);
+    assert.deepEqual(setup.sleeps, []);
+    assert.ok(setup.lines.some((l) => l.startsWith('승인 대기 줄이 전체 상한에 닿았습니다. 서버는 60분 뒤에 다시 물으라고 했습니다.')), setup.lines.join('\n'));
+    assert.match(setup.lines.at(-1)!, /여기서 기다리기를 멈춥니다/);
+    // Pending for the whole ten minutes: about ten asks, then the loop takes over.
+    const pending = setupWith(w);
+    assert.deepEqual(await pending.run(), { ok: true, outcome: 'waiting' });
+    assert.ok(pending.sleeps.length >= 7 && pending.sleeps.length <= 9, String(pending.sleeps.length));
+    assert.match(pending.lines.at(-1)!, /10분 안에 승인되지 않았습니다/);
+  } finally { await done(w); }
+});
+
+test('one key per server: setup again keeps it, another server needs unlink first', async () => {
+  const w = await world(); const other = await fakeCloud(); other.announceValue = VALUE;
+  try {
+    await setupWith(w, { waitMs: 0 }).run();
+    const first = await loadCloud();
+    const again = setupWith(w, { waitMs: 0 }); await again.run();
+    assert.ok(again.lines.includes('장비 키: 이 서버에 쓰던 키를 그대로 씁니다.'));
+    assert.equal((await loadCloud())!.publicKey, first!.publicKey);
+    assert.equal((await loadCloud())!.announce!.firstAt, first!.announce!.firstAt);
+    assert.equal(new Set(w.cloud.announces.map((a) => a.body.publicKey)).size, 1, 'the waiting row does not grow');
+    await assert.rejects(setupWith(w, { url: other.url, serverKey: other.key.fingerprint, waitMs: 0 }).run(), /teamai cloud unlink/);
+    assert.equal(other.announces.length, 0);
+    assert.match(await cloudStatus(), /waiting for an administrator.*\n {2}device key {5}[0-9a-f ]{24}/);
+    assert.match(await unlinkCloud(), /Dropped this PC's announcement/);
+    await setupWith(w, { waitMs: 0 }).run();
+    assert.notEqual((await loadCloud())!.publicKey, first!.publicKey, 'a new key only after unlink');
+  } finally { await done(w); await other.close(); }
+});
+
+test('a code enrollment while waiting uses the waiting key', async () => {
+  const w = await world();
+  try {
+    await setupWith(w, { waitMs: 0 }).run();
+    const waiting = await loadCloud();
+    await linkCloud(w.cloud.registration, w.cloud.url);
+    assert.equal(w.cloud.enrollRequests[0]!.publicKey, waiting!.publicKey);
+    const linked = await loadCloud();
+    assert.equal(linked!.collectorId, w.cloud.collectorId); assert.equal(linked!.announce, undefined); assert.equal(linked!.pending, undefined);
+  } finally { await done(w); }
+});
+
+test('a linked PC: setup says so and announces its values again; a changed install line changes nothing', async () => {
+  const w = await world();
+  try {
+    await linkCloud(w.cloud.registration, w.cloud.url);
+    const setup = setupWith(w);
+    assert.deepEqual(await setup.run(), { ok: true, outcome: 'already-linked' });
+    assert.match(setup.lines[0]!, /^이미 연결돼 있습니다\. 장비 이름 test-mbp \(dev\)/);
+    assert.equal(w.cloud.announces.length, 1);
+    assert.equal('announce' in w.cloud.announces[0]!.body, false, 'a known key sends no announce value');
+    assert.equal((await loadCloud())!.identity?.last?.outcome, 'approved');
+    // Not again within the day unless asked; asked again after a change, once the day has passed.
+    assert.equal(await announceIdentity({ readHost }), 'not-due');
+    const mismatch = setupWith(w, { serverKey: '0'.repeat(20) });
+    assert.deepEqual(await mismatch.run(), { ok: false, outcome: 'server-key-mismatch' });
+    assert.equal(w.cloud.announces.length, 1);
+    // A signed approval naming another device is not this one's.
+    const store = (await loadCloud())!; store.identity!.checkedAt = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    await writeFile(paths().cloud, JSON.stringify(store));
+    w.cloud.announceAnswers.push(() => ({ status: 200, body: { status: 'approved', collectorId: `col_${'0'.repeat(32)}`, machineName: 'x', serverPublicKey: w.cloud.key.spki }, signature: 'good' }));
+    const changed = await announceIdentity({ readHost: () => Promise.resolve({ ...HOST, name: 'renamed-pc' }) });
+    assert.equal(typeof changed === 'object' && changed?.outcome, 'unverified');
+    assert.equal((await loadCloud())!.collectorId, w.cloud.collectorId);
+  } finally { await done(w); }
+});
+
+test('the loop asks while waiting and starts reporting once approved', async () => {
+  const w = await world();
+  try {
+    await setupWith(w, { waitMs: 0 }).run();
+    const store = (await loadCloud())!; store.announce!.nextAt = new Date(Date.now() - 1000).toISOString();
+    await writeFile(paths().cloud, JSON.stringify(store));
+    w.cloud.approve();
+    const controller = new AbortController(); const lines: string[] = [];
+    const loop = runCloudLoop({ signal: controller.signal, log: (line) => lines.push(line), readHost });
+    const deadline = Date.now() + 8_000;
+    while (w.cloud.reports.length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    controller.abort(); await loop;
+    assert.equal(w.cloud.reports.length, 1, lines.join('\n'));
+    assert.deepEqual(lines.slice(0, 2), ['announce approved (HTTP 200)', 'approved as test-mbp (dev); reporting starts']);
+  } finally { await done(w); }
+});
+
+function answer(status: number, body: unknown, headers: Record<string, string> = {}): () => AnnounceAnswer { return () => ({ status, body, headers }); }
+
+test('doctor: each result of the plan\'s table, one Korean line with what to do, and nothing private printed', async () => {
+  const w = await world();
+  try {
+    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine);
+    let out = await doctor();
+    assert.ok(out.includes('[안내] TeamAI Cloud: 연결되어 있지 않습니다. 할 일: 관리자가 알린 teamai setup 한 줄을 실행합니다. TeamAI Cloud 를 쓰지 않으면 할 일이 없습니다'), out.join('\n'));
+    assert.ok(out.includes('[문제] 중계: 꺼져 있습니다. 고칠 명령: teamai start (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)'));
+    assert.ok(out.some((l) => /^\[문제\] 로그인: claude al••e@ex•••••\.com 은 다시 로그인해야 합니다\. 고칠 명령: teamai login claude$/.test(l)), out.join('\n'));
+
+    await setupWith(w, { waitMs: 0 }).run();
+    const fingerprint = groupedFingerprint(createdFingerprint((await loadCloud())!.publicKey));
+    const table: Array<[() => AnnounceAnswer, RegExp]> = [
+      [answer(202, { status: 'pending' }), new RegExp(`^\\[대기\\] TeamAI Cloud: 관리자의 승인을 기다립니다\\. 할 일: 관리자에게 이 PC 의 장비 키 지문\\(${fingerprint}\\)을 알리고`)],
+      [answer(403, { error: 'announce_rejected' }), /^\[문제\] TeamAI Cloud: 관리자가 이 PC 를 거절했습니다\. 할 일: 관리자에게 확인합니다/],
+      [answer(503, { error: 'pending_full' }, { 'retry-after': '3600' }), /^\[대기\] TeamAI Cloud: 승인 대기 줄이 전체 상한에 닿았습니다/],
+      [answer(429, { error: 'source_limit' }, { 'retry-after': '3600' }), /^\[대기\] TeamAI Cloud: 같은 출구 주소에서 기다리는 PC 가/],
+      [answer(503, { error: 'busy' }, { 'retry-after': '30' }), /^\[대기\] TeamAI Cloud: 서버가 알림을 한꺼번에 많이 받고 있습니다/],
+      [answer(401, { error: 'announce_refused' }), /^\[문제\] TeamAI Cloud: 서버가 거부했습니다\. 설치 한 줄의 값이 맞지 않거나 알리기가 닫혔습니다 \(시계는 맞습니다\)\. 할 일: 관리자에게 설치 한 줄을 다시 받아/],
+      [answer(401, { error: 'announce_refused' }, { date: new Date(Date.now() - 20 * 60_000).toUTCString() }), /^\[문제\] TeamAI Cloud: 이 PC 의 시계가 서버보다 20분 빠릅니다\. 할 일: 시계를/],
+      [answer(410, { error: 'unlinked' }), /^\[문제\] TeamAI Cloud: 이 PC 의 장비 등록이 해제됐습니다\. 할 일: /],
+    ];
+    for (const [reply, expected] of table) {
+      w.cloud.announceAnswers.push(reply);
+      out = await doctor();
+      assert.ok(out.some((l) => expected.test(l)), `${expected}\n${out.join('\n')}`);
+      const text = out.join('\n');
+      for (const secret of [...w.secrets, ...HOST.macs, HOST.name!, 'alice@example.com', 'bob@example.com', (await loadCloud())!.privateKey]) assert.equal(text.includes(secret), false, 'no token, key, address or identification value');
+      assert.ok(text.includes('MAC 주소 2개'), 'the values are counted');
+    }
+    // Approved while doctor asks.
+    w.cloud.approve();
+    out = await doctor();
+    assert.ok(out.some((l) => l.startsWith('[정상] TeamAI Cloud: 방금 승인을 확인했습니다. 장비 이름 test-mbp (dev)')), out.join('\n'));
+    await reportCloud();
+    out = await doctor();
+    assert.ok(out.some((l) => l.startsWith(`[정상] TeamAI Cloud: 연결됨. 장비 이름 test-mbp (dev), 서버 ${w.cloud.origin}, 장비 키 지문 ${fingerprint}`)), out.join('\n'));
+    // A linked device the server now calls unlinked.
+    w.cloud.setState('unlinked', (await loadCloud())!.publicKey);
+    out = await doctor();
+    assert.ok(out.some((l) => /^\[문제\] TeamAI Cloud: 이 PC 의 장비 등록이 해제됐습니다/.test(l)), out.join('\n'));
+    assert.equal((await loadCloud())!.collectorId, w.cloud.collectorId, 'an unsigned 410 deletes nothing');
+  } finally { await done(w); }
+});
