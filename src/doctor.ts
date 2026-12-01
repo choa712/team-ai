@@ -3,7 +3,7 @@
 // and what to run, one Korean line each. The TeamAI Cloud results follow the
 // plan's table (waiting, rejected, full, source limit, busy, refused,
 // unlinked). Nothing printed is a token, a key, an account address in full or
-// a MAC address: addresses are masked as reports mask them, identification
+// a MAC address: addresses are masked as captures mask them, identification
 // values are counted, and only the device key's fingerprint is shown.
 import { access, constants, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
@@ -83,7 +83,7 @@ async function checkLogins(config: TeamAIConfig): Promise<DoctorLine[]> {
   const lines: DoctorLine[] = [];
   config.accounts.forEach((account, index) => {
     const kind = refreshErrorKind(state.accounts[account.credentialId]);
-    // Masked as reports and captures mask it; the address itself is never printed.
+    // Masked as captures and `teamai usage` mask it; the address itself is never printed.
     const who = `${account.provider} ${maskLabel(account.label, 'partial', index)}`;
     if (kind === 'unreachable') lines.push({ level: 'info', area: '로그인', text: `${who} 은 토큰 서버에 닿지 못해 다시 시도하는 중입니다`, fix: '네트워크가 돌아오면 저절로 풀립니다', fixLabel: '할 일' });
     else if (kind) lines.push({ level: 'problem', area: '로그인', text: `${who} 은 다시 로그인해야 합니다`, fix: `teamai login ${account.provider}` });
