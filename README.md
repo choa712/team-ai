@@ -265,8 +265,9 @@ that runs `on` would not reach the task, so the data folder it names goes with
 it (`--teamai-home`). A path with `%` or `"` in it is refused.
 
 `on` also starts the task at once, even when a supervisor already runs (one
-started by hand ends with its terminal; the task's copy stands by and takes
-over then). That cuts nothing: plain `teamai supervise` takes over a relay
+started by hand ends with its terminal; the task's copy stands by, named in
+`$TEAMAI_HOME/supervisor-standby.json`, and takes over then; `on` fails when it
+cannot see it there). That cuts nothing: plain `teamai supervise` takes over a relay
 that already runs (and ends its open sessions), but `--keep-relay` never stops
 a relay it did not start, at start or later (not even one that stopped answering: `teamai
 restart` replaces that one). While a relay started by `tai` or a launcher runs, it

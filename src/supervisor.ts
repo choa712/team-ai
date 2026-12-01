@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { loadConfig, paths } from './storage.js';
+import { dirname, join } from 'node:path';
+import { atomicWrite, loadConfig, paths } from './storage.js';
 import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile } from './runtime.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { recordedCloudRunPid, runCloudLoop } from './cloud.js';
@@ -151,11 +151,24 @@ async function otherRelay(): Promise<number | null> {
   return pid && pid !== process.pid && alive(pid) && await ownsServerPid(pid) ? pid : null;
 }
 
-async function removeOwnRecord(): Promise<void> {
+async function removeOwnRecord(path: string = paths().supervisor): Promise<void> {
   try {
-    const value = JSON.parse(await readFile(paths().supervisor, 'utf8')) as { pid?: number };
-    if (value.pid === process.pid) await rm(paths().supervisor, { force: true });
-  } catch { /* no supervisor record */ }
+    const value = JSON.parse(await readFile(path, 'utf8')) as { pid?: number };
+    if (value.pid === process.pid) await rm(path, { force: true });
+  } catch { /* no record */ }
+}
+
+// A keepRelay supervisor standing by names itself here (supervisor-standby.json),
+// so `teamai autostart on` can see that the task's copy is there to take over.
+// It counts as supervisor.json does: alive, and the process that wrote it.
+const standbyPath = (): string => join(dirname(paths().supervisor), 'supervisor-standby.json');
+export async function standingByPid(): Promise<number | null> {
+  let value: { pid?: unknown; startedAt?: unknown };
+  try { value = JSON.parse(await readFile(standbyPath(), 'utf8')) as typeof value; } catch { return null; }
+  const pid = typeof value.pid === 'number' && Number.isInteger(value.pid) && value.pid > 0 ? value.pid : null;
+  if (!pid || !alive(pid)) return null;
+  if (pid === process.pid) return pid;
+  return (startedBy(pid, value.startedAt) ?? isSupervisorCommandLine(processCommandLine(pid))) ? pid : null;
 }
 
 // keepRelay (`supervise --keep-relay`, what Windows' sign-in task runs,
@@ -176,7 +189,12 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
   const initialBackoffMs = numberFromEnv('TEAMAI_SUPERVISOR_BACKOFF_MS', 1_000);
   const maxBackoffMs = numberFromEnv('TEAMAI_SUPERVISOR_MAX_BACKOFF_MS', 30_000);
   let stopping = options.signal?.aborted ?? false; let child: ChildProcess | null = null; let backoffMs = initialBackoffMs;
-  let wake: () => void = () => undefined; const stopped = new Promise<void>((resolve) => { wake = resolve; });
+  // The rule for this supervisor's own waits (standing by, leaving a relay alone): the timer is a
+  // normal one, since nothing else may hold the process open while it waits (a referenced handle;
+  // an unref'd one let the process exit at once), and a stop ends the wait at once.
+  let pauseTimer: NodeJS.Timeout | null = null; let pauseEnd: (() => void) | null = null;
+  const pause = (ms: number): Promise<void> => new Promise((resolve) => { pauseEnd = resolve; pauseTimer = setTimeout(() => { pauseTimer = null; pauseEnd = null; resolve(); }, ms); });
+  const endPause = (): void => { if (pauseTimer) clearTimeout(pauseTimer); pauseTimer = null; pauseEnd?.(); pauseEnd = null; };
   let leftAlone: number | null = null; let claimed = false;
   // TeamAI Cloud reporting rides on the supervisor, which is what launchd keeps
   // alive. It idles while the device is not linked, so linking later needs no
@@ -184,7 +202,7 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
   // waits; its failures are its own and never touch the relay. It starts once
   // this supervisor holds the record: one standing by leaves reports to the other.
   const cloud = new AbortController(); let cloudLoop: Promise<unknown> = Promise.resolve();
-  const stop = (): void => { stopping = true; wake(); cloud.abort(); if (child) signalTerm(child); };
+  const stop = (): void => { stopping = true; endPause(); cloud.abort(); if (child) signalTerm(child); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   options.signal?.addEventListener('abort', stop, { once: true });
   try {
@@ -192,8 +210,9 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
       try { await claimSupervisorRecord(); claimed = true; } catch (error) {
         if (!options.keepRelay || stopping || !(error instanceof SupervisorRunningError)) throw error;
         if (error.pid !== waitingFor) console.error(`[TeamAI] supervisor: supervisor pid=${error.pid} is running; standing by to take over once it stops`);
+        if (waitingFor === null) await atomicWrite(standbyPath(), { pid: process.pid, startedAt: new Date().toISOString() });
         waitingFor = error.pid;
-        await Promise.race([stopped, unrefWait(intervalMs)]);
+        await pause(intervalMs);
         if (stopping) return;
       }
     }
@@ -208,7 +227,7 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
       if (other) {
         if (other !== leftAlone) console.error(`[TeamAI] supervisor: leaving relay pid=${other} running (not started by this supervisor); reporting meanwhile, supervising once it stops`);
         leftAlone = other; child = null;
-        await Promise.race([stopped, unrefWait(intervalMs)]);
+        await pause(intervalMs);
         continue;
       }
       leftAlone = null;
@@ -234,6 +253,7 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
     cloud.abort(); await cloudLoop;
     process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
     options.signal?.removeEventListener('abort', stop);
+    await removeOwnRecord(standbyPath());
     if (claimed) await removeOwnRecord();
   }
 }

@@ -49,7 +49,7 @@ function decode(bytes: Buffer): string {
 }
 const windows = (s: ReturnType<typeof scheduler>, extra: Partial<AutostartOptions> = {}): AutostartOptions => ({
   platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, run: s.run, root: ROOT, execPath: NODE,
-  supervisorPid: async () => null, relayPid: async () => null, sleep: async () => undefined, ...extra,
+  supervisorPid: async () => null, relayPid: async () => null, standbyPid: async () => null, commandLine: () => null, sleep: async () => undefined, ...extra,
 });
 
 const EXPECTED_XML = [
@@ -176,10 +176,19 @@ test('on starts supervise now unless one runs; a running relay is left alone, si
   let result = await autostartOn(windows(s, { supervisorPid: async () => (++looks >= 3 ? 4242 : null) }));
   assert.deepEqual(result.lines, [`${registered}. 지금 띄웠습니다 (teamai supervise pid 4242).`]);
   assert.deepEqual(s.calls.at(-1)!.args, ['/Run', '/TN', TASK]);
-  // A supervisor already runs, perhaps one started by hand that ends with its terminal: the task is started all the same, and its copy stands by.
+  // A supervisor started by hand runs, which ends with its terminal: the task is started all the same, and its copy is seen standing by.
+  s = scheduler(); looks = 0;
+  result = await autostartOn(windows(s, { supervisorPid: async () => 777, commandLine: () => '"C:\\nodejs\\node.exe" "C:\\team-ai\\dist\\src\\cli.js" supervise', standbyPid: async () => (++looks >= 2 ? 9001 : null) }));
+  assert.deepEqual(result, { ok: true, lines: [`${registered}. 다른 teamai supervise(pid 777)가 돌고 있어, 작업의 supervise(pid 9001)가 기다리다가 그것이 끝나면 이어서 맡습니다.`] });
+  assert.equal(runs(s), 1);
+  // Its copy never shows: `on` fails, so the gap is not hidden.
   s = scheduler();
-  result = await autostartOn(windows(s, { supervisorPid: async () => 777 }));
-  assert.deepEqual(result, { ok: true, lines: [`${registered}. teamai supervise(pid 777)가 이미 돌고 있습니다. 그것이 이 작업이 띄운 것이 아니면(손으로 띄운 것 등) 작업의 supervise 가 기다리다가, 그것이 끝나면 이어서 맡습니다.`] });
+  result = await autostartOn(windows(s, { supervisorPid: async () => 777, waitMs: 1_000 }));
+  assert.deepEqual(result, { ok: false, lines: [`${registered}. 다른 teamai supervise(pid 777)가 돌고 있는데, 그것이 끝나면 이어 맡을 작업의 supervise 가 1초 안에 보이지 않았습니다. teamai autostart status 와 teamai doctor 로 확인합니다.`] });
+  // The supervisor running is a `supervise --keep-relay`, the task's own copy most likely: started all the same (the scheduler ignores a second), nothing to wait for.
+  s = scheduler();
+  result = await autostartOn(windows(s, { supervisorPid: async () => 778, commandLine: () => '"C:\\nodejs\\node.exe" "C:\\Users\\홍 길동\\team-ai\\dist\\src\\cli.js" supervise --keep-relay' }));
+  assert.deepEqual(result, { ok: true, lines: [`${registered}. teamai supervise(pid 778)가 이미 돌고 있습니다.`] });
   assert.equal(runs(s), 1);
   // A relay runs without one: started all the same, and the line says that relay is left running.
   s = scheduler(); looks = 0;
@@ -261,8 +270,8 @@ test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one
   assert.equal(setupAutostart('linux', false), undefined);
   assert.equal(setupAutostart('win32', true), undefined);
   const s = scheduler();
-  const hook = setupAutostart('win32', false, windows(s, { supervisorPid: async () => 4242 }))!;
-  assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있습니다. 그것이 이 작업이 띄운 것이 아니면(손으로 띄운 것 등) 작업의 supervise 가 기다리다가, 그것이 끝나면 이어서 맡습니다.`);
+  const hook = setupAutostart('win32', false, windows(s, { supervisorPid: async () => 4242, commandLine: () => 'node cli.js supervise --keep-relay' }))!;
+  assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있습니다.`);
   // setup was stopped (Ctrl-C): nothing is registered or started.
   const stopped = scheduler(); const controller = new AbortController(); controller.abort();
   assert.equal(await setupAutostart('win32', false, windows(stopped))!(controller.signal), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (멈추라고 해서 등록하지 않았습니다). 고칠 명령: teamai autostart on');
