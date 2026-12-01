@@ -195,7 +195,7 @@ test('a stop while the install script runs ends its whole tree, and the update h
   assert.equal((await update(f.root, calls)).result.outcome, 'rebuilt');
 });
 
-test('a process under the install script that ignores a stop and closes its output is ended too, stopped or not', { skip: process.platform === 'win32' }, async () => {
+test('a process under the install script that ignores a stop is ended too, with or without the pipes, stopped or finished', { skip: process.platform === 'win32' }, async () => {
   const f = await fixture(); const calls: string[] = [];
   await mkdir(join(f.root, 'scripts'));
   const survivor = join(f.base, 'survivor.pid');
@@ -211,6 +211,16 @@ test('a process under the install script that ignores a stop and closes its outp
   process.emit('SIGTERM', 'SIGTERM');
   await assert.rejects(running, /설치 스크립트를 멈췄습니다 \(SIGTERM\)/);
   assert.equal(await settle(first), false, 'the process that ignored the stop was left running');
+  // One that ignores the stop and keeps the pipes: the stop is forced, and the update returns.
+  await writeFile(join(f.root, 'scripts', 'install.sh'), "#!/bin/sh\nsh -c 'trap \"\" TERM; echo $$ > ../survivor.tmp; mv ../survivor.tmp ../survivor.pid; exec sleep 60' &\nsleep 30\n");
+  const holding = runUpdate({ root: f.root, log: () => {} });
+  for (let waited = 0; !existsSync(survivor) && waited < 10_000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+  const pipeHolder = Number((await readFile(survivor, 'utf8')).trim()); await rm(survivor);
+  const stoppedAt = Date.now();
+  process.emit('SIGTERM', 'SIGTERM');
+  await assert.rejects(holding, /설치 스크립트를 멈췄습니다 \(SIGTERM\)/);
+  assert.ok(Date.now() - stoppedAt < 10_000, `the stop took ${Date.now() - stoppedAt} ms`);
+  assert.equal(await settle(pipeHolder), false);
   // Finished normally, a straggler left behind: ended as well before the lock goes.
   await writeFile(join(f.root, 'scripts', 'install.sh'), script('while [ ! -f ../survivor.pid ]; do sleep 0.05; done'));
   assert.equal((await runUpdate({ root: f.root, log: () => {} })).outcome, 'rebuilt');

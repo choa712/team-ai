@@ -243,7 +243,11 @@ async function runInstall(root: string, env: NodeJS.ProcessEnv, marker: string):
   const ended = new Promise<InstallResult>((resolve, reject) => {
     child = spawn(process.execPath, ['-e', INSTALL_GATE, command.file, ...command.args], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'], detached: group });
     let stopped: NodeJS.Signals | null = null;
-    const stop = (signal: NodeJS.Signals): void => { stopped ??= signal; killTree(child, group, signal); };
+    // A stop is passed on, then forced 3 s later on its own timer: a process that ignores it and keeps the pipes would otherwise hold this wait open.
+    const stop = (signal: NodeJS.Signals): void => {
+      if (!stopped) setTimeout(() => killTree(child, group, 'SIGKILL'), 3_000).unref();
+      stopped ??= signal; killTree(child, group, signal);
+    };
     const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
     for (const signal of signals) process.on(signal, stop);
     const settled = (): void => { for (const signal of signals) process.off(signal, stop); };
