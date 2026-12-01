@@ -254,6 +254,7 @@ test('a personal account stays masked: its label as the partial level masks it, 
     usage.providers.codex.accounts.push(
       { ...carol!, id: 'ws-shared:user-9', label: 'erin@example.com', ownership: 'personal', ...texts('erin@example.com') },
       { ...carol!, id: 'ws-shared:user-10', label: `${'m'.repeat(80)}@${'n'.repeat(60)}.com`, ownership: 'personal' },
+      { ...carol!, id: 'ws-shared:user-11', label: 'Private Erin', ownership: 'personal', error: 'refresh refused for Private Erin' },
     );
     Object.assign(alice!, texts(ALICE.label));
     w.relay.usage = usage;
@@ -269,6 +270,7 @@ test('a personal account stays masked: its label as the partial level masks it, 
     for (const account of [a!, c!]) assert.equal(account.ownership, 'company');
     assert.deepEqual([a!.label, a!.error, c!.label, c!.measureError], [ALICE.label, `token refresh failed: ${ALICE.label} refused`, CAROL.label, `403 for ${CAROL.label} and ot•••••••••n@ex•••••.org`]);
     assert.equal(c!.cooldownReason, `shared limit with •••@ex•••••.com, •••@EX•••••.COM and er•n@ex•••••.com, not ${CAROL.label}`, 'a personal address inside a company account\'s text is masked, whatever its case');
+    assert.equal(report.text.includes('Private Erin'), false, 'a personal label the relay alone holds is masked in its own texts too');
     for (const address of [BOB.label, 'BOB@EXAMPLE.COM', 'erin@example.com', 'other.person@example.org', 'm'.repeat(80)]) assert.equal(report.text.includes(address), false, 'no personal address anywhere in the body');
   } finally { await done(w); }
 });

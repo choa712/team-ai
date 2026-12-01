@@ -654,7 +654,8 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
   const personalLabels = [...new Set(owned.filter((entry) => entry.personal).map((entry) => entry.label))].sort((x, y) => y.length - x.length);
   const personalAddresses = new Set(personalLabels.flatMap(addressesOf));
   const companyAddresses = new Set(owned.filter((entry) => !entry.personal).flatMap((entry) => addressesOf(entry.label)).filter((address) => !personalAddresses.has(address)));
-  const hidePersonal = (text: string): string => personalLabels.reduce((out, label) => out.split(label).join(maskLabel(label, 'partial', 0)), text)
+  const hideLabels = (text: string): string => personalLabels.reduce((out, label) => out.split(label).join(maskLabel(label, 'partial', 0)), text);
+  const hidePersonal = (text: string): string => hideLabels(text)
     .replace(EMAIL, (match) => (companyAddresses.has(match.toLowerCase()) ? match : maskLabel(match, 'partial', 0)));
   const providers: Record<string, unknown> = {}; const tokens: Fields[] = []; let accounts = 0;
   for (const provider of CLOUD_PROVIDERS) {
@@ -671,7 +672,7 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
       // GET /usage does not carry the fable-only flag: config.json's, as ownership is.
       const fableOnly = stored ? stored.fableOnly === true : field(account, 'fableOnly');
       const personal = (stored?.ownership ?? field(account, 'ownership')) === 'personal';
-      const masked = (text: unknown): unknown => (typeof text !== 'string' ? text : personal ? partial(text) : hidePersonal(text));
+      const masked = (text: unknown): unknown => (typeof text !== 'string' ? text : personal ? partial(hideLabels(text)) : hidePersonal(text));
       const shown = typeof label !== 'string' ? null : personal ? maskLabel(label, 'partial', 0) : label;
       // Picked one by one, never spread: nothing the relay adds can ride along.
       // An optional field the relay did not give is left out; a rank over 9999 too (0 is a pin).
