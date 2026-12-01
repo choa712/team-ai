@@ -133,6 +133,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.teamai.proxy.plist
 Usa `command -v node` para obtener la ruta real de Node; un LaunchAgent no
 hereda el PATH de tu shell.
 
+> Translation update pending: see the canonical English README for starting `teamai supervise` at sign-in on Windows (`teamai autostart`).
+
 ## Cuentas
 
 Codex usa su flujo habitual de inicio de sesión por navegador. TeamAI no requiere que esté habilitada la opción de autenticación por código de dispositivo de ChatGPT.

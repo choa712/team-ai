@@ -7,6 +7,7 @@
 // values are counted, and only the device key's fingerprint is shown.
 import { access, constants, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
+import { autostartPresent } from './autostart.js';
 import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, pollAnnounce, printable, REPORT_LOOP_FIX, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
 import { groupedFingerprint, type AnnounceOutcome } from './cloud-protocol.js';
 import { refreshErrorKind } from './frame.js';
@@ -176,6 +177,8 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
   }
   // Linked, and the one report setup sent may be the last: nothing goes on reporting.
   if (!looping && !goneTold) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (${sentAt ? `서버가 받아들인 마지막 보고 ${minutesSince(sentAt)}분 전` : '서버가 받아들인 보고 없음'})`, fix: REPORT_LOOP_FIX });
+  // Windows: without the sign-in task nothing reports once the terminal is closed (autostart.ts). Only asked, never changed.
+  if (!goneTold && await (options.autostart ?? autostartPresent)() === false) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: '로그인할 때 TeamAI 가 저절로 뜨지 않습니다', fix: 'teamai autostart on' });
   if (!lines.some((l) => l.level === 'problem' || l.level === 'wait')) lines.unshift({ level: 'ok', area: 'TeamAI Cloud', text: `연결됨. 장비 이름 ${name}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}${sentAt ? `, 서버가 받아들인 마지막 보고 ${sentAt}` : ''}` });
   lines.push({ level: 'info', area: 'TeamAI Cloud', text: `알린 식별값: ${describeHost(host)}` });
   return lines;
@@ -183,7 +186,8 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
 
 // installRoot: the checkout to look at for a newer commit; by default the one this teamai was built in (none for a source run).
 // reportingPid: what sends reports (supervisor.ts), for tests.
-export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number; installRoot?: string | null; reportingPid?: () => Promise<number | null> }
+// autostart: whether Windows' sign-in task exists, null off Windows or when it cannot be asked (autostart.ts), for tests.
+export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number; installRoot?: string | null; reportingPid?: () => Promise<number | null>; autostart?: () => Promise<boolean | null> }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine[]> {
   const lines = await checkInstall();

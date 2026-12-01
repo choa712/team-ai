@@ -14,6 +14,7 @@ import { refreshErrorKind, resetTicketsNote } from './frame.js';
 import { relayedCodexConfig } from './codex-config.js';
 import { launchCommand } from './launch.js';
 import { isRedactLevel } from './redact.js';
+import { autostartOff, autostartOn, autostartStatus, setupAutostart } from './autostart.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
 import { cloudStatus, linkCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
 import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
@@ -42,6 +43,7 @@ async function main(): Promise<void> {
     case 'ownership': await ownership(); break;
     case 'cloud': await cloud(args[0]); break;
     case 'setup': await setup(); break;
+    case 'autostart': await autostart(args[0]); break;
     case 'doctor': await doctor(); break;
     case 'update': await update(); break;
     case 'version': case '--version': console.log(await packageVersion()); break;
@@ -136,9 +138,18 @@ async function setup(): Promise<void> {
   const controller = new AbortController(); const stop = (): void => controller.abort();
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   try {
-    const result = await setupCloud({ url, serverKey, announce, log: (line) => console.log(line), signal: controller.signal, reporting: reportingPid });
+    // On Windows, once linked, the sign-in task is registered and supervise started (autostart.ts); --no-autostart skips it.
+    const result = await setupCloud({ url, serverKey, announce, log: (line) => console.log(line), signal: controller.signal, reporting: reportingPid, autostart: setupAutostart(process.platform, hasFlag('--no-autostart')) });
     if (!result.ok) process.exitCode = 1;
   } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
+}
+
+// `teamai autostart on [--no-start] | off | status` (autostart.ts): the Windows sign-in task that starts teamai supervise.
+async function autostart(action = 'status'): Promise<void> {
+  const result = action === 'on' ? await autostartOn({ start: !hasFlag('--no-start') }) : action === 'off' ? await autostartOff() : action === 'status' ? await autostartStatus() : null;
+  if (!result) throw new Error('Usage: teamai autostart on [--no-start] | off | status');
+  for (const line of result.lines) console.log(line);
+  if (!result.ok) process.exitCode = 1;
 }
 
 async function doctor(): Promise<void> {
@@ -149,7 +160,9 @@ async function doctor(): Promise<void> {
 
 // `teamai update [--check]` (update.ts). A running relay, and a supervise
 // around it, keep the code they started with: restarting them here would cut
-// the sessions going through the relay, so they are only named.
+// the sessions going through the relay, so they are only named. Windows'
+// sign-in task (autostart.ts) needs nothing: the checkout moves in place, so
+// the dist\src\cli.js it names stays where it was, and node.exe is not update's to move.
 async function update(): Promise<void> {
   if (args.some((arg) => arg !== '--check' && arg !== '--dry-run')) throw new Error('Usage: teamai update [--check]');
   const root = await installRoot(); if (!root) throw new Error(NOT_INSTALLED);
@@ -162,7 +175,7 @@ async function update(): Promise<void> {
   if (result.outcome === 'current') return;
   const relay = await runningPid(); const supervisor = await recordedSupervisorPid();
   console.log(relay ? `실행 중인 중계(pid ${relay})는 teamai restart 전까지 옛 코드로 돕니다. 열린 세션이 끊기지 않게 다시 시작하지 않았습니다` : '중계는 꺼져 있습니다. 다음에 켜면 새 빌드로 돕니다');
-  if (supervisor) console.log(`teamai supervise(pid ${supervisor})도 옛 코드로 돕니다. 다시 시작해야 새 빌드로 돌고 TeamAI Cloud 에 새 버전을 알립니다 (macOS 로그인 항목이면 launchctl kickstart -k gui/$(id -u)/com.teamai.proxy)`);
+  if (supervisor) console.log(`teamai supervise(pid ${supervisor})도 옛 코드로 돕니다. 다시 시작해야 새 빌드로 돌고 TeamAI Cloud 에 새 버전을 알립니다 (${process.platform === 'win32' ? 'Windows 로그인 작업으로 떴으면 로그아웃했다가 다시 로그인합니다' : 'macOS 로그인 항목이면 launchctl kickstart -k gui/$(id -u)/com.teamai.proxy'})`);
 }
 
 async function priority(): Promise<void> { const id = provider(args[0]); const rankRaw = args.at(-1); const name = args.slice(1, -1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); if (!rankRaw || (rankRaw !== 'auto' && (!Number.isInteger(Number(rankRaw)) || Number(rankRaw) < 1))) throw new Error('Priority must be a positive integer or auto'); found.priority = rankRaw === 'auto' ? null : Number(rankRaw); await saveConfig(config); return found; }); console.log(`Priority ${account.priority ?? 'auto'}: ${account.label}`); }
@@ -346,9 +359,18 @@ Usage:
   teamai fable-only claude <account> on|off
   teamai ownership <provider> <account> personal|company
                                        What TeamAI Cloud is told about the account
-  teamai setup --url <server> --server-key <fingerprint> --announce <value>
+  teamai setup --url <server> --server-key <fingerprint> --announce <value> [--no-autostart]
                                        Announce this PC to TeamAI Cloud and wait
-                                       for an administrator's approval
+                                       for an administrator's approval; once
+                                       linked, on Windows it also runs
+                                       "teamai autostart on"
+  teamai autostart on [--no-start]|off|status
+                                       Windows: a Task Scheduler task that starts
+                                       "teamai supervise" (the relay and TeamAI
+                                       Cloud reports) when you sign in; on starts
+                                       it now too unless that would cut a running
+                                       relay's sessions. macOS/Linux: status shows
+                                       the launchd login item, on/off print steps
   teamai doctor                        Check install, updates, relay, logins and
                                        TeamAI Cloud; one line per problem (Korean)
   teamai update [--check]              Move this install to choa712/team-ai main

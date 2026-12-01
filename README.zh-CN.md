@@ -106,6 +106,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.teamai.proxy.plist
 
 Node 路径请用 `command -v node` 查到的真实路径填写；LaunchAgent 不会继承你 shell 的 PATH。
 
+> Translation update pending: see the canonical English README for starting `teamai supervise` at sign-in on Windows (`teamai autostart`).
+
 ## 账号
 
 Codex 沿用其常规的浏览器登录流程。TeamAI 并不要求开启 ChatGPT 中那个可选的设备码（device-code）认证设置。
