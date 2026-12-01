@@ -500,7 +500,7 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
 - **`teamai doctor`.** One line per check, `[정상]` (fine), `[안내]` (a note),
   `[대기]` (waiting) or `[문제]` (a problem, with the command that fixes it):
   the install (Node 20+, `config.json`, `teamai` on PATH), the relay (running and
-  answering), the logins (accounts that need a re-login, masked as reports mask
+  answering), the logins (accounts that need a re-login, masked as captures mask
   them), and TeamAI Cloud. A waiting PC asks the server at once and gets one of
   the plan's results: waiting, rejected, full, source limit, busy, refused,
   unlinked. For a refusal (401) it first compares the server's `Date` header with
@@ -523,11 +523,15 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   used on a PC that is waiting for approval enrolls the waiting key.
 - **What a report holds.** Per Claude and Codex account: an id derived from the
   provider and TeamAI's account key (the same account on two machines gets the
-  same id; two members of one Codex workspace get different ones), the masked
-  address, on/off, ownership, plan, usage windows (Codex's named by span, `5h`,
-  `7d`), error kind, cooldown and availability; token expiry and last sign-in
-  times; the typed events not yet acknowledged; and command results. Grok
-  accounts are not reported.
+  same id; two members of one Codex workspace get different ones), the account
+  address unmasked (the dashboard is for administrators only; a label shaped
+  like a key, over 254 characters or with control characters is left out),
+  on/off, priority, fable-only, ownership, plan, usage windows (Codex's named by
+  span, `5h`, `7d`), when usage was last measured and why a read failed, reset
+  tickets, error kind, cooldown and its reason, and availability, as `teamai
+  usage --json` shows them; token expiry and last sign-in times; the typed
+  events not yet acknowledged; and command results. Grok accounts are not
+  reported.
 - **Older relays.** With no relay running, or a relay older than `GET /usage`,
   the report is built from `config.json` and `state.json` like `teamai usage`,
   and token expiry and events are left out. A block on a relay older than

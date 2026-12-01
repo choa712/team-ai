@@ -8,7 +8,7 @@ import test from 'node:test';
 import { cloudStatus, linkCloud, loadCloud, nextReportIn, reportCloud, runCloudLoop, unlinkCloud, type ReportSummary } from '../src/cloud.js';
 import { cloudAccountId, cloudOrigin, eventProblem, parseRegistration } from '../src/cloud-protocol.js';
 import { defaultConfig, loadConfig, paths, saveConfig, withConfigLock } from '../src/storage.js';
-import { buildUsageReport } from '../src/usage.js';
+import { buildUsageReport, type UsageReport } from '../src/usage.js';
 import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, serverKeyPair, type FakeCloud, type FakeRelay } from './cloud-fake.js';
 
@@ -56,9 +56,9 @@ async function world(options: { relay?: boolean; link?: boolean } = {}): Promise
 }
 async function done(w: World): Promise<void> { await w.relay.close(); await w.cloud.close(); }
 
-// A live /usage answer as a current relay gives it, with fields the report must never carry.
-function liveUsage(w: World): unknown {
-  const report = buildUsageReport(w.config, STATE, { source: 'live', level: 'partial', live: [], tokens: ACCOUNTS.map((a) => ({ credentialId: a.credentialId, tokenExpiresAt: NOW + 7_200_000, legacyLoggedInAt: null })) });
+// A live /usage?redact=none answer as a current relay gives it, with fields the report must never carry.
+function liveUsage(w: World): UsageReport {
+  const report = buildUsageReport(w.config, STATE, { source: 'live', level: 'none', live: [], tokens: ACCOUNTS.map((a) => ({ credentialId: a.credentialId, tokenExpiresAt: NOW + 7_200_000, legacyLoggedInAt: null })) });
   const alice = report.providers.claude.accounts[0] as unknown as Record<string, unknown>;
   alice.accessToken = w.secrets[0]; alice.credential = { refreshToken: w.secrets[1] };
   return report;
@@ -157,12 +157,11 @@ test('a live report carries accounts, token times and events, and never a creden
     const report = w.cloud.reports[0]!;
     for (const secret of w.secrets) assert.equal(report.text.includes(secret), false, 'no token, refresh token or code secret in the body');
     assert.doesNotMatch(report.text, /accessToken|refreshToken|credential|"sk-/);
-    assert.equal(report.text.includes('alice@example.com'), false, 'addresses are masked');
     const usage = report.body.usage as { source: string; providers: Record<string, { summary: unknown; accounts: Array<Record<string, unknown>> }> };
     assert.equal(usage.source, 'live');
     assert.deepEqual(Object.keys(usage.providers), ['claude', 'codex'], 'grok is not a cloud provider');
     const [alice] = usage.providers.claude!.accounts; const [bob, carol] = usage.providers.codex!.accounts;
-    assert.equal(alice!.id, cloudAccountId('claude', ALICE.id)); assert.equal(alice!.label, 'al••e@ex•••••.com');
+    assert.equal(alice!.id, cloudAccountId('claude', ALICE.id)); assert.equal(alice!.label, 'alice@example.com', 'the admin-only dashboard gets the address unmasked');
     assert.deepEqual(Object.keys(alice!.windows as object), ['7d', '7d_oi']);
     assert.deepEqual(Object.keys(bob!.windows as object), ['5h', '7d'], 'Codex windows are named by their span');
     assert.equal(bob!.ownership, 'personal'); assert.equal(carol!.ownership, 'company');
@@ -192,7 +191,11 @@ test('with a relay older than /usage the report comes from state.json, token tim
     assert.equal('expiresAt' in tokens[0]!, false, 'only the relay knows the expiry: not measured');
     assert.equal(tokens[0]!.loggedInAt, ALICE.loggedInAt, 'the login time is in config.json');
     for (const secret of w.secrets) assert.equal(w.cloud.reports[0]!.text.includes(secret), false);
-    assert.ok(w.relay.calls.includes('GET /usage?redact=partial'));
+    assert.ok(w.relay.calls.includes('GET /usage?redact=none'));
+    // Built from the files at the same level: the address unmasked, the optional fields as config.json and state.json hold them.
+    const alice = (body.usage as { providers: Record<string, { accounts: Array<Record<string, unknown>> }> }).providers.claude!.accounts[0]!;
+    assert.equal(alice.label, ALICE.label);
+    assert.deepEqual([alice.priority, alice.fableOnly, alice.measuredAt, alice.resetTickets, alice.cooldownReason, alice.measureError], [null, false, null, null, null, null]);
   } finally { await done(w); }
 });
 
@@ -202,6 +205,79 @@ test('with no relay running the report still goes, marked unhealthy', async () =
     await reportCloud();
     assert.deepEqual((w.cloud.reports[0]!.body.relay as { healthy: boolean }).healthy, false);
     assert.equal((w.cloud.reports[0]!.body.usage as { source: string }).source, 'state');
+  } finally { await done(w); }
+});
+
+type SentUsage = { providers: Record<string, { accounts: Array<Record<string, unknown>> }> };
+const sentUsage = (w: World): SentUsage => w.cloud.reports.at(-1)!.body.usage as SentUsage;
+
+test('the report names each account by its full address; a key-shaped, over-long or control-character label is left out', async () => {
+  const w = await world();
+  try {
+    const key = `Ab3${randomBytes(30).toString('base64url')}`;
+    const cases: Array<[string, boolean]> = [
+      ['someone@example.com', true],
+      // A run of 45 lower-case letters and digits: addresses have no upper case, so the whole-body key-shape check lets it through.
+      ['first.last.engineeringteam0123456789averylongmailboxname@mail.subsidiary.example.com', true],
+      [`${'m'.repeat(64)}@${'n'.repeat(63)}.${'p'.repeat(63)}.${'q'.repeat(57)}.com`, true],
+      [`${'m'.repeat(64)}@${'n'.repeat(63)}.${'p'.repeat(63)}.${'q'.repeat(58)}.com`, false],
+      [key, false],
+      [`bell${String.fromCharCode(7)}@example.com`, false],
+    ];
+    assert.equal(cases[2]![0].length, 254); assert.equal(cases[3]![0].length, 255);
+    for (const [label, kept] of cases) {
+      const usage = liveUsage(w); usage.providers.codex.accounts[1]!.label = label; w.relay.usage = usage;
+      assert.equal((await reportCloud()).outcome, 'sent', `the report goes either way (${label.length} chars)`);
+      const carol = sentUsage(w).providers.codex!.accounts[1]!;
+      assert.equal(carol.label, kept ? label : undefined, `${label.length} chars ${kept ? 'kept' : 'left out'}`);
+      assert.equal(carol.id, cloudAccountId('codex', CAROL.id), 'the account still goes, by its id');
+    }
+    assert.equal(w.cloud.reports.some((r) => r.text.includes(key)), false, 'a key-shaped label never leaves');
+  } finally { await done(w); }
+});
+
+test('priority, fable-only, reset tickets, the measuring time and the two reasons go when the relay gives them: as they are, nulled or left out', async () => {
+  const w = await world();
+  try {
+    // fable-only is config.json's: GET /usage does not carry it.
+    await withConfigLock(async () => { const config = await loadConfig(); config.accounts[0]!.fableOnly = true; await saveConfig(config); });
+    const tickets = { general: 2, fable: 1, nextExpiry: '2026-12-20T00:00:00.000Z', readAt: '2026-12-01T00:00:00.000Z', stale: false };
+    const usage = liveUsage(w);
+    const [alice] = usage.providers.claude.accounts; const [bob, carol] = usage.providers.codex.accounts;
+    Object.assign(alice!, { priority: 3, measuredAt: '2026-12-01T01:02:03.000Z', resetTickets: tickets, cooldownReason: 'quota', measureError: '403' });
+    // A relay older than these fields gives none of them.
+    for (const name of ['priority', 'measuredAt', 'resetTickets', 'cooldownReason', 'measureError']) delete (bob as unknown as Record<string, unknown>)[name];
+    // An account the relay still holds and config.json no longer has: fable-only only when the relay says so.
+    usage.providers.codex.accounts.push({ ...carol!, id: 'ws-shared:user-9', label: 'erin@example.com' }, { ...carol!, id: 'ws-shared:user-10', label: 'frank@example.com', fableOnly: true } as never);
+    w.relay.usage = usage;
+    await reportCloud();
+    const sent = sentUsage(w).providers;
+    const [a] = sent.claude!.accounts; const [b, c, e, f] = sent.codex!.accounts;
+    assert.deepEqual([a!.priority, a!.fableOnly, a!.measuredAt, a!.resetTickets, a!.cooldownReason, a!.measureError], [3, true, '2026-12-01T01:02:03.000Z', tickets, 'quota', '403']);
+    for (const name of ['priority', 'measuredAt', 'resetTickets', 'cooldownReason', 'measureError']) assert.equal(name in b!, false, `${name}: not given, left out`);
+    assert.equal(b!.fableOnly, false, 'config.json has it off');
+    assert.deepEqual([c!.priority, c!.measuredAt, c!.resetTickets, c!.cooldownReason, c!.measureError], [null, null, null, null, null], 'null where the relay says null (priority null is auto)');
+    assert.equal('fableOnly' in e!, false); assert.equal(f!.fableOnly, true);
+
+    // One field at a time on Carol: what the relay gives, and what the report carries (undefined: left out).
+    const secret = w.secrets[0]!; const key = `Ab3${randomBytes(30).toString('base64url')}`;
+    const cases: Array<[string, unknown, unknown]> = [
+      ['priority', 1, 1], ['priority', 9999, 9999], ['priority', 0, undefined], ['priority', 10_000, undefined], ['priority', 2.5, undefined], ['priority', '3', undefined],
+      ['resetTickets', { general: 1000, fable: 0, nextExpiry: 'soon', readAt: '2026-12-01T00:00:00Z', stale: true, token: secret }, { general: 1000, fable: 0, nextExpiry: null, readAt: '2026-12-01T00:00:00.000Z', stale: true }],
+      ['resetTickets', { general: -1, fable: 0, nextExpiry: null, readAt: null, stale: false }, undefined], ['resetTickets', { general: 1, fable: 1001, nextExpiry: null, readAt: null, stale: false }, undefined],
+      ['resetTickets', { general: 1, fable: 1, nextExpiry: null, readAt: null, stale: 'no' }, undefined], ['resetTickets', 'none', undefined],
+      ['measuredAt', '2026-12-01T01:02:03Z', '2026-12-01T01:02:03.000Z'], ['measuredAt', 'yesterday', null], ['measuredAt', 12_345, null],
+      ['cooldownReason', 'network', 'network'], ['cooldownReason', key, null], ['cooldownReason', `a${String.fromCharCode(10)}b`, null], ['cooldownReason', 7, null], ['cooldownReason', 'x'.repeat(300), 'x'.repeat(200)],
+      ['measureError', 'timeout', 'timeout'], ['measureError', key, null], ['measureError', 'm'.repeat(201), 'm'.repeat(200)],
+    ];
+    for (const [name, given, carried] of cases) {
+      const next = liveUsage(w); (next.providers.codex.accounts[1] as unknown as Record<string, unknown>)[name] = given; w.relay.usage = next;
+      assert.equal((await reportCloud()).outcome, 'sent');
+      const account = sentUsage(w).providers.codex!.accounts[1]!;
+      if (carried === undefined) assert.equal(name in account, false, `${name} ${JSON.stringify(given)}: left out`);
+      else assert.deepEqual(account[name], carried, `${name} ${JSON.stringify(given)}`);
+    }
+    assert.equal(w.cloud.reports.some((r) => r.text.includes(secret) || r.text.includes(key)), false, 'nothing rides along in the tickets, nothing key-shaped in a reason');
   } finally { await done(w); }
 });
 
