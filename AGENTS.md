@@ -170,7 +170,9 @@ run `teamai autostart on` or `off` unprompted otherwise: it adds or removes
 something that starts at every sign-in. `teamai autostart status` is read-only.
 `teamai doctor` reports a linked Windows PC without the task, or with it
 switched off in Task Scheduler, as a problem (`teamai autostart on`); it only
-asks (`schtasks /Query`). A `setup` stopped with Ctrl-C registers nothing. `teamai cloud
+asks (`schtasks /Query`). A `setup` stopped with Ctrl-C calls no schtasks
+`/Create` or `/Run` after the stop; one stopped while `/Create` itself runs
+keeps that task (`teamai autostart off` removes it) and starts nothing. `teamai cloud
 unlink` leaves the task, since supervise also runs the relay; `teamai update`
 needs no new task, since it moves the checkout in place.
 

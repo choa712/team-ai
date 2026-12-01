@@ -206,7 +206,10 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
 
 // The rule for a stopped setup (Ctrl-C): every schtasks call that changes
 // something (/Create, /Run) goes through here, which looks at the signal right
-// before the call with nothing awaited in between, so no stop can slip past it.
+// before the call with nothing awaited in between, so no call starts after a
+// stop. A stop while /Create itself runs is not undone: undoing it would mean
+// restoring a task it replaced; that task starts nothing now, and `teamai
+// autostart off` removes it.
 const STOPPED = '멈추라고 해서';
 function changing(options: AutostartOptions, run: Runner, schtasks: string, args: string[]): Promise<RunResult> | null {
   return options.signal?.aborted ? null : run(schtasks, args);
