@@ -333,6 +333,21 @@ test('doctor: a remote that never answers is cut at the timeout, the ssh under g
   const again = Date.now();
   assert.equal((await updateNotice(f.root, { timeoutMs: 1_000, env: { ...process.env, GIT_SSH_COMMAND: ssh } })).length, 1);
   assert.ok(Date.now() - again < 8_000, `${Date.now() - again} ms`);
+  // An ssh that ignores SIGTERM: forced shortly after, so repeated doctor runs leave nothing behind.
+  await writeFile(ssh, `#!/bin/sh\ntrap "" TERM\necho $$ > "${pidFile}"\nexec sleep 60\n`);
+  await updateNotice(f.root, { timeoutMs: 1_000, env: { ...process.env, GIT_SSH_COMMAND: ssh } });
+  const stubborn = Number((await readFile(pidFile, 'utf8')).trim());
+  for (let waited = 0; waited < 5_000 && (() => { try { process.kill(stubborn, 0); return true; } catch { return false; } })(); waited += 50) await new Promise((r) => setTimeout(r, 50));
+  assert.throws(() => process.kill(stubborn, 0), 'an ssh that ignored SIGTERM was left running');
+});
+
+test('doctor asks with every prompt shut: no terminal, and git and ssh askpass windows answer empty', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture();
+  git(f.root, 'remote', 'set-url', 'origin', 'ssh://git@example.invalid/choa712/team-ai.git');
+  const seen = join(f.base, 'ssh-env'); const ssh = join(f.base, 'env-ssh');
+  await writeFile(ssh, `#!/bin/sh\nprintf '%s|%s|%s|%s|' "$GIT_TERMINAL_PROMPT" "$GIT_ASKPASS" "$SSH_ASKPASS" "$SSH_ASKPASS_REQUIRE" > "${seen}"\n( : < /dev/tty ) 2>/dev/null && echo tty >> "${seen}" || echo no-tty >> "${seen}"\nexit 255\n`); await chmod(ssh, 0o755);
+  await updateNotice(f.root, { env: { ...process.env, GIT_SSH_COMMAND: ssh, DISPLAY: ':0', SSH_ASKPASS: '/usr/bin/some-askpass', GIT_ASKPASS: '/usr/bin/some-askpass' } });
+  assert.equal((await readFile(seen, 'utf8')).trim(), '0|echo|echo|never|no-tty');
 });
 
 test('doctor and update need a checkout of choa712/team-ai', async () => {

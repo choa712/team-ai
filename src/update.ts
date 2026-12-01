@@ -69,22 +69,26 @@ function killTree(child: ChildProcess, group: boolean, signal: NodeJS.Signals = 
 interface Run { code: number; out: string; err: string }
 // quiet: output captured. shown: git talks to the terminal as when run by hand.
 // batch (doctor): no prompt can appear, neither a terminal one (macOS and
-// Linux: a session of its own has no terminal for ssh to ask on) nor a
-// credential window, and an answer slower than timeoutMs is cut.
+// Linux: a session of its own has no terminal for ssh to ask on) nor a window
+// (git's and ssh's askpass programs answer empty, ssh is told never to use one,
+// Git Credential Manager is told not to ask), and an answer slower than
+// timeoutMs is cut.
 type Mode = 'quiet' | 'shown' | 'batch';
+const BATCH_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: 'echo', SSH_ASKPASS: 'echo', SSH_ASKPASS_REQUIRE: 'never' };
 function git(root: string, args: string[], env: NodeJS.ProcessEnv, mode: Mode = 'quiet', timeoutMs = 0): Promise<Run> {
   const detached = mode === 'batch' && process.platform !== 'win32';
-  const childEnv = mode === 'batch' ? { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } : env;
+  const childEnv = mode === 'batch' ? { ...env, ...BATCH_ENV } : env;
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd: root, env: childEnv, stdio: mode === 'shown' ? 'inherit' : ['ignore', 'pipe', 'pipe'], windowsHide: true, detached });
     let out = ''; let err = '';
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => { out += chunk; });
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { err += chunk; });
-    // Past the limit the whole tree goes, an ssh still waiting under git with it,
-    // and the answer is "failed" at once: a child left holding the pipes would
-    // otherwise keep this waiting.
+    // Past the limit the whole tree goes, an ssh still waiting under git with it
+    // (forced 2 s later, for one that ignores the request), and the answer is
+    // "failed" at once: a child left holding the pipes would otherwise keep this waiting.
     const timer = timeoutMs ? setTimeout(() => {
       killTree(child, detached);
+      setTimeout(() => killTree(child, detached, 'SIGKILL'), 2_000).unref();
       child.stdout?.destroy(); child.stderr?.destroy();
       resolve({ code: 1, out, err });
     }, timeoutMs) : undefined;
