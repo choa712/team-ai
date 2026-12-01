@@ -25,7 +25,7 @@ This is a fork of [soulduse/team-ai](https://github.com/soulduse/team-ai). It tr
 - **Launchers work on Windows.** npm's Windows shims start every command as `node <file>`, so with all launchers pointing at `cli.js`, `tax`, `taic`, `tai` and `tag` ran as plain `teamai`. Each launcher now has an entry file of its own (`src/bin/`). Upstream has the same defect for `tac`.
 - **One-command install on Windows and a safer one on macOS.** `scripts\install.cmd` (see Install), a user bin fallback when `npm link` is refused, a `~/.zshrc` created when a new Mac has none, and a warning when the relay port is already taken.
 - **No TeamClaude Cloud.** The fork used to share Claude accounts through TeamClaude Cloud; that service has ended and the feature is gone. Accounts are logged in on each machine.
-- **TeamAI Cloud reporting (phase 1).** `teamai cloud link|push|status|unlink|run` enrolls the install with a TeamAI Cloud server and reports its accounts' state and typed events, signed with a device key; no token ever leaves the machine. See [TeamAI Cloud](#teamai-cloud-teamai-cloud).
+- **TeamAI Cloud reporting (phase 1).** `teamai cloud link|push|status|unlink|run` enrolls the install with a TeamAI Cloud server and reports its accounts' state and typed events, signed with a device key; no token ever leaves the machine. `teamai setup` lets a team PC announce itself and wait for an administrator's approval instead of entering a code, and `teamai doctor` says in one Korean line per problem what is wrong and what to run. See [TeamAI Cloud](#teamai-cloud-teamai-cloud).
 - **Activity log on disk.** Every relay event is appended to `~/.config/teamai/events.log` (rotated at 8 MB, one previous file kept as `.1`), in addition to the 200-entry ring the dashboard shows — which is only minutes deep under a busy fleet.
 
 ## Requirements
@@ -233,6 +233,8 @@ teamai fable-only claude user@example.com on  # or: off
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png, no TTY needed
 teamai usage [--json] [--redact partial|full|none]       # quota per account and window, as a table or JSON
 teamai ownership codex user@example.com personal          # or: company; what TeamAI Cloud is told
+teamai setup --url https://teamai.example.com --server-key <fingerprint> --announce <value>   # the install line; see "TeamAI Cloud"
+teamai doctor                                              # install, relay, logins, TeamAI Cloud: one line per problem
 teamai cloud link <enrollment string> --url https://teamai.example.com
 teamai cloud push|status|unlink|run                        # see "TeamAI Cloud"
 ```
@@ -438,14 +440,78 @@ key is ever sent**: the collector reads the relay only through its control port
 and the report format has no field a token could go in.
 
 ```bash
+teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
+teamai doctor           # install, relay, logins and TeamAI Cloud; one Korean line per problem with what to run
 teamai cloud link <enrollment string> --url https://teamai.example.com
 teamai cloud push       # send one report now
-teamai cloud status     # link state, last report, device key fingerprint, commands received
+teamai cloud status     # link or approval state, last report, device and server key fingerprints, commands received
 teamai cloud run        # report every minute in the foreground (teamai supervise does this too)
 teamai cloud unlink     # delete the enrollment and the device key on this machine
 ```
 
-- **Enrolling.** An administrator issues a one-time enrollment string on the
+- **Team PCs announce themselves (`teamai setup`).** A team member does not
+  enroll with a code. An administrator shares one install line from the
+  dashboard, the same for everyone: the server's origin, the fingerprint of its
+  command key, and the team's announce value (it opens new waiting rows for 7
+  days at a time). `setup` checks the shape of the three values and the
+  install, makes a device key for that server, and announces the PC: its public
+  key, the collector version, the install line's fingerprint and value, and the
+  identification values below. Run again, it keeps the same key, so the waiting
+  list does not grow; a new key is made only after `teamai cloud unlink`, and a
+  PC announcing to one server must unlink before it uses another. It prints the
+  device key fingerprint to give the administrator, who compares it with the
+  waiting row before approving, then asks every minute for 10 minutes. An
+  approval counts only when the server key in it has the install line's
+  fingerprint, that key signed the answer, and the signature names this very
+  request; then the device id and server key are stored, the announce value is
+  deleted, and reporting starts with the same key (the first report goes at
+  once). Nothing is reported before that: no accounts, no usage, no events.
+  Not approved within the 10 minutes, the PC goes on asking while `teamai
+  supervise` or `teamai cloud run` runs: every 10 minutes, every hour after 7
+  days, once a day after a refusal (403) or an unlink (410). When `teamai
+  supervise` or `teamai doctor` takes the approval first, `setup` reads the
+  saved link and finishes as approved. On a PC that is already linked, `setup`
+  says so and announces the identification values again.
+- **Identification values.** The host name (sent only if it fits the server's
+  name rules, else empty), the OS family and version, and up to four burned-in
+  MAC addresses, wired and wireless in turn: from `networksetup
+  -listallhardwareports` on macOS (each port's own address, even while Wi-Fi
+  uses a private one), from device-backed interfaces in `/sys/class/net` on
+  Linux (`ip -j link`'s permanent address, or the running address only when the
+  kernel marks it the card's own, `addr_assign_type` 0), and from `Get-NetAdapter
+  -Physical`'s PermanentAddress on Windows. The address an adapter runs on never
+  stands in for its permanent one: an adapter whose own address cannot be read is
+  left out. Private and random Wi-Fi addresses, virtual adapters, bridges and VPN
+  interfaces are left out too. A value that cannot
+  be read is sent empty and shows as not measured. They are display values for
+  the administrator, not proof of anything. After approval they go again when
+  they change (looked at once a day) and whenever `setup` or `doctor` runs. The
+  PC keeps only a hash of what it last sent, never the values.
+- **Unsigned answers.** Only the approval is signed. Waiting (202), rejected
+  (403), unlinked (410) and the limits (429, 503) store and delete nothing; they
+  only move the next ask. A 403 or 410 never deletes the key: only a signed
+  cleanup command or `teamai cloud unlink` does. `Retry-After` is followed up to
+  an hour; missing, unreadable or longer means the usual interval, and every
+  wait gets 0-30% more at random so held-back PCs do not return together. A 400
+  that names any of the three identification values (PC name, OS, MAC
+  addresses; the server names the OS in two fields, and either one empties the
+  whole OS) makes the PC send once more with those values empty, and it sends its
+  own values again next time; a 400 naming any other field is not followed.
+- **`teamai doctor`.** One line per check, `[정상]` (fine), `[안내]` (a note),
+  `[대기]` (waiting) or `[문제]` (a problem, with the command that fixes it):
+  the install (Node 20+, `config.json`, `teamai` on PATH), the relay (running and
+  answering), the logins (accounts that need a re-login, masked as reports mask
+  them), and TeamAI Cloud. A waiting PC asks the server at once and gets one of
+  the plan's results: waiting, rejected, full, source limit, busy, refused,
+  unlinked. For a refusal (401) it first compares the server's `Date` header with
+  this computer's clock. A linked PC announces its identification values, and
+  its last report attempt and the last report the server took are checked apart:
+  a report refused every minute (`state-refused`, `stale-seq`, `refused` and so
+  on) is a problem with its cause, and none taken for 10 minutes is a problem
+  even while the attempts are fresh. It prints no token, key, full account address or MAC
+  address: the identification values are counted, and the device key
+  fingerprint is shown. It exits with 1 when any line is a problem.
+- **Enrolling with a code.** An administrator issues a one-time enrollment string on the
   dashboard (valid 15 minutes). `link` makes an Ed25519 device key, proves it
   holds both the code and the key, and pins the server's command key only if
   its fingerprint matches the one in the string. `status` prints the device key
@@ -453,6 +519,8 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   `https://`; plain `http://` is accepted only for `127.0.0.1`, `::1` or
   `localhost`, so a server on the same computer can be tried first. Use the
   server's public address (its dashboard origin): every signature names it.
+  This path is for servers and machines that do not run `teamai setup`. A code
+  used on a PC that is waiting for approval enrolls the waiting key.
 - **What a report holds.** Per Claude and Codex account: an id derived from the
   provider and TeamAI's account key (the same account on two machines gets the
   same id; two members of one Codex workspace get different ones), the masked
@@ -475,7 +543,9 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   newer command for the same account ends one still under way (`stale`).
   `status` lists the commands under way.
 - **Files.** `$TEAMAI_HOME/teamai-cloud.json` (mode `0600`) holds the device key, the
-  pinned server key, report and event numbers and the outbox. Events and results
+  pinned server key, report and event numbers and the outbox; while a PC waits
+  for approval, also the install line's announce value and fingerprint and when
+  it asks next. Events and results
   are deleted only when a signed answer acknowledges them, so nothing is lost
   while the server is down. `unlink` deletes the file; the dashboard keeps the
   device until it is unlinked there.

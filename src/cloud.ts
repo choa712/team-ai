@@ -1,6 +1,7 @@
-// `teamai cloud`: enroll this TeamAI install with a TeamAI Cloud server and
-// report its accounts (plan section 13, T1/T3/T4/T7; bs-teamai-cloud
-// docs/security-design.md 4.2-4.7 and 5.1-5.4). The collector reads the relay
+// `teamai cloud` and `teamai setup`: enroll this TeamAI install with a TeamAI
+// Cloud server (by code, or by announcing the PC and waiting for approval) and
+// report its accounts (plan section 13, T1/T3/T4/T7/T9/T10; bs-teamai-cloud
+// docs/security-design.md 4.2-4.7, 4.10 and 5.1-5.4). The collector reads the relay
 // only through its control port (GET /usage, GET /events, POST /sync) with
 // the client token, and never opens credentials.json: a report has no place
 // for a token, and the collector never holds one to put there. With no relay
@@ -23,8 +24,10 @@ import {
   acceptableLabel, checkCommand, CLOUD_PROVIDERS, cloudAccountId, cloudOrigin, COLLECTOR_ID, enrollKey, enrollRequestText, enrollResponseText, eventProblem, fingerprintOf,
   groupedFingerprint, hmac, keyShapedStrings, looksLikeKey, newDeviceKey, parseRegistration, PLAN, requestSigningText, responseSignatureVerifies, responseSigningText,
   sameBytes, serverKeyFromSpki, sha256Hex, SHORT_CODE, signWithDeviceKey, TEXT, canonicalB64url, validDateTime,
-  type CloudEvent, type CloudEventKind, type CloudProvider, type CommandReason,
+  ANNOUNCE_PATH, ANNOUNCE_VALUE, announceRequestText, blankHostFields, classifyAnnounce, HOST_FIELDS, nextAnnounceIn, retryAfterSeconds, SERVER_KEY_FINGERPRINT, verifyApproval,
+  type AnnounceHost, type AnnounceOutcome, type Approval, type CloudEvent, type CloudEventKind, type CloudProvider, type CommandReason,
 } from './cloud-protocol.js';
+import { describeHost, readHostIdentity } from './host-identity.js';
 import type { ProviderId, Signal, StoredAccount, TeamAIConfig } from './types.js';
 
 export interface CommandResult { id: string; result: 'done' | 'rejected' | 'failed'; reason: CommandReason | null }
@@ -73,11 +76,32 @@ export interface CloudStore {
   running?: RunningCommand[];
   commands: CommandRecord[];
   last?: { at: string; outcome: ReportOutcome; status?: number };
+  // When a signed answer last verified (it may still have refused the report),
+  // and when the server last took a report (outcome 'sent'): doctor tells the two apart.
   lastAccepted?: string;
+  lastSent?: string;
   staleSeqs?: number;
   // When the server first answered that this device is unlinked (an unsigned 410).
   gone?: string;
   dropped?: number;
+  // Waiting for an administrator to approve this PC (`teamai setup`, 4.10).
+  // Deleted, with the announce value, the moment a signed approval is taken.
+  announce?: AnnounceWait;
+  // Linked: when the identification values were last looked at and announced
+  // again (once a day at most). A hash of what the server last took, never the values.
+  identity?: { digest?: string; checkedAt?: string; last?: AnnounceRecord; retryAt?: string };
+}
+
+// One announcement as the device keeps it: never a value from the host or the answer, only the result.
+export interface AnnounceRecord { at: string; outcome: AnnounceOutcome; status?: number; fields?: string[]; retryAfterSec?: number; clockSkewSec?: number }
+interface AnnounceWait {
+  // The team's announce value and the server key fingerprint, both from the install line.
+  value: string;
+  serverKey: string;
+  firstAt: string;
+  last?: AnnounceRecord;
+  nextAt?: string;
+  failures?: number;
 }
 
 const LOCK_WAIT_MS = 60_000;
@@ -106,13 +130,13 @@ export async function loadCloud(): Promise<CloudStore | null> {
 async function saveCloud(store: CloudStore): Promise<void> { await atomicWrite(paths().cloud, store); }
 async function removeCloud(): Promise<void> { await rm(paths().cloud, { force: true }); }
 
-function newStore(origin: string, registration: string): CloudStore {
+function newStore(origin: string, registration?: string): CloudStore {
   const key = newDeviceKey();
-  return { version: 1, origin, publicKey: key.publicKey, privateKey: key.privateKey, pending: registration, reportSeq: 0, eventSeq: 0, eventCursor: 0, events: [], results: [], quarantine: [], quarantined: 0, cmdSeqs: {}, commands: [] };
+  return { version: 1, origin, publicKey: key.publicKey, privateKey: key.privateKey, ...(registration ? { pending: registration } : {}), reportSeq: 0, eventSeq: 0, eventCursor: 0, events: [], results: [], quarantine: [], quarantined: 0, cmdSeqs: {}, commands: [] };
 }
 
 // The collector's version for enrollment and reports: this package's.
-async function packageVersion(): Promise<string> {
+export async function packageVersion(): Promise<string> {
   for (const relative of ['../package.json', '../../package.json']) {
     try { const value = JSON.parse(await readFile(new URL(relative, import.meta.url), 'utf8')) as { name?: string; version?: string }; if (value.name === 'teamai-cli' && typeof value.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(value.version)) return value.version; } catch { /* try the next */ }
   }
@@ -120,8 +144,8 @@ async function packageVersion(): Promise<string> {
 }
 
 // The device name comes from the server and is only ever printed (4.1).
-const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
-const deviceFingerprint = (store: CloudStore): string => fingerprintOf(Buffer.from(store.publicKey, 'base64url'));
+export const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+export const deviceFingerprint = (store: CloudStore): string => fingerprintOf(Buffer.from(store.publicKey, 'base64url'));
 
 // A deadline that also ends when the loop is asked to stop, so a stopping
 // supervisor does not wait out a slow server (AbortSignal.any is Node 20.3+).
@@ -163,8 +187,11 @@ export async function linkCloud(registration: string, url: string): Promise<Link
   return withFileLock(lockPath(), async () => {
     const existing = await loadCloud();
     if (existing?.collectorId) throw new Error(`This device is already linked as ${printable(existing.machineName ?? existing.collectorId)}. Run "teamai cloud unlink" first.`);
+    // A key waiting for approval (teamai setup) is the one the code enrolls, so the
+    // server closes that waiting row instead of keeping a second one (4.10).
+    if (existing?.announce && existing.origin !== origin) throw new Error(`This device is waiting for approval at ${existing.origin}. Run "teamai cloud unlink" first to use another server.`);
     // The same string again reuses the key it was first sent with, so a lost answer can be fetched again.
-    const store = existing?.pending === registration && existing.origin === origin ? existing : newStore(origin, registration);
+    const store = existing?.announce ? { ...existing, pending: registration } : existing?.pending === registration && existing.origin === origin ? existing : newStore(origin, registration);
     await saveCloud(store);
     const version = await packageVersion(); const timestamp = Math.floor(Date.now() / 1000);
     const text = enrollRequestText(origin, code.codeId, store.publicKey, timestamp, version);
@@ -188,12 +215,297 @@ export async function linkCloud(registration: string, url: string): Promise<Link
     const proven = collectorId !== null && machineName !== null && serverKey !== null && mac !== null
       && sameBytes(hmac(key, enrollResponseText(origin, collectorId, machineName, String(answer!.serverPublicKey), sha256Hex(body))), mac)
       && serverKey.fingerprint === code.fingerprint;
-    if (!proven) { await removeCloud(); throw new Error('The enrollment answer did not verify against the enrollment string, so the server key was not trusted and the enrollment data was deleted. Ask for a new code.'); }
+    if (!proven) {
+      // A key waiting for approval stays; only the code goes.
+      if (store.announce) { const kept: CloudStore = { ...store }; delete kept.pending; await saveCloud(kept); } else await removeCloud();
+      throw new Error('The enrollment answer did not verify against the enrollment string, so the server key was not trusted and the enrollment data was deleted. Ask for a new code.');
+    }
     const linked: CloudStore = { ...store, collectorId: collectorId!, machineName: machineName!, serverPublicKey: String(answer!.serverPublicKey), serverFingerprint: serverKey!.fingerprint, linkedAt: iso(Date.now()) };
-    delete linked.pending;
+    delete linked.pending; delete linked.announce;
     await saveCloud(linked);
     return { machineName: printable(machineName!), collectorId: collectorId!, fingerprint: groupedFingerprint(deviceFingerprint(linked)), origin };
   }, LOCK_WAIT_MS);
+}
+
+// ---------------------------------------------------------------------------
+// A PC announcing itself and waiting for approval (4.10, plan 13 T9 and T10)
+//
+// The PC signs each announcement with its device key; the server signs only
+// the approval, with the command key whose fingerprint the install line
+// carries. Nothing an unsigned answer says is stored or deleted: it only moves
+// the time of the next ask. The one exception is a 400, which may blank the
+// identification values it names for that one request.
+
+export type HostReader = () => Promise<AnnounceHost>;
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const hostDigest = (host: AnnounceHost): string => sha256Hex(JSON.stringify(host));
+
+interface AnnounceExchange { outcome: AnnounceOutcome; status?: number; fields?: string[]; retryAfterSec: number | null; clockSkewSec?: number; approval?: Approval; sent: AnnounceHost; rawFields?: unknown }
+
+async function announceOnce(store: CloudStore, host: AnnounceHost, value: string | undefined, serverKey: string, signal?: AbortSignal): Promise<AnnounceExchange> {
+  // Only the fields the window lists: no account, usage, event or token has a place here.
+  const body = JSON.stringify({ publicKey: store.publicKey, collectorVersion: await packageVersion(), serverKey, ...(value ? { announce: value } : {}), host });
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = signWithDeviceKey(store.privateKey, announceRequestText(store.origin, store.publicKey, timestamp, sha256Hex(body)));
+  let reply: Awaited<ReturnType<typeof post>>;
+  try { reply = await post(`${store.origin}${ANNOUNCE_PATH}`, { 'content-type': 'application/json', 'teamai-timestamp': String(timestamp), 'teamai-signature': `ed25519=${signature}` }, body, signal); }
+  catch { return { outcome: 'unreachable', retryAfterSec: null, sent: host }; }
+  const answer = parseJson(reply.bytes);
+  // The server's clock, for doctor's reading of a 401 (the header is unsigned, so it only advises).
+  const date = Date.parse(reply.header('date') ?? '');
+  let outcome = classifyAnnounce(reply.status, answer);
+  let approval: Approval | null = null;
+  if (outcome === 'approved') {
+    approval = verifyApproval({ origin: store.origin, publicKey: store.publicKey, timestamp, requestBody: body, status: reply.status, responseBytes: reply.bytes, header: reply.header('teamai-response-signature'), expectedFingerprint: serverKey });
+    if (!approval) outcome = 'unverified';
+  }
+  // Field names only, and only the ones the server may name: anything else in an unsigned answer is not repeated.
+  const fields = outcome === 'bad-request' && Array.isArray(answer?.fields) ? answer.fields.filter((f): f is string => (HOST_FIELDS as readonly unknown[]).includes(f)) : undefined;
+  return {
+    outcome, status: reply.status, retryAfterSec: retryAfterSeconds(reply.header('retry-after')), sent: host, rawFields: answer?.fields,
+    ...(fields?.length ? { fields } : {}), ...(Number.isFinite(date) ? { clockSkewSec: Math.round((Date.now() - date) / 1000) } : {}), ...(approval ? { approval } : {}),
+  };
+}
+
+// One announcement, and at most one more with the fields a 400 named blanked
+// (PC name, OS, MAC addresses only). The values the PC holds are not changed:
+// the next ask sends them again. A second 400 waits for the next ask.
+async function announce(store: CloudStore, host: AnnounceHost, value: string | undefined, serverKey: string, signal?: AbortSignal): Promise<AnnounceExchange> {
+  const first = await announceOnce(store, host, value, serverKey, signal);
+  if (first.outcome !== 'bad-request') return first;
+  const blanked = blankHostFields(host, first.rawFields);
+  if (!blanked) return first;
+  const second = await announceOnce(store, blanked, value, serverKey, signal);
+  if (second.outcome !== 'bad-request') return second;
+  const fields = [...new Set([...(first.fields ?? []), ...(second.fields ?? [])])];
+  return { ...second, ...(fields.length ? { fields } : {}) };
+}
+
+function recordOf(exchange: AnnounceExchange, outcome: AnnounceOutcome, at: number): AnnounceRecord {
+  return {
+    at: iso(at), outcome,
+    ...(exchange.status !== undefined ? { status: exchange.status } : {}), ...(exchange.fields?.length ? { fields: exchange.fields } : {}),
+    ...(exchange.retryAfterSec !== null ? { retryAfterSec: exchange.retryAfterSec } : {}), ...(exchange.clockSkewSec !== undefined ? { clockSkewSec: exchange.clockSkewSec } : {}),
+  };
+}
+
+export interface AnnouncePoll { record: AnnounceRecord; fingerprint: string; linked?: { machineName: string; collectorId: string }; nextAt?: string }
+
+// Asks once whether this PC was approved: what the loop does every 10 minutes
+// (hourly after 7 days, daily after a 403 or 410), and setup every minute.
+// Null when no announcement is waiting. `expect` names the key, the server and
+// the server key fingerprint the caller waits with: when another setup replaced them meanwhile the answer is
+// not the caller's, so nothing is asked and null comes back.
+export async function pollAnnounce(options: { signal?: AbortSignal; readHost?: HostReader; random?: () => number; expect?: { publicKey: string; origin: string; serverKey: string }; onlyWhenDue?: boolean } = {}): Promise<AnnouncePoll | null> {
+  const peek = await loadCloud();
+  if (!peek?.announce || peek.collectorId) return null;
+  // Read before the lock: the OS commands can take seconds.
+  const host = await (options.readHost ?? readHostIdentity)();
+  return withFileLock(lockPath(), async () => {
+    const store = await loadCloud();
+    if (!store?.announce || store.collectorId) return null;
+    if (options.expect && (store.publicKey !== options.expect.publicKey || store.origin !== options.expect.origin || store.announce.serverKey !== options.expect.serverKey)) return null;
+    const wait = store.announce;
+    // The background loops ask only when the saved time has come. Two of them (supervise and cloud run) can both
+    // see it due; the second one in finds the first one's answer here and keeps the wait the server asked for.
+    if (options.onlyWhenDue && wait.last && wait.nextAt && Date.now() < Date.parse(wait.nextAt)) return { record: wait.last, fingerprint: groupedFingerprint(deviceFingerprint(store)), nextAt: wait.nextAt };
+    const exchange = await announce(store, host, wait.value, wait.serverKey, options.signal);
+    const now = Date.now(); const fingerprint = groupedFingerprint(deviceFingerprint(store));
+    const record = recordOf(exchange, exchange.outcome, now);
+    if (exchange.approval) {
+      // The three checks passed: keep the device id and the server key, delete the announce value, start reporting (4.3).
+      const linked: CloudStore = { ...store, collectorId: exchange.approval.collectorId, machineName: exchange.approval.machineName, serverPublicKey: exchange.approval.serverPublicKey, serverFingerprint: exchange.approval.serverFingerprint, linkedAt: iso(now), identity: { digest: hostDigest(exchange.sent), checkedAt: iso(now), last: record } };
+      delete linked.announce; delete linked.pending;
+      await saveCloud(linked);
+      return { record, fingerprint, linked: { machineName: printable(exchange.approval.machineName), collectorId: exchange.approval.collectorId } };
+    }
+    const next = nextAnnounceIn({ outcome: exchange.outcome, foreground: false, sinceMs: Date.parse(wait.firstAt), now, failures: wait.failures ?? 0, retryAfterSec: exchange.retryAfterSec, random: options.random ?? Math.random });
+    store.announce = { ...wait, last: record, nextAt: iso(now + next.delayMs), failures: next.failures };
+    await saveCloud(store);
+    return { record, fingerprint, nextAt: store.announce.nextAt };
+  }, LOCK_WAIT_MS);
+}
+
+// A linked device tells the server its identification values again when they
+// changed, once a day at most, and whenever setup or doctor runs (force). The
+// answer is the same signed approval; only one for this device and key counts.
+// 'not-due' and 'unchanged' send nothing; null when the device is not linked.
+// A send the server did not get to answer (unreachable, busy, an answer that
+// does not verify, a 5xx, a full source) is tried again in an hour, not a day:
+// `retryAt` holds that.
+const IDENTITY_RETRY_SOON: readonly AnnounceOutcome[] = ['unreachable', 'unavailable', 'unverified', 'busy', 'rate-limited', 'failed', 'source-limit'];
+function identityDue(store: CloudStore): boolean {
+  const checked = Date.parse(store.identity?.checkedAt ?? ''); const retryAt = Date.parse(store.identity?.retryAt ?? '');
+  return Number.isFinite(retryAt) ? Date.now() >= retryAt : !(Date.now() - checked < DAY_MS);
+}
+export async function announceIdentity(options: { force?: boolean; signal?: AbortSignal; readHost?: HostReader } = {}): Promise<AnnounceRecord | 'not-due' | 'unchanged' | null> {
+  const peek = await loadCloud();
+  if (!peek?.collectorId || !peek.serverFingerprint) return null;
+  if (!options.force && !identityDue(peek)) return 'not-due';
+  const host = await (options.readHost ?? readHostIdentity)();
+  return withFileLock(lockPath(), async () => {
+    const store = await loadCloud();
+    if (!store?.collectorId || !store.serverFingerprint) return null;
+    // Two background loops (supervise and cloud run) can both pass the check above. The second one in finds what the first saved and
+    // sends nothing, so host values it read earlier cannot overwrite the newer ones. A link made meanwhile is another device: next round.
+    if (!options.force && (!identityDue(store) || store.collectorId !== peek.collectorId || store.publicKey !== peek.publicKey)) return 'not-due';
+    const now = Date.now();
+    // A send whose answer was lost may have reached the server: while a retry is owed the values go again even when they read the same as the last approved ones.
+    if (!options.force && !store.identity?.retryAt && store.identity?.digest === hostDigest(host)) { store.identity = { ...store.identity, checkedAt: iso(now) }; await saveCloud(store); return 'unchanged'; }
+    const exchange = await announce(store, host, undefined, store.serverFingerprint, options.signal);
+    const outcome: AnnounceOutcome = exchange.approval && exchange.approval.collectorId !== store.collectorId ? 'unverified' : exchange.outcome;
+    const record = recordOf(exchange, outcome, now);
+    const digest = outcome === 'approved' ? hostDigest(exchange.sent) : store.identity?.digest;
+    const soon = IDENTITY_RETRY_SOON.includes(outcome) ? iso(now + Math.max(60 * MINUTE_MS, (exchange.retryAfterSec ?? 0) * 1000)) : undefined;
+    store.identity = { ...(digest ? { digest } : {}), checkedAt: iso(now), last: record, ...(soon ? { retryAt: soon } : {}) };
+    await saveCloud(store);
+    return record;
+  }, LOCK_WAIT_MS);
+}
+
+// What each result means and what to do, one Korean line each (plan 13,
+// D-043, D-354). The first seven are the plan's table for `teamai doctor`.
+export function announceAdvice(record: Pick<AnnounceRecord, 'outcome' | 'status' | 'fields' | 'clockSkewSec' | 'retryAfterSec'>, fingerprint: string): { cause: string; action: string } {
+  const wait = record.retryAfterSec ? ` 서버는 ${Math.ceil(record.retryAfterSec / 60)}분 뒤에 다시 물으라고 했습니다.` : '';
+  switch (record.outcome) {
+    case 'approved': return { cause: '승인된 장비입니다', action: '할 일이 없습니다' };
+    case 'pending': return { cause: '관리자의 승인을 기다립니다', action: `관리자에게 이 PC 의 장비 키 지문(${fingerprint})을 알리고 기다립니다. PC 가 저절로 다시 묻습니다` };
+    case 'rejected': return { cause: '관리자가 이 PC 를 거절했습니다', action: '관리자에게 확인합니다. 다시 알려야 하면 teamai cloud unlink 뒤에 teamai setup 을 다시 실행해 새 키로 알립니다' };
+    case 'pending-full': return { cause: `승인 대기 줄이 전체 상한에 닿았습니다.${wait}`, action: '기다리면 PC 가 다시 묻습니다. 급하면 관리자에게 알립니다' };
+    case 'source-limit': return { cause: `같은 출구 주소에서 기다리는 PC 가 상한에 닿았거나, 그 주소에서 오늘 새로 알린 PC 가 하루 상한에 닿았습니다.${wait}`, action: '관리자가 앞의 줄을 승인하거나 거절하면 들어갑니다. 기다리는 줄이 없는데도 막히면 다음 날(UTC) PC 가 다시 묻거나, 급하면 관리자에게 등록 코드를 받습니다' };
+    case 'busy': return { cause: `서버가 알림을 한꺼번에 많이 받고 있습니다.${wait}`, action: '기다리면 PC 가 다시 묻습니다' };
+    case 'refused': {
+      const skew = record.clockSkewSec;
+      if (skew !== undefined && Math.abs(skew) > 300) return { cause: `이 PC 의 시계가 서버보다 ${Math.round(Math.abs(skew) / 60)}분 ${skew > 0 ? '빠릅니다' : '느립니다'}`, action: '시계를 인터넷 시간에 자동으로 맞추게 한 뒤 teamai setup 을 다시 실행합니다' };
+      return { cause: `서버가 거부했습니다. 설치 한 줄의 값이 맞지 않거나 알리기가 닫혔습니다${skew === undefined ? ' (서버 시각을 받지 못해 시계는 보지 못했습니다)' : ' (시계는 맞습니다)'}`, action: '관리자에게 설치 한 줄을 다시 받아 teamai setup 을 실행합니다' };
+    }
+    case 'gone': return { cause: '이 PC 의 장비 등록이 해제됐습니다', action: '관리자에게 확인합니다. 다시 써야 하면 teamai cloud unlink 뒤에 teamai setup 을 다시 실행합니다' };
+    case 'rate-limited': return { cause: `요청이 잦아 서버가 잠시 받지 않습니다.${wait}`, action: '기다리면 PC 가 다시 묻습니다' };
+    case 'unavailable': return { cause: '서버가 지금 승인 응답을 만들지 못했습니다', action: '기다리면 PC 가 다시 묻습니다. 계속되면 관리자에게 알립니다' };
+    case 'bad-request': {
+      // The three values the plan names; the server's two OS fields read as one.
+      const names: Record<string, string> = { 'host.name': 'PC 이름', 'host.osFamily': 'OS', 'host.osVersion': 'OS', 'host.macs': 'MAC 주소' };
+      const listed = [...new Set((record.fields ?? []).map((f) => names[f] ?? f))].join(', ');
+      return { cause: `서버가 알림의 모양을 받지 않았습니다${listed ? ` (${listed})` : ''}. 그 칸을 비워 한 번 더 보냈는데도 받지 않았습니다`, action: 'PC 가 다음 주기에 원래 값으로 다시 묻습니다. 계속되면 이 줄을 관리자에게 전합니다' };
+    }
+    case 'unverified': return { cause: '서버의 응답을 설치 한 줄의 서버 키로 확인하지 못해 아무것도 저장하지 않았습니다', action: '관리자에게 서버 키 지문이 맞는지 확인합니다. PC 는 간격을 늘려 다시 묻습니다' };
+    case 'not-found': return { cause: '이 서버에는 PC 가 스스로 알리는 창구가 없습니다', action: '서버 주소가 맞는지 관리자에게 확인합니다' };
+    case 'unreachable': return { cause: '서버에 닿지 못했습니다', action: '네트워크와 서버 주소를 확인합니다. PC 는 다시 묻습니다' };
+    default: return { cause: `서버가 HTTP ${record.status ?? '?'} 로 답했습니다`, action: '잠시 뒤 teamai doctor 를 다시 실행합니다' };
+  }
+}
+
+export interface SetupOptions {
+  url: string; serverKey: string; announce: string;
+  log: (line: string) => void;
+  signal?: AbortSignal;
+  readHost?: HostReader;
+  // How long setup asks in the foreground (10 minutes), and its clock, sleep and randomness for tests.
+  waitMs?: number;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
+}
+export type SetupOutcome = AnnounceOutcome | 'already-linked' | 'linked-elsewhere' | 'server-key-mismatch' | 'waiting' | 'stopped' | 'lost';
+
+const SETUP_STOPS: readonly AnnounceOutcome[] = ['rejected', 'gone', 'refused', 'not-found'];
+
+// `teamai setup --url --server-key --announce` (T10): checks the three values,
+// makes the device key unless this server already has one here, announces,
+// and asks every minute for up to 10 minutes. The answer is taken only when
+// its signature verifies under the key with the install line's fingerprint.
+export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; outcome: SetupOutcome }> {
+  const { log } = options;
+  const now = options.now ?? Date.now; const random = options.random ?? Math.random;
+  const pause = options.sleep ?? (async (ms: number, signal?: AbortSignal): Promise<void> => { await sleep(ms, undefined, { signal }); });
+  let origin: string;
+  try { origin = cloudOrigin(options.url); } catch (error) { throw new Error(`--url 이 맞지 않습니다. https 주소만 받고 http 는 이 컴퓨터(127.0.0.1, ::1, localhost)를 가리킬 때만 받습니다 (${(error as Error).message})`); }
+  const serverKey = options.serverKey.toLowerCase();
+  if (!SERVER_KEY_FINGERPRINT.test(serverKey)) throw new Error('--server-key 는 16진수 20자리여야 합니다. 관리자가 알린 설치 한 줄을 그대로 붙여 넣습니다.');
+  if (!ANNOUNCE_VALUE.test(options.announce)) throw new Error('--announce 는 ABCD-EFGH-JKMN-PQRS 처럼 영문 대문자와 숫자 16글자를 넷씩 붙임표로 이은 값이어야 합니다. 설치 한 줄을 그대로 붙여 넣습니다.');
+  const host = await (options.readHost ?? readHostIdentity)();
+  const readHost: HostReader = () => Promise.resolve(host);
+
+  // One key per server origin: the same origin keeps the key it had, so the
+  // server's waiting row does not grow. A new key only after `teamai cloud unlink`.
+  const prepared = await withFileLock(lockPath(), async () => {
+    const existing = await loadCloud();
+    if (existing?.collectorId) return { linked: true as const, store: existing, reused: true };
+    if (existing && existing.origin !== origin) throw new Error(`이 PC 는 이미 다른 서버(${existing.origin})에 알렸거나 등록하는 중입니다. 이 서버로 바꾸려면 teamai cloud unlink 로 그 키를 지운 뒤 다시 실행합니다.`);
+    const store = existing ?? newStore(origin);
+    store.announce = { ...store.announce, value: options.announce, serverKey, firstAt: store.announce?.firstAt ?? iso(now()) };
+    await saveCloud(store);
+    return { linked: false as const, store, reused: existing !== null };
+  }, LOCK_WAIT_MS);
+
+  if (prepared.linked) {
+    const store = prepared.store;
+    const name = printable(store.machineName ?? store.collectorId ?? '');
+    if (store.origin !== origin) { log(`이 PC 는 이미 ${store.origin} 에 ${name} 이름으로 연결돼 있습니다. 다른 서버로 옮기려면 teamai cloud unlink 뒤에 다시 실행합니다.`); return { ok: false, outcome: 'linked-elsewhere' }; }
+    if (store.serverFingerprint !== serverKey) { log(`설치 한 줄의 서버 키 지문(${groupedFingerprint(serverKey)})이 이 PC 가 믿는 서버 키(${groupedFingerprint(store.serverFingerprint ?? '')})와 다릅니다. 아무것도 바꾸지 않았습니다. 관리자에게 설치 한 줄을 확인합니다.`); return { ok: false, outcome: 'server-key-mismatch' }; }
+    log(`이미 연결돼 있습니다. 장비 이름 ${name}, 서버 ${store.origin}.`);
+    log(`장비 키 지문: ${groupedFingerprint(deviceFingerprint(store))}`);
+    const again = await announceIdentity({ force: true, signal: options.signal, readHost });
+    if (again && typeof again === 'object' && again.outcome !== 'approved') {
+      const advice = announceAdvice(again, groupedFingerprint(deviceFingerprint(store)));
+      log(`식별값을 다시 알리지 못했습니다. ${advice.cause}.`);
+      // The server said it does not take this device (released, rejected, refused): setup fails so an install script does not read it as done.
+      // Nothing is deleted on these unsigned answers. Any other result (no answer, 5xx, an answer that does not verify) leaves the link as it
+      // is and the background loop sends the values again, so setup still ends well.
+      if (again.outcome === 'gone' || again.outcome === 'rejected' || again.outcome === 'refused') { log(`할 일: ${advice.action}.`); return { ok: false, outcome: again.outcome }; }
+    } else if (again && typeof again === 'object') log(`식별값을 다시 알렸습니다 (${describeHost(host)}).`);
+    return { ok: true, outcome: 'already-linked' };
+  }
+
+  const fingerprint = groupedFingerprint(deviceFingerprint(prepared.store));
+  log(`서버: ${origin} (서버 키 지문 ${groupedFingerprint(serverKey)})`);
+  log(prepared.reused ? '장비 키: 이 서버에 쓰던 키를 그대로 씁니다.' : '장비 키: 새로 만들었습니다.');
+  log(`알릴 식별값: ${describeHost(host)}`);
+  const started = now(); const until = started + (options.waitMs ?? 10 * MINUTE_MS);
+  let failures = 0; let toldFingerprint = false;
+  const approved = async (machineName: string, savedHere: boolean): Promise<{ ok: true; outcome: 'approved' }> => {
+    log(savedHere ? `승인됐습니다. 장비 이름 ${machineName}. 서버 키를 확인하고 연결 정보를 저장했습니다.` : `승인됐습니다. 장비 이름 ${machineName}. 함께 도는 teamai supervise 나 teamai doctor 가 먼저 확인하고 저장했습니다.`);
+    try {
+      const sent = await reportCloud({ signal: options.signal });
+      log(sent.outcome === 'sent' ? `첫 보고를 보냈습니다 (계정 ${sent.accounts}개).` : `첫 보고를 보내지 못했습니다 (${sent.outcome}${sent.status ? `, HTTP ${sent.status}` : ''}). teamai cloud push 로 다시 보냅니다.`);
+    } catch (error) { log(`첫 보고를 보내지 못했습니다 (${(error as Error).message}). teamai cloud push 로 다시 보냅니다.`); }
+    log('앞으로의 보고는 teamai supervise 나 teamai cloud run 이 1분마다 보냅니다.');
+    return { ok: true, outcome: 'approved' };
+  };
+  for (;;) {
+    let polled: AnnouncePoll | null;
+    try { polled = await pollAnnounce({ signal: options.signal, readHost, random, expect: { publicKey: prepared.store.publicKey, origin, serverKey } }); } catch (error) { if (options.signal?.aborted) { log('중단했습니다. teamai setup 을 다시 실행하면 같은 키로 이어서 묻습니다.'); return { ok: false, outcome: 'stopped' }; } throw error; }
+    if (!polled) {
+      // Nothing is waiting any more. Another process that asks too (supervise's
+      // loop, doctor) may have taken the signed approval first: linked with the
+      // key setup waited with, under the server key of its install line, is this PC approved. Any other state is lost.
+      const current = await loadCloud();
+      if (current?.collectorId && current.publicKey === prepared.store.publicKey && current.origin === origin && current.serverFingerprint === serverKey) return approved(printable(current.machineName ?? current.collectorId), false);
+      log('기다리던 알림이 이 PC 에서 사라졌거나 다른 알림으로 바뀌었습니다 (다른 창에서 teamai cloud unlink 나 teamai setup 을 실행했을 수 있습니다). teamai setup 을 다시 실행합니다.');
+      return { ok: false, outcome: 'lost' };
+    }
+    if (polled.linked) return approved(polled.linked.machineName, true);
+    const record = polled.record;
+    if (record.outcome === 'pending') {
+      log(toldFingerprint ? `아직 승인 대기 중입니다 (${Math.floor((now() - started) / MINUTE_MS)}분 지남).` : `승인 대기 중입니다. 관리자에게 이 지문을 알려 주세요: ${fingerprint}`);
+      toldFingerprint = true;
+    } else {
+      const advice = announceAdvice(record, fingerprint);
+      log(`${advice.cause}. 할 일: ${advice.action}.`);
+    }
+    if (SETUP_STOPS.includes(record.outcome)) return { ok: false, outcome: record.outcome };
+    const step = nextAnnounceIn({ outcome: record.outcome, foreground: true, sinceMs: started, now: now(), failures, retryAfterSec: record.retryAfterSec ?? null, random });
+    failures = step.failures;
+    if (now() + step.delayMs > until) {
+      log(record.outcome === 'pending'
+        ? '10분 안에 승인되지 않았습니다. 이 PC 는 teamai supervise 나 teamai cloud run 이 도는 동안 10분마다 다시 묻습니다. 승인된 뒤 teamai setup 을 다시 실행해도 됩니다.'
+        : '여기서 기다리기를 멈춥니다. 이 PC 는 teamai supervise 나 teamai cloud run 이 도는 동안 다시 묻습니다. teamai doctor 로 지금 상태를 다시 볼 수 있습니다.');
+      return { ok: record.outcome === 'pending', outcome: 'waiting' };
+    }
+    try { await pause(step.delayMs, options.signal); } catch { log('중단했습니다. teamai setup 을 다시 실행하면 같은 키로 이어서 묻습니다.'); return { ok: false, outcome: 'stopped' }; }
+    if (options.signal?.aborted) { log('중단했습니다. teamai setup 을 다시 실행하면 같은 키로 이어서 묻습니다.'); return { ok: false, outcome: 'stopped' }; }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +847,9 @@ function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number,
 export async function reportCloud(options: { signal?: AbortSignal } = {}): Promise<ReportSummary> {
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
-    if (!store?.collectorId || !store.serverPublicKey || !store.serverFingerprint) throw new Error('This device is not linked. Run "teamai cloud link <enrollment string> --url <server>" first.');
+    // Nothing is reported before a signed approval (4.10): no accounts, no events.
+    if (!store?.collectorId && store?.announce) throw new Error('This device is waiting for an administrator\'s approval; reporting starts once it is approved ("teamai cloud status" shows the device key fingerprint to give them).');
+    if (!store?.collectorId || !store.serverPublicKey || !store.serverFingerprint) throw new Error('This device is not linked. Run the "teamai setup" line your administrator shared, or "teamai cloud link <enrollment string> --url <server>".');
     const serverKey = serverKeyFromSpki(store.serverPublicKey); if (!serverKey) throw new Error(`${paths().cloud} holds no usable server key`);
     // Commands under way (the process stopped, or the relay did not take the change yet) go on first, so this report carries their results and the state after them.
     await advanceRunning(store, options.signal);
@@ -548,6 +862,7 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     const summary: ReportSummary = { outcome: 'sent', accounts: built.accounts, events: built.carried.length, results: Math.min(store.results.length, MAX_RESULTS_PER_REPORT), executed: 0, live: view.live, digest: digestOf(view) };
     const finish = async (outcome: ReportOutcome, status?: number): Promise<ReportSummary> => {
       store.last = { at: iso(Date.now()), outcome, ...(status !== undefined ? { status } : {}) };
+      if (outcome === 'sent') store.lastSent = store.last.at;
       if (outcome !== 'gone') delete store.gone;
       await saveCloud(store); return { ...summary, outcome, ...(status !== undefined ? { status } : {}) };
     };
@@ -599,7 +914,15 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
 
 export async function cloudStatus(): Promise<string> {
   const store = await loadCloud();
-  if (!store) return 'TeamAI Cloud: not linked. Run "teamai cloud link <enrollment string> --url <server>".';
+  if (!store) return 'TeamAI Cloud: not linked. Run the "teamai setup" line your administrator shared, or "teamai cloud link <enrollment string> --url <server>".';
+  if (!store.collectorId && store.announce) {
+    const wait = store.announce; const last = wait.last;
+    return [`TeamAI Cloud: waiting for an administrator to approve this PC at ${store.origin}`,
+      `  device key     ${groupedFingerprint(deviceFingerprint(store))}  (give this to the administrator; the waiting list shows the same)`,
+      `  server key     ${groupedFingerprint(wait.serverKey)}  (from the setup line; only an approval this key signs is taken)`,
+      `  announced      first ${wait.firstAt}${last ? `, last ${last.at}  ${last.outcome}${last.status ? ` (HTTP ${last.status})` : ''}` : ''}`,
+      `  next ask       ${wait.nextAt ?? 'now'} (while "teamai supervise" or "teamai cloud run" runs; "teamai doctor" asks at once)`].join('\n');
+  }
   if (!store.collectorId) return `TeamAI Cloud: enrollment with ${store.origin} not finished. Run the same "teamai cloud link" line again to retry, or "teamai cloud unlink" to drop it.\n  device key     ${groupedFingerprint(deviceFingerprint(store))}`;
   const lines = [`TeamAI Cloud: linked as ${printable(store.machineName ?? '')} (${store.collectorId})`,
     `  server         ${store.origin}`,
@@ -611,6 +934,7 @@ export async function cloudStatus(): Promise<string> {
     `  waiting        ${store.events.length} event(s), ${store.results.length} command result(s)`,
     `  set aside      ${store.quarantined} event(s)${store.quarantined ? ' (the server would refuse them; kept here, counted in the reports)' : ''}`];
   if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
+  if (store.identity?.last) lines.push(`  identity       announced ${store.identity.last.at}  ${store.identity.last.outcome}${store.identity.last.status ? ` (HTTP ${store.identity.last.status})` : ''}`);
   if (store.staleSeqs) lines.push(`  warning        the server took ${store.staleSeqs} report(s) as old. If this keeps happening, the device key may be in use elsewhere.`);
   if (store.gone) lines.push(`  the server says this device is unlinked (since ${store.gone}). Run "teamai cloud unlink" to delete its key here.`);
   for (const e of store.running ?? []) lines.push(`  under way      ${printable(e.kind)} ${e.provider}${e.account ? ` ${e.account}` : ''} until ${e.expiresAt}${e.written ? ', waiting for the relay to take it' : ''}`);
@@ -628,6 +952,7 @@ export async function unlinkCloud(): Promise<string> {
     const store = await loadCloud();
     if (!store) return 'TeamAI Cloud: not linked; nothing to delete.';
     await removeCloud();
+    if (!store.collectorId && store.announce) return 'Dropped this PC\'s announcement and its key. The waiting row on the server is not used again; run the "teamai setup" line to announce with a new key.';
     if (!store.collectorId) return 'Dropped the unfinished enrollment and its key.';
     return `Deleted the enrollment and the device key of ${printable(store.machineName ?? store.collectorId)}. Reporting has stopped. The dashboard keeps the device until it is unlinked there${store.gone ? ' (the server already reported it unlinked)' : ''}.`;
   }, LOCK_WAIT_MS);
@@ -660,14 +985,28 @@ export function nextReportIn(summary: ReportSummary | null, failures: number, se
 // Every minute, and once more right after a state change. A failed or
 // unverified answer stretches the interval (5.2), up to 15 minutes; the
 // server's Retry-After is honoured; an unlinked device reports once a day.
-export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnlinked?: boolean; log?: (line: string) => void } = {}): Promise<void> {
+export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnlinked?: boolean; log?: (line: string) => void; readHost?: HostReader } = {}): Promise<void> {
   const log = options.log ?? ((line: string) => console.error(`[TeamAI] cloud: ${line}`));
   const stopped = (): boolean => options.signal?.aborted ?? false;
   const pause = async (ms: number): Promise<void> => { try { await sleep(ms, undefined, { signal: options.signal }); } catch { /* aborted */ } };
   let nextAt = 0; let failures = 0; let lastDigest: string | null = null; let lastSent = 0; let lastOutcome: string | null = null;
+  // The identification values are looked at once a day (announceIdentity keeps the day); the loop checks that every 10 minutes, the first a minute in.
+  let identityAt = Date.now() + PERIOD_MS;
   while (!stopped()) {
     let store: CloudStore | null = null;
     try { store = await loadCloud(); } catch (error) { log((error as Error).message); }
+    // Waiting for approval (teamai setup): ask when the stored time comes; nothing is reported until then.
+    if (store && !store.collectorId && store.announce) {
+      const due = Date.parse(store.announce.nextAt ?? '');
+      if (due > Date.now()) { await pause(Math.max(250, Math.min(TICK_MS, due - Date.now()))); continue; }
+      let polled: AnnouncePoll | null = null;
+      try { polled = await pollAnnounce({ signal: options.signal, readHost: options.readHost, onlyWhenDue: true }); } catch (error) { if (!stopped()) log(`announce not sent: ${(error as Error).message}`); await pause(PERIOD_MS); continue; }
+      const outcome = polled?.linked ? 'approved' : polled?.record.outcome;
+      if (outcome && outcome !== lastOutcome) log(`announce ${outcome}${polled?.record.status ? ` (HTTP ${polled.record.status})` : ''}`);
+      lastOutcome = outcome ?? lastOutcome;
+      if (polled?.linked) { log(`approved as ${polled.linked.machineName}; reporting starts`); nextAt = 0; failures = 0; }
+      continue;
+    }
     if (!store?.collectorId) { if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; } await pause(PERIOD_MS); continue; }
     const now = Date.now();
     let due = now >= nextAt;
@@ -683,6 +1022,13 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
       if (outcome === 'unlinked') { log('the server unlinked this device; its key was deleted'); if (!options.idleWhenUnlinked) return; nextAt = 0; continue; }
       const next = nextReportIn(summary, failures, lastSent);
       failures = next.failures; nextAt = lastSent + next.delayMs;
+    }
+    if (Date.now() >= identityAt && !stopped()) {
+      identityAt = Date.now() + 10 * PERIOD_MS;
+      try {
+        const sent = await announceIdentity({ signal: options.signal, readHost: options.readHost });
+        if (sent && typeof sent === 'object' && sent.outcome !== 'approved') log(`identity announce ${sent.outcome}${sent.status ? ` (HTTP ${sent.status})` : ''}`);
+      } catch { /* tried again in 10 minutes; reporting does not depend on it */ }
     }
     await pause(Math.max(250, Math.min(TICK_MS, nextAt - Date.now())));
   }

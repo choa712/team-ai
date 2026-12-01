@@ -159,7 +159,8 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
   let stopping = options.signal?.aborted ?? false; let child: ChildProcess | null = null; let backoffMs = initialBackoffMs;
   // TeamAI Cloud reporting rides on the supervisor, which is what launchd keeps
   // alive. It idles while the device is not linked, so linking later needs no
-  // restart; its failures are its own and never touch the relay.
+  // restart, and asks for approval while a PC announced with `teamai setup`
+  // waits; its failures are its own and never touch the relay.
   const cloud = new AbortController();
   const cloudLoop = runCloudLoop({ signal: cloud.signal, idleWhenUnlinked: true }).catch((error: Error) => console.error(`[TeamAI] cloud: stopped: ${error.message}`));
   const stop = (): void => { stopping = true; cloud.abort(); if (child) signalTerm(child); };

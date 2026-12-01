@@ -15,7 +15,8 @@ import { relayedCodexConfig } from './codex-config.js';
 import { launchCommand } from './launch.js';
 import { isRedactLevel } from './redact.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
-import { cloudStatus, linkCloud, reportCloud, runCloudLoop, unlinkCloud } from './cloud.js';
+import { cloudStatus, linkCloud, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
+import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
 import { ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
 import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
 import { recordedSupervisorPid, runSupervisor } from './supervisor.js';
@@ -38,6 +39,8 @@ async function main(): Promise<void> {
     case 'import': { const id = provider(positional(['--from'])[0]); const results = await importAuth(id, flag('--from')); if (hasFlag('--dry-run')) { console.log(`Would import ${results.length} ${id} account(s); source and TeamAI state unchanged`); break; } for (const result of results) { const account = await upsertAccount(id, result.label, result.credential, { personal: hasFlag('--private') }); console.log(`Imported ${id} account: ${account.label}${account.ownership === 'personal' ? ' (personal)' : ''}`); } break; }
     case 'ownership': await ownership(); break;
     case 'cloud': await cloud(args[0]); break;
+    case 'setup': await setup(); break;
+    case 'doctor': await doctor(); break;
     case 'accounts': await accounts(args[0] ? provider(args[0]) : undefined); break;
     case 'enable': await toggle(true); break;
     case 'disable': await toggle(false); break;
@@ -113,6 +116,29 @@ async function cloud(action?: string): Promise<void> {
     return;
   }
   throw new Error('Usage: teamai cloud link <enrollment string> --url <server> | push | status | unlink | run');
+}
+
+// `teamai setup --url <server> --server-key <fingerprint> --announce <value>`:
+// the install line an administrator shares (plan 13 T10). Install check first,
+// then the PC announces itself and asks for approval for up to 10 minutes.
+async function setup(): Promise<void> {
+  const url = flag('--url'); const serverKey = flag('--server-key'); const announce = flag('--announce');
+  if (!url || !serverKey || !announce || [url, serverKey, announce].some((value) => value.startsWith('--'))) throw new Error('사용법: teamai setup --url <서버 주소> --server-key <서버 키 지문> --announce <알림용 값>. 관리자가 알린 설치 한 줄을 그대로 붙여 넣습니다.');
+  const install = await checkInstall();
+  for (const line of install) console.log(formatDoctorLine(line));
+  if (install.some((line) => line.fatal)) { process.exitCode = 1; return; }
+  const controller = new AbortController(); const stop = (): void => controller.abort();
+  process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  try {
+    const result = await setupCloud({ url, serverKey, announce, log: (line) => console.log(line), signal: controller.signal });
+    if (!result.ok) process.exitCode = 1;
+  } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
+}
+
+async function doctor(): Promise<void> {
+  const lines = await runDoctor();
+  for (const line of lines) console.log(formatDoctorLine(line));
+  if (lines.some((line) => line.level === 'problem')) process.exitCode = 1;
 }
 
 async function priority(): Promise<void> { const id = provider(args[0]); const rankRaw = args.at(-1); const name = args.slice(1, -1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); if (!rankRaw || (rankRaw !== 'auto' && (!Number.isInteger(Number(rankRaw)) || Number(rankRaw) < 1))) throw new Error('Priority must be a positive integer or auto'); found.priority = rankRaw === 'auto' ? null : Number(rankRaw); await saveConfig(config); return found; }); console.log(`Priority ${account.priority ?? 'auto'}: ${account.label}`); }
@@ -296,6 +322,11 @@ Usage:
   teamai fable-only claude <account> on|off
   teamai ownership <provider> <account> personal|company
                                        What TeamAI Cloud is told about the account
+  teamai setup --url <server> --server-key <fingerprint> --announce <value>
+                                       Announce this PC to TeamAI Cloud and wait
+                                       for an administrator's approval
+  teamai doctor                        Check install, relay, logins and TeamAI
+                                       Cloud; one line per problem (Korean)
   teamai cloud link <enrollment string> --url <server>
   teamai cloud push|status|unlink|run  Report this device's accounts to TeamAI
                                        Cloud (no token is ever sent)

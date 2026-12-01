@@ -106,9 +106,17 @@ teamai priority <claude|codex> <account> <rank|auto>
 teamai fable-only claude <account> on|off   # Fable first; no other model while its Fable window has budget
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png; no TTY needed
 teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud is told; not a routing input
+teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX>   # announce this PC, wait up to 10 min for approval
+teamai doctor                             # install, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
 teamai cloud link <enrollment string> --url <https origin>   # enroll with TeamAI Cloud (http only for loopback)
 teamai cloud push|status|unlink|run       # one report / state / delete key here / report every minute
 ```
+
+`teamai setup` needs the install line an administrator shares from the TeamAI
+Cloud dashboard, and only an administrator can approve the PC; an agent can run
+it with the user's line but cannot complete the approval. It blocks for up to
+10 minutes in the foreground. To check state without waiting, use `teamai
+doctor` (it asks the server once) or `teamai cloud status`.
 
 `teamai cloud link` needs a one-time enrollment string an administrator issues
 on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
@@ -183,7 +191,9 @@ before speculating; a port conflict is the common cause.
 | `src/codex-app.ts` | Reversible Codex App config binding |
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
-| `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules |
+| `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
+| `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
+| `src/doctor.ts` | `teamai doctor`: install, relay, login and TeamAI Cloud checks, one Korean line each |
 | `src/signals.ts` | Typed account events the relay records for TeamAI Cloud (`GET /events`) |
 | `test/` | `node --test` suites |
 
