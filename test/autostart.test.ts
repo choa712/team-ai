@@ -9,9 +9,10 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { autostartOff, autostartOn, autostartPresent, autostartStatus, quoteArgument, setupAutostart, TASK_NAME, type AutostartOptions, type RunResult, type Runner } from '../src/autostart.js';
+import { autostartOff, autostartOn, autostartPresent, autostartStatus, quoteArgument, setupAutostart, TASK_LABEL, taskName, type AutostartOptions, type RunResult, type Runner } from '../src/autostart.js';
 
 const SID = 'S-1-5-21-1111111111-2222222222-3333333333-1001';
+const TASK = `TeamAI Supervise-${SID}`;
 const ROOT = 'C:\\Users\\홍 길동\\team ai & co';
 const NODE = 'C:\\Program Files\\nodejs\\node.exe';
 const SCHTASKS = 'C:\\Windows\\System32\\schtasks.exe';
@@ -19,12 +20,14 @@ const OK: RunResult = { code: 0, out: 'SUCCESS', err: '' };
 
 interface Call { file: string; args: string[]; bytes?: Buffer; path?: string }
 // A Task Scheduler of one machine: tasks by name, as schtasks answers for them.
-function scheduler(fail: { whoami?: number; create?: RunResult; run?: number; remove?: RunResult } = {}) {
-  const calls: Call[] = []; const tasks = new Map<string, string>();
+// `user` is the SID whoami answers with; `down` makes every query fail as a scheduler that cannot be asked does.
+function scheduler(fail: { whoami?: number; create?: RunResult; run?: number; remove?: RunResult; down?: boolean } = {}) {
+  const calls: Call[] = []; const tasks = new Map<string, string>(); const who = { user: SID };
   const run: Runner = async (file, args) => {
     const call: Call = { file, args: [...args] }; calls.push(call);
-    if (file === 'C:\\Windows\\System32\\whoami.exe') return { code: fail.whoami ?? 0, out: fail.whoami ? '' : `"desktop-1\\홍 길동","${SID}"\r\n`, err: '' };
+    if (file === 'C:\\Windows\\System32\\whoami.exe') return { code: fail.whoami ?? 0, out: fail.whoami ? '' : `"desktop-1\\홍 길동","${who.user}"\r\n`, err: '' };
     assert.equal(file, SCHTASKS);
+    if (args[0] === '/Query' && args.includes('/FO')) return fail.down ? { code: 1, out: '', err: 'ERROR: The Task Scheduler service is not available.' } : { code: 0, out: [...tasks.keys()].map((n) => `"\\${n}","N/A","Ready"`).join('\r\n'), err: '' };
     const name = args[args.indexOf('/TN') + 1]!;
     if (args[0] === '/Create') {
       call.path = args[args.indexOf('/XML') + 1]!; call.bytes = await readFile(call.path);
@@ -32,12 +35,12 @@ function scheduler(fail: { whoami?: number; create?: RunResult; run?: number; re
       assert.ok(args.includes('/F') || !tasks.has(name), 'a task that exists is replaced only with /F');
       tasks.set(name, decode(call.bytes)); return OK;
     }
-    if (args[0] === '/Query') return { code: tasks.has(name) ? 0 : 1, out: '', err: tasks.has(name) ? '' : 'ERROR: The system cannot find the file specified.' };
+    if (args[0] === '/Query') return { code: tasks.has(name) && !fail.down ? 0 : 1, out: '', err: tasks.has(name) ? '' : 'ERROR: The system cannot find the file specified.' };
     if (args[0] === '/Run') return { code: fail.run ?? (tasks.has(name) ? 0 : 1), out: '', err: '' };
     if (args[0] === '/Delete') { if (fail.remove) return fail.remove; tasks.delete(name); return OK; }
     throw new Error(`unexpected schtasks ${args.join(' ')}`);
   };
-  return { run, calls, tasks };
+  return { run, calls, tasks, who };
 }
 function decode(bytes: Buffer): string {
   assert.deepEqual([...bytes.subarray(0, 2)], [0xff, 0xfe], 'UTF-16 little endian with a byte order mark');
@@ -103,10 +106,10 @@ const EXPECTED_XML = [
 test('on: one per-user task at sign-in, limited rights, no password, no time limit, the install by absolute paths', async () => {
   const s = scheduler();
   const result = await autostartOn({ ...windows(s), start: false });
-  assert.deepEqual(result, { ok: true, lines: [`로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_NAME}" 를 등록했습니다. 다음 로그인 때 뜹니다.`] });
+  assert.deepEqual(result, { ok: true, lines: [`로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. 다음 로그인 때 뜹니다.`] });
   assert.deepEqual(s.calls.map((c) => [c.file, ...c.args]), [
     ['C:\\Windows\\System32\\whoami.exe', '/user', '/fo', 'csv', '/nh'],
-    [SCHTASKS, '/Create', '/TN', 'TeamAI Supervise', '/XML', s.calls[1]!.path!, '/F'],
+    [SCHTASKS, '/Create', '/TN', 'TeamAI Supervise-S-1-5-21-1111111111-2222222222-3333333333-1001', '/XML', s.calls[1]!.path!, '/F'],
   ]);
   assert.equal(decode(s.calls[1]!.bytes!), EXPECTED_XML);
   // The task file lived in a folder of its own for the one call.
@@ -133,17 +136,45 @@ test('on twice leaves one task, with the paths of the install that ran it last',
   await autostartOn({ ...windows(s, { root: 'D:\\새 폴더\\team-ai', execPath: 'D:\\node\\node.exe' }), start: false });
   assert.equal(s.tasks.size, 1);
   assert.equal(s.calls.filter((c) => c.args[0] === '/Create' && c.args.includes('/F')).length, 2);
-  assert.match(s.tasks.get(TASK_NAME)!, /<Arguments>--headless "D:\\node\\node\.exe" "D:\\새 폴더\\team-ai\\dist\\src\\cli\.js" supervise --keep-relay<\/Arguments>/);
+  assert.match(s.tasks.get(TASK)!, /<Arguments>--headless "D:\\node\\node\.exe" "D:\\새 폴더\\team-ai\\dist\\src\\cli\.js" supervise --keep-relay<\/Arguments>/);
+});
+
+test('two Windows users of one PC get a task each, named by their SID', async () => {
+  const s = scheduler();
+  await autostartOn({ ...windows(s), start: false });
+  const other = 'S-1-5-21-1111111111-2222222222-3333333333-1002';
+  s.who.user = other;
+  await autostartOn({ ...windows(s), start: false });
+  assert.deepEqual([...s.tasks.keys()].sort(), [TASK, taskName(other)]);
+  assert.match(s.tasks.get(taskName(other))!, new RegExp(`<UserId>${other}</UserId>`));
+  // The second user's off leaves the first one's task.
+  await autostartOff(windows(s));
+  assert.deepEqual([...s.tasks.keys()], [TASK]);
+});
+
+test('a data folder chosen in this window (TEAMAI_HOME, XDG_CONFIG_HOME) goes with the task; the default one is left to the task', async () => {
+  const args = async (env: NodeJS.ProcessEnv): Promise<string> => {
+    const s = scheduler(); await autostartOn({ ...windows(s, { env: { SystemRoot: 'C:\\Windows', ...env } }), start: false });
+    return /<Arguments>(.*)<\/Arguments>/.exec(s.tasks.get(TASK)!)![1]!;
+  };
+  const base = '--headless "C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\홍 길동\\team ai &amp; co\\dist\\src\\cli.js" supervise --keep-relay';
+  assert.equal(await args({}), base);
+  assert.equal(await args({ TEAMAI_HOME: 'D:\\팀 데이터\\teamai' }), `${base} --teamai-home "D:\\팀 데이터\\teamai"`);
+  assert.equal(await args({ XDG_CONFIG_HOME: 'E:\\cfg' }), `${base} --teamai-home "E:\\cfg\\teamai"`);
+  assert.equal(await args({ TEAMAI_HOME: 'D:\\t', XDG_CONFIG_HOME: 'E:\\cfg' }), `${base} --teamai-home "D:\\t"`, 'TEAMAI_HOME wins, as in storage.ts');
+  const s = scheduler();
+  await assert.rejects(autostartOn(windows(s, { env: { SystemRoot: 'C:\\Windows', TEAMAI_HOME: 'D:\\100%\\teamai' } })), /경로에 % 나 "/);
+  assert.deepEqual(s.calls, []);
 });
 
 test('on starts supervise now unless one runs; a running relay is left alone, since the task runs supervise --keep-relay', async () => {
   const runs = (s: ReturnType<typeof scheduler>): number => s.calls.filter((c) => c.args[0] === '/Run').length;
-  const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_NAME}" 를 등록했습니다`;
+  const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   // Nothing runs: the task is started and the supervisor it started is named.
   let s = scheduler(); let looks = 0;
   let result = await autostartOn(windows(s, { supervisorPid: async () => (++looks >= 3 ? 4242 : null) }));
   assert.deepEqual(result.lines, [`${registered}. 지금 띄웠습니다 (teamai supervise pid 4242).`]);
-  assert.deepEqual(s.calls.at(-1)!.args, ['/Run', '/TN', 'TeamAI Supervise']);
+  assert.deepEqual(s.calls.at(-1)!.args, ['/Run', '/TN', TASK]);
   // A supervisor already runs: no second one.
   s = scheduler();
   result = await autostartOn(windows(s, { supervisorPid: async () => 777 }));
@@ -182,28 +213,35 @@ test('failures: nothing is registered without the user\'s SID; a refused registr
 
 test('off: deletes the task; absent, it succeeds and deletes nothing', async () => {
   const s = scheduler();
-  assert.deepEqual(await autostartOff(windows(s)), { ok: true, lines: [`작업 스케줄러에 "${TASK_NAME}" 가 없습니다. 지울 것이 없습니다.`] });
+  assert.deepEqual(await autostartOff(windows(s)), { ok: true, lines: [`작업 스케줄러에 "${TASK_LABEL}" 가 없습니다. 지울 것이 없습니다.`] });
   assert.equal(s.calls.some((c) => c.args[0] === '/Delete'), false);
   await autostartOn({ ...windows(s), start: false });
-  assert.deepEqual(await autostartOff(windows(s)), { ok: true, lines: [`작업 스케줄러에서 "${TASK_NAME}" 를 지웠습니다. 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.`] });
-  assert.deepEqual(s.calls.at(-1)!.args, ['/Delete', '/TN', 'TeamAI Supervise', '/F']);
+  assert.deepEqual(await autostartOff(windows(s)), { ok: true, lines: [`작업 스케줄러에서 "${TASK_LABEL}" 를 지웠습니다. 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.`] });
+  assert.deepEqual(s.calls.at(-1)!.args, ['/Delete', '/TN', TASK, '/F']);
   assert.equal(s.tasks.size, 0);
   const refused = scheduler({ remove: { code: 1, out: '', err: 'ERROR: Access is denied.' } });
   await autostartOn({ ...windows(refused), start: false });
   await assert.rejects(autostartOff(windows(refused)), /지우지 못했습니다 \(schtasks 종료 코드 1: ERROR: Access is denied\.\)/);
+  // A scheduler that cannot be asked is not "nothing to delete".
+  const down = scheduler({ down: true });
+  await assert.rejects(autostartOff(windows(down)), /작업 스케줄러에 "TeamAI Supervise" 가 있는지 묻지 못했습니다 \(schtasks 종료 코드 1: ERROR: The Task Scheduler service is not available\.\)/);
+  assert.equal(down.calls.some((c) => c.args[0] === '/Delete'), false);
 });
 
 test('status and doctor\'s question: whether the task exists, asked with schtasks /Query', async () => {
   const s = scheduler();
-  assert.deepEqual(await autostartStatus(windows(s)), { ok: true, lines: [`작업 스케줄러에 "${TASK_NAME}" 가 없습니다. 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: teamai autostart on`, 'teamai supervise 는 지금 돌고 있지 않습니다.'] });
+  assert.deepEqual(await autostartStatus(windows(s)), { ok: true, lines: [`작업 스케줄러에 "${TASK}" 가 없습니다. 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: teamai autostart on`, 'teamai supervise 는 지금 돌고 있지 않습니다.'] });
   assert.equal(await autostartPresent(windows(s)), false);
   await autostartOn({ ...windows(s), start: false });
-  assert.deepEqual(await autostartStatus(windows(s, { supervisorPid: async () => 4242 })), { ok: true, lines: [`작업 스케줄러에 "${TASK_NAME}" 가 있습니다. 로그인할 때 teamai supervise 를 띄웁니다.`, 'teamai supervise 가 돌고 있습니다 (pid 4242).'] });
+  assert.deepEqual(await autostartStatus(windows(s, { supervisorPid: async () => 4242 })), { ok: true, lines: [`작업 스케줄러에 "${TASK}" 가 있습니다. 로그인할 때 teamai supervise 를 띄웁니다.`, 'teamai supervise 가 돌고 있습니다 (pid 4242).'] });
   assert.equal(await autostartPresent(windows(s)), true);
-  assert.deepEqual(s.calls.filter((c) => c.args[0] === '/Query').at(-1)!.args, ['/Query', '/TN', 'TeamAI Supervise']);
-  // Off Windows, or with no schtasks to ask, doctor has nothing to say.
+  assert.deepEqual(s.calls.filter((c) => c.args[0] === '/Query').at(-1)!.args, ['/Query', '/TN', TASK]);
+  // Off Windows, with no schtasks to ask, or with a scheduler that cannot be asked, doctor has nothing to say.
   assert.equal(await autostartPresent({ ...windows(s), platform: 'darwin' }), null);
   assert.equal(await autostartPresent({ ...windows(s), run: () => Promise.reject(new Error('spawn ENOENT')) }), null);
+  const down = scheduler({ down: true });
+  assert.equal(await autostartPresent(windows(down)), null);
+  await assert.rejects(autostartStatus(windows(down)), /있는지 묻지 못했습니다/);
 });
 
 test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one line with the command to run', async () => {
@@ -212,7 +250,7 @@ test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one
   assert.equal(setupAutostart('win32', true), undefined);
   const s = scheduler();
   const hook = setupAutostart('win32', false, windows(s, { supervisorPid: async () => 4242 }))!;
-  assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_NAME}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있어 새로 띄우지 않았습니다.`);
+  assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있어 새로 띄우지 않았습니다.`);
   const failing = setupAutostart('win32', false, windows(scheduler({ create: { code: 1, out: '', err: 'ERROR: Access is denied.' } })))!;
   assert.equal(await failing(), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다 (schtasks 종료 코드 1: ERROR: Access is denied.)). 고칠 명령: teamai autostart on');
 });

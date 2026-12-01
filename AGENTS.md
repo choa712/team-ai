@@ -34,7 +34,7 @@ scripts\install.cmd -RemoveTeamClaude
 
 On Windows, run `teamai autostart off` before `scripts\install.cmd -Uninstall`:
 the uninstall removes the commands, not the Task Scheduler task `TeamAI
-Supervise` that `teamai setup` (or `teamai autostart on`) registered.
+Supervise-<SID>` that `teamai setup` (or `teamai autostart on`) registered.
 
 `--with-shell` writes to `~/.zshrc`. It backs the file up first and rewrites a
 marked block in place, but it is still a change to the user's shell config: do
@@ -138,7 +138,7 @@ teamai fable-only claude <account> on|off   # Fable first; no other model while 
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png; no TTY needed
 teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud is told; not a routing input
 teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX> [--no-autostart]   # announce this PC, wait up to 10 min for approval
-teamai autostart on [--no-start]|off|status   # Windows: Task Scheduler task "TeamAI Supervise" runs supervise at sign-in; macOS/Linux: status only, on/off print steps
+teamai autostart on [--no-start]|off|status   # Windows: Task Scheduler task "TeamAI Supervise-<SID>" runs supervise at sign-in; macOS/Linux: status only, on/off print steps
 teamai doctor                             # install, updates, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
 teamai update [--check]                   # see "Update"
 teamai --version                          # <package version>+<commit>[.dirty]
@@ -159,9 +159,10 @@ user: `supervise` takes over a relay that already runs, which cuts its sessions
 
 On Windows, once the PC is linked (also when it already was), `setup` runs
 `teamai autostart on` itself: it registers the per-user Task Scheduler task
-`TeamAI Supervise` (at the user's sign-in, limited rights, no stored password,
-no time limit, `conhost.exe --headless <node.exe> <checkout>\dist\src\cli.js
-supervise --keep-relay`) and starts it now unless a supervisor runs. That cuts
+`TeamAI Supervise-<SID>`, one per Windows user (at the user's sign-in, limited
+rights, no stored password, no time limit, `conhost.exe --headless <node.exe>
+<checkout>\dist\src\cli.js supervise --keep-relay`, plus `--teamai-home
+<dir>` when `TEAMAI_HOME` or `XDG_CONFIG_HOME` is set in that window) and starts it now unless a supervisor runs. That cuts
 no session: `--keep-relay` never stops a relay it did not start; while one
 runs it only reports, and it supervises its own once that relay stops. It
 prints one line and a failure does not fail `setup`. Pass `--no-autostart` when the user does not want it. Do not
@@ -176,6 +177,7 @@ needs no new task, since it moves the checkout in place.
 | --- | --- | --- |
 | `지금 띄우라고 했지만 15초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다` | The task started but supervise did not name itself in time, or exited (another supervisor, a broken path) | Run `teamai autostart status` and `teamai doctor`; if the paths moved, `teamai autostart on` again. |
 | `작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다` | Policy forbids the user's own tasks, or Task Scheduler is off | Hand the line to the user; an administrator may need to allow it. Do not register it as another user or elevated. |
+| `작업 스케줄러에 "TeamAI Supervise" 가 있는지 묻지 못했습니다` | schtasks could not list tasks (service stopped, policy) | Hand the line to the user; `off` deleted nothing. |
 | `경로에 % 나 " 가 있어 로그인 작업에 넣지 않았습니다` | The checkout or node.exe path holds `%` (the scheduler expands it) or `"` | Install into a folder without those characters, then `teamai autostart on`. |
 
 `teamai cloud link` needs a one-time enrollment string an administrator issues

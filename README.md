@@ -242,7 +242,8 @@ teamai autostart status       # whether the task exists and supervise runs
 teamai autostart off          # delete the task
 ```
 
-`on` registers a Task Scheduler task named `TeamAI Supervise` that runs
+`on` registers a Task Scheduler task named `TeamAI Supervise-<your SID>` (one
+per Windows user, so two people sharing a PC each get their own) that runs
 `teamai supervise` when you sign in, so the relay is up and TeamAI Cloud
 reports go on after the terminal is closed. `teamai setup` runs it on Windows
 once the PC is linked (`--no-autostart` skips that); when it fails there,
@@ -259,7 +260,9 @@ one that ran `on`. That is what the `teamai` command runs in the end, without `c
 without a PATH lookup at sign-in; `conhost --headless` keeps the console window
 out of sight. Nothing is downloaded at sign-in. Run `on` again after installing
 in another folder or moving Node: it replaces the task, so there is still one,
-with the new paths. A path with `%` or `"` in it is refused.
+with the new paths. A `TEAMAI_HOME` or `XDG_CONFIG_HOME` set in the window
+that runs `on` would not reach the task, so the data folder it names goes with
+it (`--teamai-home`). A path with `%` or `"` in it is refused.
 
 `on` also starts the task at once, unless a supervisor already runs. That cuts
 nothing: plain `teamai supervise` takes over a relay that already runs (and

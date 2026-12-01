@@ -1,8 +1,8 @@
 // `teamai autostart on|off|status` (choa, 2026-12-01). TeamAI Cloud reports go
 // only while `teamai supervise` (or `teamai cloud run`) runs, and on Windows
 // nothing kept it running once the terminal was closed. `on` registers a Task
-// Scheduler task, "TeamAI Supervise", that starts it when this user signs in:
-// this user only, limited rights, no stored password (so it runs only while the
+// Scheduler task, "TeamAI Supervise-<SID>", that starts it when this user signs
+// in: this user only, limited rights, no stored password (so it runs only while the
 // user is signed in, in their session), no time limit, started on battery too,
 // restarted when it fails, never a second copy. `teamai setup` runs it once the
 // PC is linked. It runs `supervise --keep-relay`, which leaves a relay the user
@@ -13,10 +13,12 @@
 // (install.ps1) run in the end, without cmd.exe, which would parse the paths
 // again and show a window, and without a PATH lookup at sign-in. conhost.exe
 // --headless keeps the console out of sight. Nothing is downloaded at sign-in.
-// The task name and the command are fixed strings around two paths, quoted for
-// the command line, escaped for the XML, and refused when they hold % (the
-// scheduler expands it) or ". Every schtasks run is a program and an argument
-// list, never a shell line.
+// A TEAMAI_HOME or XDG_CONFIG_HOME set in this window only would not reach a
+// task, so the data folder they name is passed on (--teamai-home). The task
+// name and the command are fixed strings around the user's SID and those paths,
+// quoted for the command line, escaped for the XML, and refused when they hold
+// % (the scheduler expands it) or ". Every schtasks run is a program and an
+// argument list, never a shell line.
 //
 // macOS and Linux get nothing new: status says what exists (the LaunchAgent
 // com.teamai.proxy the README describes), on and off print the README's steps.
@@ -29,7 +31,9 @@ import { ownsServerPid, recordedServerPid } from './runtime.js';
 import { recordedSupervisorPid } from './supervisor.js';
 import { installRoot } from './update.js';
 
-export const TASK_NAME = 'TeamAI Supervise';
+export const TASK_LABEL = 'TeamAI Supervise';
+// One task per Windows user, named as OneDrive names its own: the SID keeps two users of one PC apart and is plain ASCII.
+export const taskName = (sid: string): string => `${TASK_LABEL}-${sid}`;
 const LABEL = 'com.teamai.proxy';
 const FIX = 'teamai autostart on';
 
@@ -83,9 +87,9 @@ export function quoteArgument(value: string): string {
 
 const xml = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-export interface TaskTarget { sid: string; conhost: string; node: string; cli: string }
+export interface TaskTarget { sid: string; conhost: string; node: string; cli: string; home?: string }
 // --keep-relay: a relay the user started (tai, a launcher) is never taken over, so no open session is cut (supervisor.ts).
-export const taskArguments = (target: TaskTarget): string => ['--headless', quoteArgument(target.node), quoteArgument(target.cli), 'supervise', '--keep-relay'].join(' ');
+export const taskArguments = (target: TaskTarget): string => ['--headless', quoteArgument(target.node), quoteArgument(target.cli), 'supervise', '--keep-relay', ...(target.home ? ['--teamai-home', quoteArgument(target.home)] : [])].join(' ');
 
 // The task as Task Scheduler's XML. Settings left out take the scheduler's
 // defaults, so the ones that matter are written: no 72-hour limit (PT0S), runs
@@ -168,21 +172,29 @@ async function windowsTarget(options: AutostartOptions, env: NodeJS.ProcessEnv, 
   const root = options.root === undefined ? await installRoot() : options.root;
   if (!root) throw new Error('이 teamai 는 설치 폴더의 빌드(dist\\src)에서 실행되지 않아 로그인 작업에 넣을 경로가 없습니다. scripts\\install.cmd 로 설치한 teamai 로 실행합니다');
   const node = options.execPath ?? process.execPath; const cli = win32.join(root, 'dist', 'src', 'cli.js');
+  // The data folder as storage.ts dataDir() finds it, passed on only when this window chose it.
+  const home = env.TEAMAI_HOME ? win32.resolve(env.TEAMAI_HOME) : env.XDG_CONFIG_HOME ? win32.resolve(env.XDG_CONFIG_HOME, 'teamai') : undefined;
   // Refused before anything is asked or registered.
-  quoteArgument(node); quoteArgument(cli);
-  return { sid: await userSid(run, env), conhost: system32(env, 'conhost.exe'), node, cli };
+  quoteArgument(node); quoteArgument(cli); if (home) quoteArgument(home);
+  return { sid: await userSid(run, env), conhost: system32(env, 'conhost.exe'), node, cli, ...(home ? { home } : {}) };
 }
 
-// Whether the task exists. schtasks /Query answers 0 for a task it has and 1 for one it has not.
-export async function taskExists(options: AutostartOptions = {}): Promise<boolean> {
-  const env = options.env ?? process.env;
-  return (await (options.run ?? runProgram)(system32(env, 'schtasks.exe'), ['/Query', '/TN', TASK_NAME])).code === 0;
+// Whether this user's task exists. /Query /TN answers 1 both for a task that is
+// not there and for a scheduler that cannot be asked; the full list, which only
+// fails in the second case, tells them apart. Anything else throws.
+async function taskPresent(run: Runner, env: NodeJS.ProcessEnv, name: string): Promise<boolean> {
+  const schtasks = system32(env, 'schtasks.exe');
+  if ((await run(schtasks, ['/Query', '/TN', name])).code === 0) return true;
+  const listed = await run(schtasks, ['/Query', '/FO', 'CSV', '/NH']);
+  if (listed.code === 0 && !listed.out.includes(name)) return false;
+  throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 가 있는지 묻지 못했습니다 (schtasks 종료 코드 ${listed.code}${detail(listed)})`);
 }
 
-// For doctor: whether the task exists; null off Windows, or when schtasks cannot be asked.
+// For doctor: whether this user's task exists; null off Windows, or when it cannot be told.
 export async function autostartPresent(options: AutostartOptions = {}): Promise<boolean | null> {
   if ((options.platform ?? process.platform) !== 'win32') return null;
-  try { return await taskExists(options); } catch { return null; }
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  try { return await taskPresent(run, env, taskName(await userSid(run, env))); } catch { return null; }
 }
 
 // A relay running now (started by tai or a launcher), only to say it is left alone.
@@ -193,13 +205,13 @@ const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가
 // Starts the task now unless a supervisor already runs. Starting cuts nothing:
 // the task runs `supervise --keep-relay`, which never stops a relay it did not
 // start, whatever starts one meanwhile (supervisor.ts); it reports while that relay runs.
-async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string): Promise<string> {
+async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<string> {
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;
   const running = await supervisor();
   if (running) return `${registered}. teamai supervise(pid ${running})가 이미 돌고 있어 새로 띄우지 않았습니다.`;
   const relay = await (options.relayPid ?? runningRelay)();
   const kept = relay ? ` 이미 도는 중계(pid ${relay})는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.` : '';
-  const started = await run(schtasks, ['/Run', '/TN', TASK_NAME]);
+  const started = await run(schtasks, ['/Run', '/TN', name]);
   if (started.code !== 0) return `${registered}. 지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`;
   const waitMs = options.waitMs ?? 15_000; const pause = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // Both the pauses and the clock count: on Windows a look can itself take a second (supervisor.ts reads the start time through PowerShell).
@@ -227,8 +239,9 @@ export async function autostartStatus(options: AutostartOptions = {}): Promise<A
   const platform = options.platform ?? process.platform; const run = options.run ?? runProgram;
   const supervisor = await (options.supervisorPid ?? recordedSupervisorPid)();
   if (platform === 'win32') {
-    const present = await taskExists(options);
-    return { ok: true, lines: [present ? `작업 스케줄러에 "${TASK_NAME}" 가 있습니다. 로그인할 때 teamai supervise 를 띄웁니다.` : `작업 스케줄러에 "${TASK_NAME}" 가 없습니다. 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: ${FIX}`, runningLine(supervisor)] };
+    const env = options.env ?? process.env; const name = taskName(await userSid(run, env));
+    const present = await taskPresent(run, env, name);
+    return { ok: true, lines: [present ? `작업 스케줄러에 "${name}" 가 있습니다. 로그인할 때 teamai supervise 를 띄웁니다.` : `작업 스케줄러에 "${name}" 가 없습니다. 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: ${FIX}`, runningLine(supervisor)] };
   }
   if (platform === 'darwin') {
     const agent = await launchAgent(options, run);
@@ -247,13 +260,13 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   }
   if (platform !== 'win32') return { ok: false, lines: [`${OTHER_OS}.`] };
   const env = options.env ?? process.env; const schtasks = system32(env, 'schtasks.exe');
-  const target = await windowsTarget(options, env, run);
-  // /F replaces a task of the same name: running `on` again leaves one task, with this install's paths.
-  const created = await withTaskFile(taskXml(target), (file) => run(schtasks, ['/Create', '/TN', TASK_NAME, '/XML', file, '/F']));
-  if (created.code !== 0) throw new Error(`작업 스케줄러에 "${TASK_NAME}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
-  const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_NAME}" 를 등록했습니다`;
+  const target = await windowsTarget(options, env, run); const name = taskName(target.sid);
+  // /F replaces this user's task: running `on` again leaves one task, with this install's paths.
+  const created = await withTaskFile(taskXml(target), (file) => run(schtasks, ['/Create', '/TN', name, '/XML', file, '/F']));
+  if (created.code !== 0) throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
+  const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
-  return { ok: true, lines: [await startNow(registered, options, run, schtasks)] };
+  return { ok: true, lines: [await startNow(registered, options, run, schtasks, name)] };
 }
 
 export async function autostartOff(options: AutostartOptions = {}): Promise<AutostartResult> {
@@ -264,11 +277,12 @@ export async function autostartOff(options: AutostartOptions = {}): Promise<Auto
     return { ok: false, lines: [`teamai autostart 는 Windows 에서만 로그인 작업을 지웁니다. macOS 에서는 launchctl bootout gui/$(id -u)/${LABEL} 뒤에 "${agent.plist}" 를 지웁니다.`] };
   }
   if (platform !== 'win32') return { ok: true, lines: ['teamai 가 만든 로그인 항목이 없습니다. 지울 것이 없습니다.'] };
-  if (!await taskExists(options)) return { ok: true, lines: [`작업 스케줄러에 "${TASK_NAME}" 가 없습니다. 지울 것이 없습니다.`] };
-  const env = options.env ?? process.env;
-  const removed = await run(system32(env, 'schtasks.exe'), ['/Delete', '/TN', TASK_NAME, '/F']);
-  if (removed.code !== 0) throw new Error(`작업 스케줄러에서 "${TASK_NAME}" 를 지우지 못했습니다 (schtasks 종료 코드 ${removed.code}${detail(removed)})`);
-  return { ok: true, lines: [`작업 스케줄러에서 "${TASK_NAME}" 를 지웠습니다. 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.`] };
+  const env = options.env ?? process.env; const name = taskName(await userSid(run, env));
+  // A scheduler that cannot be asked throws here rather than reading as "nothing to delete".
+  if (!await taskPresent(run, env, name)) return { ok: true, lines: [`작업 스케줄러에 "${TASK_LABEL}" 가 없습니다. 지울 것이 없습니다.`] };
+  const removed = await run(system32(env, 'schtasks.exe'), ['/Delete', '/TN', name, '/F']);
+  if (removed.code !== 0) throw new Error(`작업 스케줄러에서 "${TASK_LABEL}" 를 지우지 못했습니다 (schtasks 종료 코드 ${removed.code}${detail(removed)})`);
+  return { ok: true, lines: [`작업 스케줄러에서 "${TASK_LABEL}" 를 지웠습니다. 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.`] };
 }
 
 // What `teamai setup` runs on Windows once the PC is linked (--no-autostart

@@ -53,7 +53,12 @@ async function main(): Promise<void> {
     case 'priority': await priority(); break;
     case 'fable-only': await fableOnly(); break;
     case 'server': await runServer(); break;
-    case 'supervise': await runSupervisor(fileURLToPath(import.meta.url), { keepRelay: hasFlag('--keep-relay') }); break;
+    case 'supervise': {
+      // --teamai-home: the data folder Windows' sign-in task names, as TEAMAI_HOME would; the server it starts inherits it.
+      const home = flag('--teamai-home'); if (hasFlag('--teamai-home') && (!home || home.startsWith('--'))) throw new Error('Usage: teamai supervise [--keep-relay] [--teamai-home DIR]');
+      if (home) process.env.TEAMAI_HOME = home;
+      await runSupervisor(fileURLToPath(import.meta.url), { keepRelay: hasFlag('--keep-relay') }); break;
+    }
     case 'codex-app': await codexApp(args[0]); break;
     case 'start': await ensureServer(); await runTui(); break;
     case 'status': await status(); break;
@@ -350,9 +355,12 @@ Usage:
   teamai import <claude|codex|grok> [--from PATH] [--dry-run] [--private]
   teamai accounts [claude|codex|grok]
   teamai start|restart|status|stop|supervise
-  teamai supervise --keep-relay        Leave a relay it did not start running
+  teamai supervise --keep-relay [--teamai-home DIR]
+                                       Leave a relay it did not start running
                                        (reporting meanwhile) instead of taking
-                                       it over; supervise once that one stops
+                                       it over; supervise once that one stops.
+                                       --teamai-home: the data folder, as
+                                       TEAMAI_HOME
   teamai codex-app bind|unbind|status
   teamai usage [--json] [--redact partial|full|none]
                                        Quota per account and window, live from
