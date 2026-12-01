@@ -168,8 +168,9 @@ runs it only reports, and it supervises its own once that relay stops. It
 prints one line and a failure does not fail `setup`. Pass `--no-autostart` when the user does not want it. Do not
 run `teamai autostart on` or `off` unprompted otherwise: it adds or removes
 something that starts at every sign-in. `teamai autostart status` is read-only.
-`teamai doctor` reports a linked Windows PC without the task as a problem
-(`teamai autostart on`); it only asks (`schtasks /Query`). `teamai cloud
+`teamai doctor` reports a linked Windows PC without the task, or with it
+switched off in Task Scheduler, as a problem (`teamai autostart on`); it only
+asks (`schtasks /Query`). A `setup` stopped with Ctrl-C registers nothing. `teamai cloud
 unlink` leaves the task, since supervise also runs the relay; `teamai update`
 needs no new task, since it moves the checkout in place.
 

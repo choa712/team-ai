@@ -404,7 +404,8 @@ export interface SetupOptions {
   // The process that goes on reporting (supervisor.ts reportingPid), asked once the PC is linked.
   reporting?: () => Promise<number | null>;
   // Windows: registers the sign-in task and starts supervise (autostart.ts setupAutostart), once linked; the line it returns is printed.
-  autostart?: () => Promise<string>;
+  // Not run once setup was stopped; the signal goes with it.
+  autostart?: (signal?: AbortSignal) => Promise<string>;
 }
 export type SetupOutcome = AnnounceOutcome | 'already-linked' | 'linked-elsewhere' | 'server-key-mismatch' | 'waiting' | 'stopped' | 'lost';
 
@@ -436,7 +437,7 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
       const sent = await reportCloud({ signal: options.signal });
       log(sent.outcome === 'sent' ? `${what}를 보냈습니다 (계정 ${sent.accounts}개).` : `${what}를 보내지 못했습니다 (${sent.outcome}${sent.status ? `, HTTP ${sent.status}` : ''}). teamai cloud push 로 다시 보냅니다.`);
     } catch (error) { log(`${what}를 보내지 못했습니다 (${(error as Error).message}). teamai cloud push 로 다시 보냅니다.`); }
-    if (options.autostart) log(await options.autostart());
+    if (options.autostart && !options.signal?.aborted) log(await options.autostart(options.signal));
     const pid = options.reporting ? await options.reporting() : undefined;
     if (pid === undefined) log('앞으로의 보고는 teamai supervise 나 teamai cloud run 이 1분마다 보냅니다.');
     else if (pid) log(`보고를 보내는 프로세스(pid ${pid})가 돌고 있어 앞으로 1분마다 보고합니다.`);

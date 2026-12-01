@@ -35,7 +35,8 @@ function scheduler(fail: { whoami?: number; create?: RunResult; run?: number; re
       assert.ok(args.includes('/F') || !tasks.has(name), 'a task that exists is replaced only with /F');
       tasks.set(name, decode(call.bytes)); return OK;
     }
-    if (args[0] === '/Query') return { code: tasks.has(name) && !fail.down ? 0 : 1, out: '', err: tasks.has(name) ? '' : 'ERROR: The system cannot find the file specified.' };
+    // /XML answers with the definition, as schtasks prints it.
+    if (args[0] === '/Query') return tasks.has(name) && !fail.down ? { code: 0, out: tasks.get(name)!, err: '' } : { code: 1, out: '', err: 'ERROR: The system cannot find the file specified.' };
     if (args[0] === '/Run') return { code: fail.run ?? (tasks.has(name) ? 0 : 1), out: '', err: '' };
     if (args[0] === '/Delete') { if (fail.remove) return fail.remove; tasks.delete(name); return OK; }
     throw new Error(`unexpected schtasks ${args.join(' ')}`);
@@ -235,7 +236,17 @@ test('status and doctor\'s question: whether the task exists, asked with schtask
   await autostartOn({ ...windows(s), start: false });
   assert.deepEqual(await autostartStatus(windows(s, { supervisorPid: async () => 4242 })), { ok: true, lines: [`작업 스케줄러에 "${TASK}" 가 있습니다. 로그인할 때 teamai supervise 를 띄웁니다.`, 'teamai supervise 가 돌고 있습니다 (pid 4242).'] });
   assert.equal(await autostartPresent(windows(s)), true);
-  assert.deepEqual(s.calls.filter((c) => c.args[0] === '/Query').at(-1)!.args, ['/Query', '/TN', TASK]);
+  assert.deepEqual(s.calls.filter((c) => c.args[0] === '/Query').at(-1)!.args, ['/Query', '/TN', TASK, '/XML']);
+  // Switched off in Task Scheduler (the task, or its sign-in trigger): it is there but starts nothing, and doctor says so.
+  // schtasks may print the XML as UTF-16, which reads back with a NUL after every ASCII character.
+  for (const off of [s.tasks.get(TASK)!.replace('<Enabled>true</Enabled>\r\n    <Hidden>', '<Enabled>false</Enabled>\r\n    <Hidden>'), s.tasks.get(TASK)!.replace('<Enabled>true</Enabled>\r\n      <UserId>', '<Enabled>false</Enabled>\r\n      <UserId>')]) {
+    assert.notEqual(off, s.tasks.get(TASK));
+    for (const printed of [off, [...off].map((c) => `${c}\0`).join('')]) {
+      const shown = scheduler(); shown.tasks.set(TASK, printed);
+      assert.equal(await autostartPresent(windows(shown)), false);
+      assert.equal((await autostartStatus(windows(shown))).lines[0], `작업 스케줄러에 "${TASK}" 가 있지만 꺼져 있습니다. 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: teamai autostart on`);
+    }
+  }
   // Off Windows, with no schtasks to ask, or with a scheduler that cannot be asked, doctor has nothing to say.
   assert.equal(await autostartPresent({ ...windows(s), platform: 'darwin' }), null);
   assert.equal(await autostartPresent({ ...windows(s), run: () => Promise.reject(new Error('spawn ENOENT')) }), null);
@@ -251,6 +262,10 @@ test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one
   const s = scheduler();
   const hook = setupAutostart('win32', false, windows(s, { supervisorPid: async () => 4242 }))!;
   assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있어 새로 띄우지 않았습니다.`);
+  // setup was stopped (Ctrl-C): nothing is registered or started.
+  const stopped = scheduler(); const controller = new AbortController(); controller.abort();
+  assert.equal(await setupAutostart('win32', false, windows(stopped))!(controller.signal), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (멈추라고 해서 등록하지 않았습니다). 고칠 명령: teamai autostart on');
+  assert.equal(stopped.calls.some((c) => c.args[0] === '/Create' || c.args[0] === '/Run'), false);
   const failing = setupAutostart('win32', false, windows(scheduler({ create: { code: 1, out: '', err: 'ERROR: Access is denied.' } })))!;
   assert.equal(await failing(), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다 (schtasks 종료 코드 1: ERROR: Access is denied.)). 고칠 명령: teamai autostart on');
 });

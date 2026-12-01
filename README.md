@@ -612,8 +612,8 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   that need a re-login, masked as captures mask them), and TeamAI Cloud. A
   linked PC with nothing reporting (no `teamai supervise` or `teamai cloud
   run`) is a problem, with the command that reports; on Windows, so is a
-  linked PC without the sign-in task (`teamai autostart on`), which doctor only
-  asks about (`schtasks /Query`). A waiting PC asks the server at once and gets one of
+  linked PC without the sign-in task or with it switched off in Task Scheduler
+  (`teamai autostart on`), which doctor only asks about (`schtasks /Query`). A waiting PC asks the server at once and gets one of
   the plan's results: waiting, rejected, full, source limit, busy, refused,
   unlinked. For a refusal (401) it first compares the server's `Date` header with
   this computer's clock. A linked PC announces its identification values, and

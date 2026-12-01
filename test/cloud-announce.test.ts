@@ -606,8 +606,13 @@ test('setup on Windows: once linked, the sign-in task line comes after the repor
     const again = setupWith(w, { autostart: async () => 'AUTOSTART LINE', reporting: async () => 4242 });
     assert.deepEqual(await again.run(), { ok: true, outcome: 'already-linked' });
     assert.deepEqual(again.lines.slice(-2), ['AUTOSTART LINE', '보고를 보내는 프로세스(pid 4242)가 돌고 있어 앞으로 1분마다 보고합니다.']);
+    // Stopped (Ctrl-C) right after the report: nothing is registered.
+    let asked = 0; const controller = new AbortController(); const stoppedLines: string[] = [];
+    const stopped = setupWith(w, { signal: controller.signal, log: (line) => { stoppedLines.push(line); if (line.startsWith('보고를 보냈습니다')) controller.abort(); }, autostart: async () => { asked++; return 'AUTOSTART LINE'; }, reporting: async () => null });
+    assert.equal((await stopped.run()).outcome, 'already-linked');
+    assert.ok(stoppedLines.includes('보고를 보냈습니다 (계정 2개).'), stoppedLines.join('\n'));
+    assert.equal(asked, 0);
     // A setup that ends without the link (another install line's server key) registers nothing.
-    let asked = 0;
     const mismatch = setupWith(w, { serverKey: 'f'.repeat(20), autostart: async () => { asked++; return 'AUTOSTART LINE'; } });
     assert.equal((await mismatch.run()).outcome, 'server-key-mismatch');
     assert.equal(asked, 0);
