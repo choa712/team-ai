@@ -17,6 +17,7 @@ import { basename, delimiter, dirname, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DoctorLine } from './doctor.js';
 import { findOnPath } from './launch.js';
+import { withFileLock } from './process-identity.js';
 import { formatVersion, readBuildInfo, shortCommit, type BuildInfo } from './version.js';
 
 export const REPO = 'choa712/team-ai';
@@ -228,9 +229,21 @@ export interface UpdateResult { outcome: UpdateOutcome; from: string; to: string
 export interface UpdateOptions { root: string; log?: (line: string) => void; env?: NodeJS.ProcessEnv; install?: (root: string, env: NodeJS.ProcessEnv) => Promise<InstallResult> }
 
 export async function runUpdate(options: UpdateOptions): Promise<UpdateResult> {
-  const { root } = options; const env = cleanEnv(options.env ?? process.env); const log = options.log ?? ((line: string) => console.log(line));
+  const { root } = options; const env = cleanEnv(options.env ?? process.env);
   const why = await notCheckout(root, env);
   if (why) throw new Error(`${why}. ${REPO_URL} 를 git clone 으로 받아 그 폴더에서 설치해야 teamai update 를 쓸 수 있습니다`);
+  // One update of a checkout at a time, from its checks to the end of the
+  // install: a second one's npm ci would take node_modules from under the
+  // first one's build. The lock sits in the git directory, out of the tree.
+  const gitDir = (await git(root, ['rev-parse', '--absolute-git-dir'], env)).out.trim();
+  if (!gitDir) throw new Error(`설치 폴더 ${root} 의 git 디렉터리를 찾지 못했습니다`);
+  let entered = false;
+  try { return await withFileLock(join(gitDir, 'teamai-update.lock'), () => { entered = true; return updateLocked(root, env, options); }, 1_000); }
+  catch (error) { if (!entered) throw new Error(`다른 teamai update 가 이 설치를 갱신하는 중입니다. 그것이 끝난 뒤 다시 실행합니다 (${firstLine((error as Error).message)})`); throw error; }
+}
+
+async function updateLocked(root: string, env: NodeJS.ProcessEnv, options: UpdateOptions): Promise<UpdateResult> {
+  const log = options.log ?? ((line: string) => console.log(line));
   const { remote, names } = await ourRemote(root, env);
   if (!remote) throw new Error(`${noRemoteText(names)}. 다른 원격에서는 받지 않으므로 아무것도 바꾸지 않았습니다. 추가하는 명령: ${addRemoteCommand(root, names)}`);
   // Everything that can refuse does so before anything is fetched or moved.

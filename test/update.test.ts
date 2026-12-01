@@ -154,6 +154,21 @@ test('a url rewrite that sends the choa712 URL to another repository is not take
   assert.equal(await snapshot(f.root), before); assert.equal(calls.length, 0);
 });
 
+test('one update of a checkout at a time: a second one while the first installs is refused and changes nothing', async () => {
+  const f = await fixture(); const calls: string[] = []; const next = await f.publish('two');
+  let installing = false; let finish!: () => void; const slow = new Promise<void>((resolve) => { finish = resolve; });
+  const first = runUpdate({ root: f.root, log: () => {}, install: async (root) => { installing = true; await slow; return fakeInstall(calls)(root); } });
+  for (let waited = 0; !installing && waited < 10_000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(installing);
+  const before = await snapshot(f.root);
+  await assert.rejects(update(f.root, calls), /^Error: 다른 teamai update 가 이 설치를 갱신하는 중입니다\. 그것이 끝난 뒤 다시 실행합니다/);
+  assert.equal(await snapshot(f.root), before);
+  finish();
+  assert.equal((await first).outcome, 'updated'); assert.equal(f.head(), next); assert.deepEqual(calls, [f.root]);
+  // Released: the next one runs.
+  assert.equal((await update(f.root, calls)).result.outcome, 'current');
+});
+
 test('the install script failing is reported with its step and how to run it again', async () => {
   const f = await fixture(); const calls: string[] = []; const next = await f.publish('two');
   const out: string[] = [];
