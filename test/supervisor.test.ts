@@ -149,6 +149,46 @@ test('supervisor takes over a healthy unsupervised server instead of fighting it
   }
 });
 
+test('a supervisor stopped before it took over leaves the running relay alone', { timeout: 15_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'teamai-supervisor-stopped-')); const log = join(home, 'pids.log'); const script = join(home, 'fake-server.mjs');
+  const config = defaultConfig(); config.proxy.controlPort = await freePort();
+  await writeFile(join(home, 'config.json'), JSON.stringify(config));
+  await writeFile(script, `
+    import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+    import { createServer } from 'node:http';
+    const config = JSON.parse(readFileSync(process.env.TEAMAI_HOME + '/config.json', 'utf8'));
+    appendFileSync(process.env.TEAMAI_TEST_PID_LOG, String(process.pid) + '\\n');
+    const server = createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer ' + config.proxy.clientToken) { res.writeHead(401).end(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'ok', pid: process.pid }));
+    });
+    server.listen(config.proxy.controlPort, config.proxy.host, () => writeFileSync(process.env.TEAMAI_HOME + '/server.json', JSON.stringify({ pid: process.pid })));
+    const stop = () => server.close(() => process.exit(0));
+    process.once('SIGTERM', stop); process.once('SIGINT', stop);
+  `);
+  const names = ['TEAMAI_HOME', 'TEAMAI_TEST_PID_LOG', 'TEAMAI_SUPERVISOR_INTERVAL_MS', 'TEAMAI_SUPERVISOR_STARTUP_GRACE_MS'];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, { TEAMAI_HOME: home, TEAMAI_TEST_PID_LOG: log, TEAMAI_SUPERVISOR_INTERVAL_MS: '50', TEAMAI_SUPERVISOR_STARTUP_GRACE_MS: '10000' });
+  const { spawn } = await import('node:child_process');
+  const relay = spawn(process.execPath, [script], { stdio: 'ignore', env: process.env });
+  try {
+    await pids(log, 1);
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) { try { if (JSON.parse(await readFile(join(home, 'server.json'), 'utf8')).pid === relay.pid) break; } catch { /* not yet */ } await new Promise((r) => setTimeout(r, 25)); }
+    // Stopped already when it holds the record (as a Ctrl-C during the claim): it signals nobody and starts nothing.
+    const controller = new AbortController(); controller.abort();
+    await runSupervisor(script, { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(relay.exitCode, null, 'the relay and its sessions are untouched');
+    assert.equal(relay.signalCode, null);
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1);
+    await assert.rejects(access(paths().supervisor));
+  } finally {
+    for (const name of names) { const value = previous[name]; if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    try { if (relay.pid) process.kill(relay.pid, 'SIGKILL'); } catch { /* already stopped */ }
+  }
+});
+
 test('supervisor takes over a hung unsupervised server, killing it when it ignores SIGTERM', { timeout: 20_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'teamai-supervisor-hung-')); const log = join(home, 'pids.log'); const script = join(home, 'fake-server.mjs');
   const config = defaultConfig(); config.proxy.controlPort = await freePort();

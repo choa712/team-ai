@@ -216,6 +216,8 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
         if (stopping) return;
       }
     }
+    // A stop that came while the record was taken ends here, before any relay is signalled.
+    if (stopping) return;
     if (!options.keepRelay) {
       const taken = await takeOverServer(stopGraceMs);
       if (taken) console.error(`[TeamAI] supervisor took over from unsupervised server pid=${taken}`);
