@@ -116,7 +116,7 @@ async function cloud(action?: string): Promise<void> {
   if (action === 'run') {
     const controller = new AbortController(); const stop = (): void => controller.abort();
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
-    // Named in cloud-run.json while it runs, so setup and doctor know reports go on.
+    // Named in cloud-run/<pid>.json while it runs, so setup and doctor know reports go on.
     const release = await markCloudRun();
     try { await runCloudLoop({ signal: controller.signal, log: (line) => console.log(`${new Date().toISOString()} ${line}`) }); } finally { await release(); }
     return;

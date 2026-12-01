@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -594,19 +594,22 @@ test('doctor: linked with nothing reporting is a problem, with the command that 
   } finally { await done(w); }
 });
 
-test('the cloud-run record counts only for a live process that started before it was written', { skip: process.platform === 'win32' }, async () => {
+test('a cloud-run record counts only for a live process that started before it was written, one record per run', { skip: process.platform === 'win32' }, async () => {
   const w = await world();
   const child = spawn('sleep', ['30'], { stdio: 'ignore' });
   try {
     await new Promise((resolve) => child.once('spawn', resolve));
-    const record = async (pid: number | undefined, startedAt: string): Promise<number | null> => { await writeFile(paths().cloudRun, JSON.stringify({ pid, startedAt })); return recordedCloudRunPid(); };
-    assert.equal(await record(child.pid, new Date(Date.now() + 60_000).toISOString()), child.pid);
+    const file = join(paths().cloudRuns, `${child.pid}.json`);
+    const record = async (startedAt: string): Promise<number | null> => { await mkdir(paths().cloudRuns, { recursive: true }); await writeFile(file, JSON.stringify({ pid: child.pid, startedAt })); return recordedCloudRunPid(); };
+    assert.equal(await record(new Date(Date.now() + 60_000).toISOString()), child.pid);
     // The pid of a process that started after the record: the OS reused a dead one's pid.
-    assert.equal(await record(child.pid, new Date(Date.now() - 3_600_000).toISOString()), null);
+    assert.equal(await record(new Date(Date.now() - 3_600_000).toISOString()), null);
+    // Two runs: the second one ending leaves the first one's record, which still counts.
+    await record(new Date(Date.now() + 60_000).toISOString());
+    const release = await markCloudRun();
+    await release();
+    assert.equal(await recordedCloudRunPid(), child.pid);
     child.kill(); await new Promise((resolve) => child.once('exit', resolve));
-    assert.equal(await record(child.pid, new Date(Date.now() + 60_000).toISOString()), null);
-    // Another run's record is not removed by this one's release.
-    const release = await markCloudRun(); await writeFile(paths().cloudRun, JSON.stringify({ pid: 1, startedAt: new Date().toISOString() }));
-    await release(); assert.ok(await readFile(paths().cloudRun, 'utf8'));
+    assert.equal(await recordedCloudRunPid(), null);
   } finally { child.kill(); await done(w); }
 });

@@ -37,10 +37,8 @@ async function readPackageVersion(): Promise<string> {
   return '0.0.0';
 }
 
-// Read once per process: a relay or supervise that outlives `teamai update`
-// goes on naming the code it runs, not the build now on disk.
-let current: Promise<string> | undefined;
-export function packageVersion(): Promise<string> {
-  current ??= (async () => formatVersion(await readPackageVersion(), await readBuildInfo(new URL('../build-info.json', import.meta.url))))();
-  return current;
-}
+// Read as the process starts (this module loads with the CLI), not on first
+// use: a supervise that outlives `teamai update` and links or reports only
+// later still names the code it runs, not the build now on disk.
+const current: Promise<string> = (async () => formatVersion(await readPackageVersion(), await readBuildInfo(new URL('../build-info.json', import.meta.url))))();
+export function packageVersion(): Promise<string> { return current; }

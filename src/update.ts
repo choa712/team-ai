@@ -69,8 +69,18 @@ function git(root: string, args: string[], env: NodeJS.ProcessEnv, mode: Mode = 
     let out = ''; let err = '';
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => { out += chunk; });
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { err += chunk; });
-    // The whole group when detached: an ssh still waiting under git goes too.
-    const timer = timeoutMs ? setTimeout(() => { try { if (detached && child.pid) process.kill(-child.pid, 'SIGTERM'); else child.kill(); } catch { /* already gone */ } }, timeoutMs) : undefined;
+    // Past the limit the whole tree goes, an ssh still waiting under git with it
+    // (its process group; on Windows taskkill /T), and the answer is "failed"
+    // at once: a child left holding the pipes would otherwise keep this waiting.
+    const timer = timeoutMs ? setTimeout(() => {
+      try {
+        if (detached && child.pid) process.kill(-child.pid, 'SIGTERM');
+        else if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill());
+        else child.kill();
+      } catch { /* already gone */ }
+      child.stdout?.destroy(); child.stderr?.destroy();
+      resolve({ code: 1, out, err });
+    }, timeoutMs) : undefined;
     child.once('error', (error) => { clearTimeout(timer); reject((error as NodeJS.ErrnoException).code === 'ENOENT' ? new Error(missingMessage(['git'])) : error); });
     child.once('close', (code) => { clearTimeout(timer); resolve({ code: code ?? 1, out, err }); });
   });

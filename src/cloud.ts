@@ -13,7 +13,8 @@
 // every answer and every command with the key pinned at enrollment. Only a
 // signed answer changes anything here: deleting acknowledged events and
 // results, carrying out commands, setting events aside.
-import { readFile, rm } from 'node:fs/promises';
+import { readdir, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
 import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
@@ -1037,26 +1038,31 @@ export function nextReportIn(summary: ReportSummary | null, failures: number, se
 // that already runs alone (supervise would take it over and cut its sessions).
 export const REPORT_LOOP_FIX = 'teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)';
 
-// `teamai cloud run` names itself in cloud-run.json while it reports, as
-// supervise does in supervisor.json, so setup and doctor can tell a PC whose
-// reports go on from one that reported once. A live pid is not enough: after a
-// crash the OS can hand it to another program, so it counts only for a process
-// that started before the record was written (or, when that cannot be read,
-// one whose command line is `cloud run`).
+// Each `teamai cloud run` names itself in cloud-run/<pid>.json while it
+// reports, as supervise does in supervisor.json, so setup and doctor can tell a
+// PC whose reports go on from one that reported once; one record per process,
+// so a second run ending does not hide the first. A live pid is not enough:
+// after a crash the OS can hand it to another program, so a record counts only
+// for a process that started before it was written (or, when that cannot be
+// read, one whose command line is `cloud run`). Stale records are left; only
+// their own process removes them, and they count for nothing.
 export async function recordedCloudRunPid(): Promise<number | null> {
-  try {
-    const value = JSON.parse(await readFile(paths().cloudRun, 'utf8')) as { pid?: unknown; startedAt?: unknown };
-    const pid = typeof value.pid === 'number' && Number.isInteger(value.pid) && value.pid > 0 ? value.pid : null;
-    if (!pid || !processAlive(pid)) return null;
-    return pid === process.pid || (startedBy(pid, value.startedAt) ?? /\scloud\s+run(?:\s|$)/.test(processCommandLine(pid) ?? '')) ? pid : null;
-  } catch { return null; }
+  let names: string[];
+  try { names = await readdir(paths().cloudRuns); } catch { return null; }
+  for (const name of names.filter((n) => /^[1-9][0-9]{0,9}\.json$/.test(n)).sort()) {
+    try {
+      const value = JSON.parse(await readFile(join(paths().cloudRuns, name), 'utf8')) as { pid?: unknown; startedAt?: unknown };
+      const pid = Number(name.slice(0, -5));
+      if (value.pid !== pid || !processAlive(pid)) continue;
+      if (pid === process.pid || (startedBy(pid, value.startedAt) ?? /\scloud\s+run(?:\s|$)/.test(processCommandLine(pid) ?? ''))) return pid;
+    } catch { /* being written, or not a record */ }
+  }
+  return null;
 }
 export async function markCloudRun(): Promise<() => Promise<void>> {
-  await atomicWrite(paths().cloudRun, { pid: process.pid, startedAt: new Date().toISOString() });
-  return async () => {
-    // Only its own: a second `cloud run` started meanwhile holds the record now.
-    try { if ((JSON.parse(await readFile(paths().cloudRun, 'utf8')) as { pid?: unknown }).pid === process.pid) await rm(paths().cloudRun, { force: true }); } catch { /* gone already */ }
-  };
+  const file = join(paths().cloudRuns, `${process.pid}.json`);
+  await atomicWrite(file, { pid: process.pid, startedAt: new Date().toISOString() });
+  return async () => { await rm(file, { force: true }); };
 }
 
 // Every minute, and once more right after a state change. A failed or

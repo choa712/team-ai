@@ -212,6 +212,11 @@ test('doctor: a remote that never answers is cut at the timeout, the ssh under g
   const pid = Number((await readFile(pidFile, 'utf8')).trim());
   for (let waited = 0; waited < 3_000 && (() => { try { process.kill(pid, 0); return true; } catch { return false; } })(); waited += 50) await new Promise((r) => setTimeout(r, 50));
   assert.throws(() => process.kill(pid, 0), 'the hanging ssh was left running');
+  // A process that left git's group (a session of its own) still holding the output: the answer comes at the limit anyway.
+  await writeFile(ssh, '#!/bin/sh\nperl -MPOSIX -e "setsid(); sleep 15" &\nexec sleep 60\n');
+  const again = Date.now();
+  assert.equal((await updateNotice(f.root, { timeoutMs: 1_000, env: { ...process.env, GIT_SSH_COMMAND: ssh } })).length, 1);
+  assert.ok(Date.now() - again < 8_000, `${Date.now() - again} ms`);
 });
 
 test('doctor and update need a checkout of choa712/team-ai', async () => {

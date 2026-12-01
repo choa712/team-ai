@@ -516,7 +516,7 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   once. A report that fails there does not fail `setup`; it prints `teamai
   cloud push` to send it again. Last, `setup` says whether anything goes on
   reporting: reports go every minute only while `teamai supervise` or `teamai
-  cloud run` runs (`cloud run` names itself in `$TEAMAI_HOME/cloud-run.json`
+  cloud run` runs (`cloud run` names itself in `$TEAMAI_HOME/cloud-run/<pid>.json`
   while it does); the relay `teamai start` runs sends none. When neither runs,
   it prints the command to run and starts nothing itself.
 - **Identification values.** The host name (sent only if it fits the server's
