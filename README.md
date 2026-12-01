@@ -132,7 +132,10 @@ gui/$(id -u)/com.teamai.proxy`). `update` does not restart them, because that
 cuts the sessions going through the relay. When the install script fails, the
 checkout has already moved and the build may be half done (`npm ci` removes
 `node_modules` first and the build rewrites `dist/` in place): fix the cause
-shown and run the install script again from the install folder.
+shown and run the install script again from the install folder. One update
+runs per install at a time, and a second one is refused while the first one's
+install script still runs, even when the first `teamai update` was killed.
+Stopping an update (Ctrl-C) stops its install script and everything under it.
 
 `npm run build` records the commit it built in `dist/build-info.json`
 (`scripts/stamp-build.mjs`), marked `.dirty` when tracked files differed from

@@ -11,8 +11,8 @@
 // Every git and installer run is a program and an argument list, never a shell
 // line, so a folder with spaces or a Korean user name reaches them unchanged.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, existsSync } from 'node:fs';
-import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { accessSync, constants, existsSync, writeFileSync } from 'node:fs';
+import { readFile, realpath, rm } from 'node:fs/promises';
 import { basename, delimiter, dirname, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DoctorLine } from './doctor.js';
@@ -208,21 +208,40 @@ function missingTools(env: NodeJS.ProcessEnv): string[] {
 
 export interface InstallResult { code: number; step: string | null }
 
-// Runs the install script, its output passed through as bytes (Windows: in the
-// console's code page). Only its "==> step" lines are read, to say where it
-// stopped. The script runs in a process group of its own (macOS, Linux), so a
-// stop reaches the npm and tsc under it too. Until it and everything under it
-// have ended, a stop request (Ctrl-C, SIGTERM, a closed terminal) goes to them
-// and this process waits: the update lock must not be given up while a build
-// still writes, or another update's npm ci would run under it. An updater
-// killed outright (SIGKILL) can do neither, so the script's pid also goes into
-// a marker that the next update checks (leftoverInstall).
+// The rule: no second update may start while anything a first one launched can
+// still change node_modules or dist, however the first one ended. So the
+// install script starts behind a gate, a small Node program (static text, the
+// command as an argument list) that waits for one line on stdin. It runs the
+// script only on "go", stays until the script has ended and exits with its
+// code; on anything else, or when stdin closes first (the updater gone), it
+// ends before anything runs. The updater writes the gate's pid to a marker the
+// next update checks (leftoverInstall) and only then says "go": the script
+// never runs without that record, and the record names a process that lives
+// as long as the script does.
+export const INSTALL_GATE = [
+  "let input = '', started = false;",
+  "process.stdin.on('data', (chunk) => { input += chunk; if (!started && input.includes('\\n')) { started = true; go(input.split('\\n')[0].trim() === 'go'); } });",
+  "process.stdin.on('end', () => { if (!started) process.exit(1); });",
+  'function go(ok) {',
+  '  if (!ok) process.exit(1);',
+  "  const child = require('child_process').spawn(process.argv[1], process.argv.slice(2), { stdio: ['ignore', 'inherit', 'inherit'] });",
+  "  child.on('error', (error) => { console.error('install script did not start: ' + error.message); process.exit(127); });",
+  "  child.on('exit', (code) => process.exit(code === null ? 1 : code));",
+  '}',
+].join('\n');
+
+// Runs the install script behind the gate, its output passed through as bytes
+// (Windows: in the console's code page); only its "==> step" lines are read, to
+// say where it stopped. The gate and the script under it run in a process group
+// of their own (macOS, Linux), so a stop reaches npm and tsc too. Until all of
+// it has ended, a stop request (Ctrl-C, SIGTERM, a closed terminal) goes to the
+// whole tree and this process waits, holding the update lock.
 async function runInstall(root: string, env: NodeJS.ProcessEnv, marker: string): Promise<InstallResult> {
   const command = installCommand(root, process.platform, env);
   const group = process.platform !== 'win32';
   let child!: ChildProcess;
   const ended = new Promise<InstallResult>((resolve, reject) => {
-    child = spawn(command.file, command.args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], detached: group });
+    child = spawn(process.execPath, ['-e', INSTALL_GATE, command.file, ...command.args], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'], detached: group });
     let stopped: NodeJS.Signals | null = null;
     const stop = (signal: NodeJS.Signals): void => { stopped ??= signal; killTree(child, group, signal); };
     const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
@@ -239,14 +258,21 @@ async function runInstall(root: string, env: NodeJS.ProcessEnv, marker: string):
     };
     child.stdout?.on('data', watch(process.stdout));
     child.stderr?.on('data', watch(process.stderr));
-    child.once('error', (error) => { settled(); reject((error as NodeJS.ErrnoException).code === 'ENOENT' ? new Error(missingMessage([basename(command.file)])) : error); });
+    child.once('error', (error) => { settled(); reject(error); });
     child.once('close', (code) => {
       settled();
       if (stopped) reject(new Error(`설치 스크립트를 멈췄습니다 (${stopped}). 빌드는 덜 끝났을 수 있습니다. 설치 폴더(${root})에서 ${command.display} 를 다시 실행합니다`));
       else resolve({ code: code ?? 1, step });
     });
   });
-  if (child.pid) await writeFile(marker, JSON.stringify({ pid: child.pid, group, startedAt: new Date().toISOString() }), { mode: 0o600 }).catch(() => undefined);
+  if (child.pid === undefined) return ended;
+  // On disk before the script may start, or it does not start: the gate sees stdin close without "go".
+  try { writeFileSync(marker, JSON.stringify({ pid: child.pid, group, startedAt: new Date().toISOString() }), { mode: 0o600 }); }
+  catch (error) {
+    child.stdin?.end(); await ended.catch(() => undefined);
+    throw new Error(`설치 기록(${marker})을 쓰지 못해 설치 스크립트를 시작하지 않았습니다. 체크아웃은 이미 옮겨졌을 수 있습니다: ${firstLine((error as Error).message)}`);
+  }
+  child.stdin?.end('go\n');
   try { return await ended; } finally { await rm(marker, { force: true }); }
 }
 

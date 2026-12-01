@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { formatDoctorLine, runDoctor } from '../src/doctor.js';
-import { installCommand, installRoot, isOurRemoteUrl, runUpdate, updateNotice, type InstallResult } from '../src/update.js';
+import { INSTALL_GATE, installCommand, installRoot, isOurRemoteUrl, runUpdate, updateNotice, type InstallResult } from '../src/update.js';
 import { formatVersion, readBuildInfo, SERVER_VERSION } from '../src/version.js';
 
 const sandbox = await realpath(await mkdtemp(join(tmpdir(), 'teamai-update-')));
@@ -210,6 +210,29 @@ test('an install script left running by an updater killed outright keeps the nex
     process.kill(-build.pid!, 'SIGTERM'); await new Promise((resolve) => build.once('exit', resolve));
     assert.equal((await update(f.root, calls)).result.outcome, 'updated');
   } finally { try { process.kill(-build.pid!, 'SIGKILL'); } catch { /* ended */ } }
+});
+
+test('the install gate runs the script only on "go", and ends without running it when stdin closes first', { skip: process.platform === 'win32' }, async () => {
+  const dir = join(sandbox, 'gate'); await mkdir(dir, { recursive: true });
+  const gate = (input: string | null, script: string): Promise<number | null> => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-e', INSTALL_GATE, '/bin/sh', '-c', script], { cwd: dir, stdio: ['pipe', 'ignore', 'ignore'] });
+    child.once('exit', resolve);
+    if (input === null) child.stdin.end(); else child.stdin.end(input);
+  });
+  assert.equal(await gate(null, 'echo ran > closed.txt'), 1); assert.equal(existsSync(join(dir, 'closed.txt')), false);
+  assert.equal(await gate('stop\n', 'echo ran > other.txt'), 1); assert.equal(existsSync(join(dir, 'other.txt')), false);
+  assert.equal(await gate('go\n', 'echo ran > go.txt; exit 3'), 3); assert.equal(await readFile(join(dir, 'go.txt'), 'utf8'), 'ran\n');
+});
+
+test('an install record that cannot be written: the script does not start', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture(); const calls: string[] = [];
+  await mkdir(join(f.root, 'scripts'));
+  await writeFile(join(f.root, 'scripts', 'install.sh'), '#!/bin/sh\necho ran > ../ran.txt\n');
+  // A folder where the record goes: writing it fails.
+  await mkdir(join(git(f.root, 'rev-parse', '--absolute-git-dir'), 'teamai-update.install.json'));
+  await assert.rejects(runUpdate({ root: f.root, log: () => {} }), /설치 기록\(.*teamai-update\.install\.json\)을 쓰지 못해 설치 스크립트를 시작하지 않았습니다/);
+  assert.equal(existsSync(join(f.base, 'ran.txt')), false);
+  assert.equal(calls.length, 0);
 });
 
 test('the install script failing is reported with its step and how to run it again', async () => {
