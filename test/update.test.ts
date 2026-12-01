@@ -6,7 +6,7 @@
 // real shape (git@github-fake:choa712/team-ai.git) and nothing goes over the
 // network. The install script is a stand-in that writes the stamp.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -167,6 +167,49 @@ test('one update of a checkout at a time: a second one while the first installs 
   assert.equal((await first).outcome, 'updated'); assert.equal(f.head(), next); assert.deepEqual(calls, [f.root]);
   // Released: the next one runs.
   assert.equal((await update(f.root, calls)).result.outcome, 'current');
+});
+
+test('a stop while the install script runs ends its whole tree, and the update holds its lock until then', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture(); const calls: string[] = [];
+  // The real runner, with an install script that starts a build-like child and waits for it.
+  await mkdir(join(f.root, 'scripts'));
+  await writeFile(join(f.root, 'scripts', 'install.sh'), '#!/bin/sh\necho "==> Building"\nsleep 30 &\necho $! > ../build.pid.tmp && mv ../build.pid.tmp ../build.pid\nwait\n');
+  const before = process.listenerCount('SIGTERM');
+  const running = runUpdate({ root: f.root, log: () => {} });
+  const pidFile = join(f.base, 'build.pid');
+  for (let waited = 0; !existsSync(pidFile) && waited < 10_000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+  const pid = Number((await readFile(pidFile, 'utf8')).trim());
+  // While it builds, a second update is refused: the lock is held.
+  await assert.rejects(update(f.root, calls), /다른 teamai update 가 이 설치를 갱신하는 중입니다/);
+  // What a SIGTERM sent to this process does: the build ends now, not when it would have finished.
+  const stoppedAt = Date.now();
+  process.emit('SIGTERM', 'SIGTERM');
+  await assert.rejects(running, /설치 스크립트를 멈췄습니다 \(SIGTERM\)\. 빌드는 덜 끝났을 수 있습니다/);
+  assert.ok(Date.now() - stoppedAt < 10_000, `the stop took ${Date.now() - stoppedAt} ms`);
+  const alive = (): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  for (let waited = 0; waited < 3_000 && alive(); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(alive(), false, 'the build under the script was left running');
+  assert.equal(process.listenerCount('SIGTERM'), before);
+  // Ended, and the lock with it: the next update runs.
+  assert.equal(existsSync(join(git(f.root, 'rev-parse', '--absolute-git-dir'), 'teamai-update.install.json')), false);
+  assert.equal((await update(f.root, calls)).result.outcome, 'rebuilt');
+});
+
+test('an install script left running by an updater killed outright keeps the next update out until it ends', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture(); const calls: string[] = []; await f.publish('two');
+  // What runInstall leaves when its process gets SIGKILL: the marker, and the script's group still building.
+  const build = spawn('sleep', ['30'], { stdio: 'ignore', detached: true });
+  try {
+    await new Promise((resolve) => build.once('spawn', resolve));
+    const marker = join(git(f.root, 'rev-parse', '--absolute-git-dir'), 'teamai-update.install.json');
+    await writeFile(marker, JSON.stringify({ pid: build.pid, group: true, startedAt: new Date().toISOString() }));
+    const before = await snapshot(f.root);
+    await assert.rejects(update(f.root, calls), new RegExp(`^Error: 앞선 teamai update 의 설치 스크립트\\(pid ${build.pid}\\)가 아직 돌고 있습니다\\. 아무것도 바꾸지 않았습니다`));
+    assert.equal(await snapshot(f.root), before); assert.equal(calls.length, 0);
+    // Ended: the marker it left counts for nothing.
+    process.kill(-build.pid!, 'SIGTERM'); await new Promise((resolve) => build.once('exit', resolve));
+    assert.equal((await update(f.root, calls)).result.outcome, 'updated');
+  } finally { try { process.kill(-build.pid!, 'SIGKILL'); } catch { /* ended */ } }
 });
 
 test('the install script failing is reported with its step and how to run it again', async () => {

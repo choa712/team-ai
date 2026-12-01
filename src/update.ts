@@ -10,14 +10,14 @@
 //
 // Every git and installer run is a program and an argument list, never a shell
 // line, so a folder with spaces or a Korean user name reaches them unchanged.
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, existsSync } from 'node:fs';
-import { readFile, realpath } from 'node:fs/promises';
+import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DoctorLine } from './doctor.js';
 import { findOnPath } from './launch.js';
-import { withFileLock } from './process-identity.js';
+import { startedBy, withFileLock } from './process-identity.js';
 import { formatVersion, readBuildInfo, shortCommit, type BuildInfo } from './version.js';
 
 export const REPO = 'choa712/team-ai';
@@ -56,6 +56,16 @@ function missingMessage(names: string[]): string {
   return `${names.join(', ')} 명령을 찾지 못했습니다 (PATH 에 없습니다). ${install}을 설치한 뒤 새 터미널에서 다시 실행합니다. 설치하기 전에 열어 둔 터미널은 바뀐 PATH 를 모릅니다`;
 }
 
+// Ends a child and what it started: its process group when it has one (macOS,
+// Linux: spawned detached), the whole tree with taskkill /T on Windows.
+function killTree(child: ChildProcess, group: boolean, signal: NodeJS.Signals = 'SIGTERM'): void {
+  try {
+    if (group && child.pid) process.kill(-child.pid, signal);
+    else if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill());
+    else child.kill(signal);
+  } catch { /* already gone */ }
+}
+
 interface Run { code: number; out: string; err: string }
 // quiet: output captured. shown: git talks to the terminal as when run by hand.
 // batch (doctor): no prompt can appear, neither a terminal one (macOS and
@@ -70,15 +80,11 @@ function git(root: string, args: string[], env: NodeJS.ProcessEnv, mode: Mode = 
     let out = ''; let err = '';
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => { out += chunk; });
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { err += chunk; });
-    // Past the limit the whole tree goes, an ssh still waiting under git with it
-    // (its process group; on Windows taskkill /T), and the answer is "failed"
-    // at once: a child left holding the pipes would otherwise keep this waiting.
+    // Past the limit the whole tree goes, an ssh still waiting under git with it,
+    // and the answer is "failed" at once: a child left holding the pipes would
+    // otherwise keep this waiting.
     const timer = timeoutMs ? setTimeout(() => {
-      try {
-        if (detached && child.pid) process.kill(-child.pid, 'SIGTERM');
-        else if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).once('error', () => child.kill());
-        else child.kill();
-      } catch { /* already gone */ }
+      killTree(child, detached);
       child.stdout?.destroy(); child.stderr?.destroy();
       resolve({ code: 1, out, err });
     }, timeoutMs) : undefined;
@@ -203,11 +209,25 @@ function missingTools(env: NodeJS.ProcessEnv): string[] {
 export interface InstallResult { code: number; step: string | null }
 
 // Runs the install script, its output passed through as bytes (Windows: in the
-// console's code page). Only its "==> step" lines are read, to say where it stopped.
-async function runInstall(root: string, env: NodeJS.ProcessEnv): Promise<InstallResult> {
+// console's code page). Only its "==> step" lines are read, to say where it
+// stopped. The script runs in a process group of its own (macOS, Linux), so a
+// stop reaches the npm and tsc under it too. Until it and everything under it
+// have ended, a stop request (Ctrl-C, SIGTERM, a closed terminal) goes to them
+// and this process waits: the update lock must not be given up while a build
+// still writes, or another update's npm ci would run under it. An updater
+// killed outright (SIGKILL) can do neither, so the script's pid also goes into
+// a marker that the next update checks (leftoverInstall).
+async function runInstall(root: string, env: NodeJS.ProcessEnv, marker: string): Promise<InstallResult> {
   const command = installCommand(root, process.platform, env);
-  return new Promise((resolve, reject) => {
-    const child = spawn(command.file, command.args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const group = process.platform !== 'win32';
+  let child!: ChildProcess;
+  const ended = new Promise<InstallResult>((resolve, reject) => {
+    child = spawn(command.file, command.args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], detached: group });
+    let stopped: NodeJS.Signals | null = null;
+    const stop = (signal: NodeJS.Signals): void => { stopped ??= signal; killTree(child, group, signal); };
+    const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    for (const signal of signals) process.on(signal, stop);
+    const settled = (): void => { for (const signal of signals) process.off(signal, stop); };
     let step: string | null = null;
     const watch = (to: NodeJS.WriteStream): ((chunk: Buffer) => void) => {
       let tail = '';
@@ -217,11 +237,31 @@ async function runInstall(root: string, env: NodeJS.ProcessEnv): Promise<Install
         for (const line of lines) { const match = /^==> (.+?)\s*$/.exec(line); if (match) step = match[1]!; }
       };
     };
-    child.stdout.on('data', watch(process.stdout));
-    child.stderr.on('data', watch(process.stderr));
-    child.once('error', (error) => reject((error as NodeJS.ErrnoException).code === 'ENOENT' ? new Error(missingMessage([basename(command.file)])) : error));
-    child.once('close', (code) => resolve({ code: code ?? 1, step }));
+    child.stdout?.on('data', watch(process.stdout));
+    child.stderr?.on('data', watch(process.stderr));
+    child.once('error', (error) => { settled(); reject((error as NodeJS.ErrnoException).code === 'ENOENT' ? new Error(missingMessage([basename(command.file)])) : error); });
+    child.once('close', (code) => {
+      settled();
+      if (stopped) reject(new Error(`설치 스크립트를 멈췄습니다 (${stopped}). 빌드는 덜 끝났을 수 있습니다. 설치 폴더(${root})에서 ${command.display} 를 다시 실행합니다`));
+      else resolve({ code: code ?? 1, step });
+    });
   });
+  if (child.pid) await writeFile(marker, JSON.stringify({ pid: child.pid, group, startedAt: new Date().toISOString() }), { mode: 0o600 }).catch(() => undefined);
+  try { return await ended; } finally { await rm(marker, { force: true }); }
+}
+
+// The install script a previous update left running, or null: its updater was
+// killed outright, so nothing stopped the script, and its build goes on. On
+// macOS and Linux the script's process group counts (npm and tsc outlive the
+// shell); a pid the OS has since given to a newer process does not.
+async function leftoverInstall(marker: string): Promise<number | null> {
+  let value: { pid?: unknown; group?: unknown; startedAt?: unknown };
+  try { value = JSON.parse(await readFile(marker, 'utf8')) as typeof value; } catch { return null; }
+  const pid = typeof value.pid === 'number' && Number.isInteger(value.pid) && value.pid > 0 ? value.pid : null;
+  if (!pid) return null;
+  const running = (target: number): boolean => { try { process.kill(target, 0); return true; } catch { return false; } };
+  if (!(value.group === true ? running(-pid) : running(pid))) return null;
+  return startedBy(pid, value.startedAt) === false ? null : pid;
 }
 
 export type UpdateOutcome = 'current' | 'rebuilt' | 'updated';
@@ -238,12 +278,15 @@ export async function runUpdate(options: UpdateOptions): Promise<UpdateResult> {
   const gitDir = (await git(root, ['rev-parse', '--absolute-git-dir'], env)).out.trim();
   if (!gitDir) throw new Error(`설치 폴더 ${root} 의 git 디렉터리를 찾지 못했습니다`);
   let entered = false;
-  try { return await withFileLock(join(gitDir, 'teamai-update.lock'), () => { entered = true; return updateLocked(root, env, options); }, 1_000); }
+  const marker = join(gitDir, 'teamai-update.install.json');
+  try { return await withFileLock(join(gitDir, 'teamai-update.lock'), () => { entered = true; return updateLocked(root, env, options, marker); }, 1_000); }
   catch (error) { if (!entered) throw new Error(`다른 teamai update 가 이 설치를 갱신하는 중입니다. 그것이 끝난 뒤 다시 실행합니다 (${firstLine((error as Error).message)})`); throw error; }
 }
 
-async function updateLocked(root: string, env: NodeJS.ProcessEnv, options: UpdateOptions): Promise<UpdateResult> {
+async function updateLocked(root: string, env: NodeJS.ProcessEnv, options: UpdateOptions, marker: string): Promise<UpdateResult> {
   const log = options.log ?? ((line: string) => console.log(line));
+  const leftover = await leftoverInstall(marker);
+  if (leftover) throw new Error(`앞선 teamai update 의 설치 스크립트(pid ${leftover})가 아직 돌고 있습니다. 아무것도 바꾸지 않았습니다. 그것이 끝난 뒤 다시 실행합니다`);
   const { remote, names } = await ourRemote(root, env);
   if (!remote) throw new Error(`${noRemoteText(names)}. 다른 원격에서는 받지 않으므로 아무것도 바꾸지 않았습니다. 추가하는 명령: ${addRemoteCommand(root, names)}`);
   // Everything that can refuse does so before anything is fetched or moved.
@@ -286,7 +329,7 @@ async function updateLocked(root: string, env: NodeJS.ProcessEnv, options: Updat
 
   const command = installCommand(root, process.platform, env);
   log(`설치 스크립트를 실행합니다: ${command.display}`);
-  const installed = await (options.install ?? runInstall)(root, env);
+  const installed = options.install ? await options.install(root, env) : await runInstall(root, env, marker);
   if (installed.code !== 0) {
     const where = installed.step ? ` "${installed.step}" 단계에서` : '';
     const moved = outcome === 'updated' ? `체크아웃은 이미 ${shortCommit(latest)} 에 있고, ` : '';
