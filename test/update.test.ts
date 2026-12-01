@@ -1,10 +1,10 @@
 // `teamai update`, its doctor line and the build's version string. Every git
 // here works on temporary repositories: no user or system git config (hooks,
 // signing, url rewrites) and no location variable a hook running the tests may
-// set reaches it. The "GitHub" these checkouts fetch from is a bare repository
-// on disk, reached through a url.<path>.insteadOf rewrite of
-// https://github.com/, so the remote URLs are the real shapes and nothing goes
-// over the network. The install script is a stand-in that writes the stamp.
+// set reaches it. The "GitHub" these checkouts fetch from is a folder of bare
+// repositories behind a stand-in ssh (core.sshCommand), so a remote URL is the
+// real shape (git@github-fake:choa712/team-ai.git) and nothing goes over the
+// network. The install script is a stand-in that writes the stamp.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -42,8 +42,11 @@ async function fixture(owner = 'choa712') {
   // A folder name with a space and Korean, as under a Windows profile.
   const root = join(base, '설치 폴더');
   git(base, 'clone', '-q', bare, root);
-  git(root, 'remote', 'set-url', 'origin', `https://github.com/${owner}/team-ai.git`);
-  git(root, 'config', `url.${host}/.insteadOf`, 'https://github.com/');
+  // An ssh that serves the bare repositories under github/ to the git command it is given.
+  const ssh = join(base, 'fake-ssh');
+  await writeFile(ssh, ['#!/bin/sh', 'for last; do :; done', 'eval "set -- $last"', `cd '${host}' || exit 1`, 'exec git upload-pack "$2"', ''].join('\n')); await chmod(ssh, 0o755);
+  git(root, 'config', 'core.sshCommand', ssh); git(root, 'config', 'ssh.variant', 'simple');
+  git(root, 'remote', 'set-url', 'origin', `git@github-fake:${owner}/team-ai.git`);
   const publish = async (text: string): Promise<string> => { await writeFile(join(seed, 'a.txt'), `${text}\n`); git(seed, 'commit', '-qam', text); git(seed, 'push', '-q', bare, 'main'); return git(seed, 'rev-parse', 'HEAD'); };
   return { base, host, root, seed, publish, head: (): string => git(root, 'rev-parse', 'HEAD') };
 }
@@ -84,6 +87,8 @@ test('behind: moves the branch forward only, then runs the install script', asyn
   assert.deepEqual([result.outcome, result.from, result.to, result.version], ['updated', old, next, `0.1.0+${short(next)}`]);
   assert.equal(f.head(), next); assert.equal(git(f.root, 'symbolic-ref', '--short', 'HEAD'), 'main');
   assert.deepEqual(calls, [f.root]);
+  // Fetched into a ref of the run's own (not read back from FETCH_HEAD, which another fetch can rewrite), removed after.
+  assert.equal(git(f.root, 'for-each-ref', 'refs/teamai-update'), '');
   assert.ok(out.includes(`main 브랜치를 ${short(old)} → ${short(next)} 로 앞으로 옮깁니다`), out.join('\n'));
   assert.ok(out.includes(`갱신했습니다: ${short(old)} → ${short(next)} (TeamAI 0.1.0+${short(next)})`), out.join('\n'));
   assert.equal(await readFile(join(f.root, 'a.txt'), 'utf8'), 'two\n');
@@ -130,12 +135,23 @@ test('with soulduse as origin and choa712 under another name, only the choa712 r
   const upstream = join(f.host, 'soulduse', 'team-ai.git'); await mkdir(upstream, { recursive: true });
   git(f.base, 'clone', '-q', '--bare', join(f.host, 'choa712', 'team-ai.git'), upstream);
   git(f.root, 'remote', 'rename', 'origin', 'fork');
-  git(f.root, 'remote', 'add', 'origin', 'https://github.com/soulduse/team-ai.git');
+  git(f.root, 'remote', 'add', 'origin', 'git@github-fake:soulduse/team-ai.git');
   const next = await f.publish('two');
   assert.equal((await update(f.root, calls)).result.outcome, 'updated');
   assert.equal(f.head(), next);
-  assert.match(await readFile(join(f.root, '.git', 'FETCH_HEAD'), 'utf8'), /branch 'main' of .*\/github\/choa712\/team-ai\n$/);
+  assert.match(await readFile(join(f.root, '.git', 'FETCH_HEAD'), 'utf8'), /branch 'main' of github-fake:choa712\/team-ai\n$/);
   assert.equal(git(f.root, 'for-each-ref', 'refs/remotes/origin'), '');
+});
+
+test('a url rewrite that sends the choa712 URL to another repository is not taken as choa712/team-ai', async () => {
+  const f = await fixture(); const calls: string[] = [];
+  const other = join(f.host, 'soulduse', 'team-ai.git'); await mkdir(other, { recursive: true });
+  git(f.base, 'clone', '-q', '--bare', join(f.host, 'choa712', 'team-ai.git'), other);
+  git(f.root, 'config', 'url.git@github-fake:soulduse/.insteadOf', 'git@github-fake:choa712/');
+  const before = await snapshot(f.root);
+  await assert.rejects(update(f.root, calls), /이 체크아웃에 choa712\/team-ai 원격이 없습니다 \(있는 원격: origin\)/);
+  assert.match(formatDoctorLine((await updateNotice(f.root))[0]!), /choa712\/team-ai 원격이 없습니다/);
+  assert.equal(await snapshot(f.root), before); assert.equal(calls.length, 0);
 });
 
 test('the install script failing is reported with its step and how to run it again', async () => {
@@ -175,7 +191,7 @@ test('update --check and doctor: one line on what is newer, and nothing changes'
   assert.deepEqual(await lines(), [`[안내] 업데이트: 빌드가 받아 둔 커밋(${short(next)})과 다릅니다 (빌드 ${short(built)}). 고칠 명령: teamai update`]);
   assert.equal(await snapshot(f.root), before);
   // Offline: one neutral line, never a problem.
-  git(f.root, 'config', `url.${join(f.base, 'nowhere')}/.insteadOf`, 'https://github.com/'); git(f.root, 'config', '--unset', `url.${f.host}/.insteadOf`);
+  git(f.root, 'config', 'core.sshCommand', 'false');
   assert.deepEqual(await lines(), ['[안내] 업데이트: choa712/team-ai main 에 새 커밋이 있는지 확인하지 못했습니다 (원격 origin 에 닿지 못했습니다)']);
   // Doctor carries the same line; it stays read-only and does not make doctor fail.
   const doctor = (await runDoctor({ installRoot: f.root, readHost: () => Promise.reject(new Error('no host')) })).filter((line) => line.area === '업데이트');

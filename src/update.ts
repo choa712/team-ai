@@ -100,7 +100,10 @@ async function ourRemote(root: string, env: NodeJS.ProcessEnv): Promise<{ remote
   for (const name of names) {
     // Fetch uses the first URL; a remote with several is not taken as ours.
     const urls = (await git(root, ['config', '--get-all', `remote.${name}.url`], env)).out.split('\n').map((url) => url.trim()).filter(Boolean);
-    if (urls.length === 1 && isOurRemoteUrl(urls[0]!)) ours.push(name);
+    if (urls.length !== 1 || !isOurRemoteUrl(urls[0]!)) continue;
+    // And where fetch really goes: a url.<base>.insteadOf rewrite can send a choa712 URL elsewhere.
+    const effective = await git(root, ['remote', 'get-url', name], env);
+    if (effective.code === 0 && isOurRemoteUrl(effective.out.trim())) ours.push(name);
   }
   return { remote: ours.includes('origin') ? 'origin' : ours[0] ?? null, names };
 }
@@ -229,8 +232,15 @@ export async function runUpdate(options: UpdateOptions): Promise<UpdateResult> {
   if (!head) throw new Error(`설치 폴더 ${root} 의 HEAD 를 읽지 못했습니다`);
 
   log(`${REPO} main 을 받습니다 (원격 ${remote})`);
-  const fetched = await git(root, ['fetch', '--no-tags', '--quiet', remote, BRANCH], env, 'shown');
-  const latest = fetched.code === 0 ? await revParse(root, 'FETCH_HEAD', env) : null;
+  // Into a ref of this run's own, never read back through FETCH_HEAD: another
+  // fetch (`git fetch upstream` in another terminal) can rewrite that file
+  // between the two steps, and its commit would pass as choa712/team-ai's.
+  const ref = `refs/teamai-update/${process.pid}-${Date.now()}`;
+  let latest: string | null = null; let fetched: Run;
+  try {
+    fetched = await git(root, ['fetch', '--no-tags', '--quiet', remote, `${BRANCH}:${ref}`], env, 'shown');
+    if (fetched.code === 0) latest = await revParse(root, ref, env);
+  } finally { await git(root, ['update-ref', '-d', ref], env).catch(() => undefined); }
   if (!latest) throw new Error(`${REPO} main 을 받지 못했습니다 (git fetch 종료 코드 ${fetched.code}). 위의 git 메시지를 봅니다. 아무것도 바꾸지 않았습니다`);
 
   let outcome: UpdateOutcome;
