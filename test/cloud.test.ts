@@ -248,6 +248,8 @@ test('a personal account stays masked: its label as the partial level masks it, 
     const texts = (address: string) => ({ error: `token refresh failed: ${address} refused`, cooldownReason: `quota for ${address}`, measureError: `403 for ${address} and other.person@example.org` });
     Object.assign(bob!, { ownership: 'company', priority: 0, measuredAt: '2026-12-01T01:02:03.000Z', resetTickets: null, ...texts(BOB.label) });
     Object.assign(carol!, texts(CAROL.label));
+    // A company account's reason naming personal accounts: theirs are masked, its own is not.
+    carol!.cooldownReason = `shared limit with ${BOB.label}, BOB@EXAMPLE.COM and erin@example.com, not ${CAROL.label}`;
     // An account config.json does not have: the relay's ownership decides. One personal, one long enough that the old masked-label rule drops it.
     usage.providers.codex.accounts.push(
       { ...carol!, id: 'ws-shared:user-9', label: 'erin@example.com', ownership: 'personal', ...texts('erin@example.com') },
@@ -265,8 +267,9 @@ test('a personal account stays masked: its label as the partial level masks it, 
     assert.deepEqual([e!.ownership, e!.label, e!.error], ['personal', 'er•n@ex•••••.com', 'token refresh failed: er•n@ex•••••.com refused']);
     assert.equal(long!.ownership, 'personal'); assert.equal('label' in long!, false, 'a masked label over 128 characters is left out, as today');
     for (const account of [a!, c!]) assert.equal(account.ownership, 'company');
-    assert.deepEqual([a!.label, a!.error, c!.label, c!.measureError], [ALICE.label, `token refresh failed: ${ALICE.label} refused`, CAROL.label, `403 for ${CAROL.label} and other.person@example.org`]);
-    for (const address of [BOB.label, 'erin@example.com', 'm'.repeat(80)]) assert.equal(report.text.includes(address), false, 'no personal address anywhere in the body');
+    assert.deepEqual([a!.label, a!.error, c!.label, c!.measureError], [ALICE.label, `token refresh failed: ${ALICE.label} refused`, CAROL.label, `403 for ${CAROL.label} and ot•••••••••n@ex•••••.org`]);
+    assert.equal(c!.cooldownReason, `shared limit with •••@ex•••••.com, •••@EX•••••.COM and er•n@ex•••••.com, not ${CAROL.label}`, 'a personal address inside a company account\'s text is masked, whatever its case');
+    for (const address of [BOB.label, 'BOB@EXAMPLE.COM', 'erin@example.com', 'other.person@example.org', 'm'.repeat(80)]) assert.equal(report.text.includes(address), false, 'no personal address anywhere in the body');
   } finally { await done(w); }
 });
 

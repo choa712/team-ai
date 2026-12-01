@@ -10,7 +10,7 @@ export type RedactLevel = 'partial' | 'full' | 'none';
 export const REDACT_LEVELS: readonly RedactLevel[] = ['partial', 'full', 'none'];
 export function isRedactLevel(value: string): value is RedactLevel { return (REDACT_LEVELS as readonly string[]).includes(value); }
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+export const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 
 // Keep the first two and the last character so the owner still recognises
 // which account a row is, while nobody else can read the address off it.

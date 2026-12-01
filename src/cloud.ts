@@ -18,7 +18,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
 import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
 import { withFileLock } from './process-identity.js';
-import { maskLabel, redactor } from './redact.js';
+import { EMAIL, maskLabel, redactor } from './redact.js';
 import { canonicalWindowName, windowNameFor } from './signals.js';
 import {
   acceptableLabel, acceptableMaskedLabel, checkCommand, CLOUD_PROVIDERS, cloudAccountId, cloudOrigin, COLLECTOR_ID, enrollKey, enrollRequestText, enrollResponseText, eventProblem, fingerprintOf,
@@ -642,6 +642,20 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
   // The relay answers unmasked; an account declared personal stays masked (choa,
   // 2026-12-01), as the partial level masks it: its label, and every address in its free texts.
   const partial = redactor(config.accounts, 'partial');
+  // A company account's texts keep company addresses only. Anything else shaped like an address is
+  // masked, whatever its case, and so is every personal label (config.json's and the relay's): an
+  // error may name another account, and a personal address must not leave by that way.
+  const reported = CLOUD_PROVIDERS.flatMap((provider) => { const list = field(field(view.report.providers, provider), 'accounts'); return Array.isArray(list) ? list.map((account) => ({ provider, account: account as unknown })) : []; });
+  const owned = [
+    ...config.accounts.map((account) => ({ label: account.label, personal: account.ownership === 'personal' })),
+    ...reported.map(({ provider, account }) => ({ label: field(account, 'label'), personal: (local.get(`${provider}\n${String(field(account, 'id'))}`)?.ownership ?? field(account, 'ownership')) === 'personal' })),
+  ].filter((entry): entry is { label: string; personal: boolean } => typeof entry.label === 'string' && entry.label.length > 0);
+  const addressesOf = (label: string): string[] => (label.match(EMAIL) ?? []).map((address) => address.toLowerCase());
+  const personalLabels = [...new Set(owned.filter((entry) => entry.personal).map((entry) => entry.label))].sort((x, y) => y.length - x.length);
+  const personalAddresses = new Set(personalLabels.flatMap(addressesOf));
+  const companyAddresses = new Set(owned.filter((entry) => !entry.personal).flatMap((entry) => addressesOf(entry.label)).filter((address) => !personalAddresses.has(address)));
+  const hidePersonal = (text: string): string => personalLabels.reduce((out, label) => out.split(label).join(maskLabel(label, 'partial', 0)), text)
+    .replace(EMAIL, (match) => (companyAddresses.has(match.toLowerCase()) ? match : maskLabel(match, 'partial', 0)));
   const providers: Record<string, unknown> = {}; const tokens: Fields[] = []; let accounts = 0;
   for (const provider of CLOUD_PROVIDERS) {
     const group = field(view.report.providers, provider);
@@ -657,7 +671,7 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
       // GET /usage does not carry the fable-only flag: config.json's, as ownership is.
       const fableOnly = stored ? stored.fableOnly === true : field(account, 'fableOnly');
       const personal = (stored?.ownership ?? field(account, 'ownership')) === 'personal';
-      const masked = (text: unknown): unknown => (personal && typeof text === 'string' ? partial(text) : text);
+      const masked = (text: unknown): unknown => (typeof text !== 'string' ? text : personal ? partial(text) : hidePersonal(text));
       const shown = typeof label !== 'string' ? null : personal ? maskLabel(label, 'partial', 0) : label;
       // Picked one by one, never spread: nothing the relay adds can ride along.
       // An optional field the relay did not give is left out; a rank over 9999 too (0 is a pin).
