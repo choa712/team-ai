@@ -191,9 +191,10 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
   let stopping = options.signal?.aborted ?? false; let child: ChildProcess | null = null; let backoffMs = initialBackoffMs;
   // The rule for this supervisor's own waits (standing by, leaving a relay alone): the timer is a
   // normal one, since nothing else may hold the process open while it waits (a referenced handle;
-  // an unref'd one let the process exit at once), and a stop ends the wait at once.
+  // an unref'd one let the process exit at once), and a stop ends the wait at once, also one that
+  // came during the await before it (then the wait does not begin).
   let pauseTimer: NodeJS.Timeout | null = null; let pauseEnd: (() => void) | null = null;
-  const pause = (ms: number): Promise<void> => new Promise((resolve) => { pauseEnd = resolve; pauseTimer = setTimeout(() => { pauseTimer = null; pauseEnd = null; resolve(); }, ms); });
+  const pause = (ms: number): Promise<void> => (stopping ? Promise.resolve() : new Promise((resolve) => { pauseEnd = resolve; pauseTimer = setTimeout(() => { pauseTimer = null; pauseEnd = null; resolve(); }, ms); }));
   const endPause = (): void => { if (pauseTimer) clearTimeout(pauseTimer); pauseTimer = null; pauseEnd?.(); pauseEnd = null; };
   let leftAlone: number | null = null; let claimed = false;
   // TeamAI Cloud reporting rides on the supervisor, which is what launchd keeps
