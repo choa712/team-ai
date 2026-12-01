@@ -26,6 +26,7 @@ This is a fork of [soulduse/team-ai](https://github.com/soulduse/team-ai). It tr
 - **One-command install on Windows and a safer one on macOS.** `scripts\install.cmd` (see Install), a user bin fallback when `npm link` is refused, a `~/.zshrc` created when a new Mac has none, and a warning when the relay port is already taken.
 - **No TeamClaude Cloud.** The fork used to share Claude accounts through TeamClaude Cloud; that service has ended and the feature is gone. Accounts are logged in on each machine.
 - **TeamAI Cloud reporting (phase 1).** `teamai cloud link|push|status|unlink|run` enrolls the install with a TeamAI Cloud server and reports its accounts' state and typed events, signed with a device key; no token ever leaves the machine. `teamai setup` lets a team PC announce itself and wait for an administrator's approval instead of entering a code, and `teamai doctor` says in one Korean line per problem what is wrong and what to run. See [TeamAI Cloud](#teamai-cloud-teamai-cloud).
+- **`teamai update`.** Moves the install's checkout forward to `choa712/team-ai` `main` (fast-forward only, from no other remote) and rebuilds it with the install script; `teamai doctor` says when a newer commit exists, and the version names the build's commit (`0.1.0+7b2d0f6`), which TeamAI Cloud receives. See [Updating](#updating).
 - **Activity log on disk.** Every relay event is appended to `~/.config/teamai/events.log` (rotated at 8 MB, one previous file kept as `.1`), in addition to the 200-entry ring the dashboard shows — which is only minutes deep under a busy fleet.
 
 ## Requirements
@@ -54,8 +55,8 @@ scripts\install.cmd
 ```
 
 Both install dependencies, build, link the `teamai`/`tai`/`taic`/`tax`/`tag`
-commands and check that they resolve. They are idempotent: `git pull` and
-re-run to upgrade. `install.sh` adds the shell block with `--with-shell`, skips
+commands and check that they resolve. They are idempotent; to upgrade an
+install, run `teamai update` (see [Updating](#updating)). `install.sh` adds the shell block with `--with-shell`, skips
 it with `--no-shell` and asks otherwise; `--dry-run` shows the plan. When npm
 cannot link into its global prefix, the commands go to `~/.local/bin` (macOS,
 Linux) or `%LOCALAPPDATA%\TeamAI\bin` (Windows) and that directory is put on
@@ -101,6 +102,47 @@ setup and login-item sections below are for macOS and Linux.
 
 Automating this from an AI agent? See [AGENTS.md](AGENTS.md), which states the
 same steps as deterministic commands with verification and failure branches.
+
+### Updating
+
+```bash
+teamai update            # fetch choa712/team-ai main, move this checkout forward, rebuild
+teamai update --check    # only say whether a newer commit exists; changes nothing
+teamai --version         # this build: package version + commit, e.g. 0.1.0+7b2d0f6
+```
+
+A `git pull` alone leaves the old build running, since `dist/` is not in the
+repository. `teamai update` does both steps on the checkout the running
+`teamai` was built in. It fetches `main` only from a remote whose URL is
+`choa712/team-ai` (https or ssh, any host or ssh alias; `origin` first), never
+from another one such as `upstream`; a checkout without one is refused with
+the `git remote add` line to run. It refuses while tracked files have
+uncommitted changes and moves forward only: `git merge --ff-only` on a branch,
+and a detached HEAD only to a commit that contains it. It never resets,
+rebases or forces. Then it runs the install script without touching the shell
+(`./scripts/install.sh --no-shell`; on Windows what `scripts\install.cmd`
+runs, with `-UserBin` when the install used that folder). A checkout already
+at `main` is still rebuilt when the build is not of that commit, which covers
+an earlier `git pull` without the install script. Installs older than this
+command update once by hand: `git pull`, then the install script.
+
+The running relay, and `teamai supervise`, keep the old code until they are
+restarted (`teamai restart`; a login item with `launchctl kickstart -k
+gui/$(id -u)/com.teamai.proxy`). `update` does not restart them, because that
+cuts the sessions going through the relay. When the install script fails, the
+checkout has already moved and the build may be half done (`npm ci` removes
+`node_modules` first and the build rewrites `dist/` in place): fix the cause
+shown and run the install script again from the install folder. One update
+runs per install at a time, and a second one is refused while the first one's
+install script still runs, even when the first `teamai update` was killed.
+Stopping an update (Ctrl-C) stops its install script and everything under it.
+
+`npm run build` records the commit it built in `dist/build-info.json`
+(`scripts/stamp-build.mjs`), marked `.dirty` when tracked files differed from
+it. That version is what `teamai --version` and `teamai doctor` print and what
+TeamAI Cloud receives. `teamai doctor` asks `git ls-remote` (5 seconds at most)
+whether `main` has moved and says so in one line; when it cannot ask, it says
+that in one neutral line.
 
 ## Quick start
 
@@ -234,7 +276,9 @@ teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt +
 teamai usage [--json] [--redact partial|full|none]       # quota per account and window, as a table or JSON
 teamai ownership codex user@example.com personal          # or: company; what TeamAI Cloud is told
 teamai setup --url https://teamai.example.com --server-key <fingerprint> --announce <value>   # the install line; see "TeamAI Cloud"
-teamai doctor                                              # install, relay, logins, TeamAI Cloud: one line per problem
+teamai doctor                                              # install, updates, relay, logins, TeamAI Cloud: one line per problem
+teamai update [--check]                                    # move to choa712/team-ai main and rebuild; see "Updating"
+teamai --version                                           # this build: package version + commit
 teamai cloud link <enrollment string> --url https://teamai.example.com
 teamai cloud push|status|unlink|run                        # see "TeamAI Cloud"
 ```
@@ -471,7 +515,13 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   days, once a day after a refusal (403) or an unlink (410). When `teamai
   supervise` or `teamai doctor` takes the approval first, `setup` reads the
   saved link and finishes as approved. On a PC that is already linked, `setup`
-  says so and announces the identification values again.
+  says so, announces the identification values again and sends a report at
+  once. A report that fails there does not fail `setup`; it prints `teamai
+  cloud push` to send it again. Last, `setup` says whether anything goes on
+  reporting: reports go every minute only while `teamai supervise` or `teamai
+  cloud run` runs (`cloud run` names itself in `$TEAMAI_HOME/cloud-run/<pid>.json`
+  while it does); the relay `teamai start` runs sends none. When neither runs,
+  it prints the command to run and starts nothing itself.
 - **Identification values.** The host name (sent only if it fits the server's
   name rules, else empty), the OS family and version, and up to four burned-in
   MAC addresses, wired and wireless in turn: from `networksetup
@@ -499,9 +549,12 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   own values again next time; a 400 naming any other field is not followed.
 - **`teamai doctor`.** One line per check, `[정상]` (fine), `[안내]` (a note),
   `[대기]` (waiting) or `[문제]` (a problem, with the command that fixes it):
-  the install (Node 20+, `config.json`, `teamai` on PATH), the relay (running and
-  answering), the logins (accounts that need a re-login, masked as captures mask
-  them), and TeamAI Cloud. A waiting PC asks the server at once and gets one of
+  the install (Node 20+, `config.json`, `teamai` on PATH), updates (whether
+  `choa712/team-ai` `main` has a newer commit, or the build is not of the
+  checked-out one), the relay (running and answering), the logins (accounts
+  that need a re-login, masked as captures mask them), and TeamAI Cloud. A
+  linked PC with nothing reporting (no `teamai supervise` or `teamai cloud
+  run`) is a problem, with the command that reports. A waiting PC asks the server at once and gets one of
   the plan's results: waiting, rejected, full, source limit, busy, refused,
   unlinked. For a refusal (401) it first compares the server's `Date` header with
   this computer's clock. A linked PC announces its identification values, and

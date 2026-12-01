@@ -7,15 +7,17 @@
 // values are counted, and only the device key's fingerprint is shown.
 import { access, constants, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
-import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, packageVersion, pollAnnounce, printable, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
+import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, pollAnnounce, printable, REPORT_LOOP_FIX, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
 import { groupedFingerprint, type AnnounceOutcome } from './cloud-protocol.js';
 import { refreshErrorKind } from './frame.js';
 import { describeHost, readHostIdentity } from './host-identity.js';
 import { maskLabel } from './redact.js';
 import { recordedServerPid, runningPid } from './runtime.js';
 import { loadState, paths } from './storage.js';
-import { recordedSupervisorPid } from './supervisor.js';
+import { recordedSupervisorPid, reportingPid } from './supervisor.js';
 import type { TeamAIConfig } from './types.js';
+import { installRoot, updateNotice } from './update.js';
+import { packageVersion } from './version.js';
 
 export type DoctorLevel = 'ok' | 'info' | 'wait' | 'problem';
 export interface DoctorLine { level: DoctorLevel; area: string; text: string; fix?: string; fixLabel?: '고칠 명령' | '할 일'; fatal?: boolean }
@@ -124,7 +126,8 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
   try { store = await loadCloud(); } catch (error) { return [{ level: 'problem', area: 'TeamAI Cloud', text: (error as Error).message.replace(/; run .*$/, ''), fix: 'teamai cloud unlink 뒤에 teamai setup 을 다시 실행합니다' }]; }
   if (!store) return [{ level: 'info', area: 'TeamAI Cloud', text: '연결되어 있지 않습니다', fix: '관리자가 알린 teamai setup 한 줄을 실행합니다. TeamAI Cloud 를 쓰지 않으면 할 일이 없습니다', fixLabel: '할 일' }];
   const fingerprint = groupedFingerprint(deviceFingerprint(store));
-  const looping = (await recordedSupervisorPid()) !== null;
+  // Reports go on only while supervise or `teamai cloud run` runs; the relay `teamai start` runs sends none.
+  const looping = (await (options.reportingPid ?? reportingPid)()) !== null;
   const readHost: HostReader = options.readHost ?? (() => readHostIdentity());
   const host = await readHost();
   const lines: DoctorLine[] = [];
@@ -164,21 +167,29 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
     const stale = sentAgo === null || sentAgo >= 10;
     const taken = sentAgo === null ? '서버가 받아들인 보고가 아직 없습니다' : `서버가 받아들인 마지막 보고가 ${sentAgo}분 전입니다`;
     // A try ten minutes old means nothing is reporting: no loop runs, or it is stuck.
-    const loopFix = looping ? 'teamai supervise 가 도는데 보고가 멈췄습니다. teamai cloud push 로 원인을 봅니다' : 'teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)';
+    const loopFix = looping ? '보고를 보내는 프로세스(teamai supervise 나 teamai cloud run)가 도는데 보고가 멈췄습니다. teamai cloud push 로 원인을 봅니다' : REPORT_LOOP_FIX;
     const result = last.outcome === 'sent' || last.outcome === 'unlinked' ? undefined : REPORT_RESULTS[last.outcome];
     if (result?.level === 'problem') lines.push({ level: 'problem', area: 'TeamAI Cloud', text: stale ? `${result.text}. ${taken}` : result.text, fix: result.fix, ...(result.fixLabel ? { fixLabel: result.fixLabel } : {}) });
-    else if (stale) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `${taken} (마지막 시도 ${tried}분 전, ${last.outcome})`, fix: tried >= 10 ? loopFix : result?.persist ?? 'teamai cloud push 로 다시 보내 결과를 봅니다' });
+    // With nothing reporting, the line below says so with the age; this one would repeat it.
+    else if (stale && looping) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `${taken} (마지막 시도 ${tried}분 전, ${last.outcome})`, fix: tried >= 10 ? loopFix : result?.persist ?? 'teamai cloud push 로 다시 보내 결과를 봅니다' });
     else if (result) lines.push({ level: result.level, area: 'TeamAI Cloud', text: result.text, fix: result.fix, ...(result.fixLabel ? { fixLabel: result.fixLabel } : {}) });
   }
+  // Linked, and the one report setup sent may be the last: nothing goes on reporting.
+  if (!looping && !goneTold) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (${sentAt ? `서버가 받아들인 마지막 보고 ${minutesSince(sentAt)}분 전` : '서버가 받아들인 보고 없음'})`, fix: REPORT_LOOP_FIX });
   if (!lines.some((l) => l.level === 'problem' || l.level === 'wait')) lines.unshift({ level: 'ok', area: 'TeamAI Cloud', text: `연결됨. 장비 이름 ${name}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}${sentAt ? `, 서버가 받아들인 마지막 보고 ${sentAt}` : ''}` });
   lines.push({ level: 'info', area: 'TeamAI Cloud', text: `알린 식별값: ${describeHost(host)}` });
   return lines;
 }
 
-export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number }
+// installRoot: the checkout to look at for a newer commit; by default the one this teamai was built in (none for a source run).
+// reportingPid: what sends reports (supervisor.ts), for tests.
+export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number; installRoot?: string | null; reportingPid?: () => Promise<number | null> }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine[]> {
   const lines = await checkInstall();
+  // Whether choa712/team-ai main has a newer commit: one short git ls-remote; offline is one neutral line.
+  const root = options.installRoot === undefined ? await installRoot() : options.installRoot;
+  if (root) lines.push(...await updateNotice(root));
   // A missing or malformed file is reported by checkInstall; the login check needs a real one.
   const config = await readConfigFile();
   lines.push(await checkRelay());

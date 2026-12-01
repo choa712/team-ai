@@ -13,11 +13,12 @@
 // every answer and every command with the key pinned at enrollment. Only a
 // signed answer changes anything here: deleting acknowledged events and
 // results, carrying out commands, setting events aside.
-import { readFile, rm } from 'node:fs/promises';
+import { readdir, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
 import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
-import { withFileLock } from './process-identity.js';
+import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { EMAIL, maskLabel, redactor } from './redact.js';
 import { canonicalWindowName, windowNameFor } from './signals.js';
 import {
@@ -29,6 +30,8 @@ import {
 } from './cloud-protocol.js';
 import { describeHost, readHostIdentity } from './host-identity.js';
 import type { ProviderId, Signal, StoredAccount, TeamAIConfig } from './types.js';
+// The collector's version for enrollment, announcements and reports: the package's and the build's commit (version.ts).
+import { packageVersion } from './version.js';
 
 export interface CommandResult { id: string; result: 'done' | 'rejected' | 'failed'; reason: CommandReason | null }
 // A command as `teamai cloud status` shows it: what came, to which account, and what the device did.
@@ -133,14 +136,6 @@ async function removeCloud(): Promise<void> { await rm(paths().cloud, { force: t
 function newStore(origin: string, registration?: string): CloudStore {
   const key = newDeviceKey();
   return { version: 1, origin, publicKey: key.publicKey, privateKey: key.privateKey, ...(registration ? { pending: registration } : {}), reportSeq: 0, eventSeq: 0, eventCursor: 0, events: [], results: [], quarantine: [], quarantined: 0, cmdSeqs: {}, commands: [] };
-}
-
-// The collector's version for enrollment and reports: this package's.
-export async function packageVersion(): Promise<string> {
-  for (const relative of ['../package.json', '../../package.json']) {
-    try { const value = JSON.parse(await readFile(new URL(relative, import.meta.url), 'utf8')) as { name?: string; version?: string }; if (value.name === 'teamai-cli' && typeof value.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(value.version)) return value.version; } catch { /* try the next */ }
-  }
-  return '0.0.0';
 }
 
 // The device name comes from the server and is only ever printed (4.1).
@@ -406,6 +401,8 @@ export interface SetupOptions {
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
+  // The process that goes on reporting (supervisor.ts reportingPid), asked once the PC is linked.
+  reporting?: () => Promise<number | null>;
 }
 export type SetupOutcome = AnnounceOutcome | 'already-linked' | 'linked-elsewhere' | 'server-key-mismatch' | 'waiting' | 'stopped' | 'lost';
 
@@ -426,6 +423,21 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
   if (!ANNOUNCE_VALUE.test(options.announce)) throw new Error('--announce 는 ABCD-EFGH-JKMN-PQRS 처럼 영문 대문자와 숫자 16글자를 넷씩 붙임표로 이은 값이어야 합니다. 설치 한 줄을 그대로 붙여 넣습니다.');
   const host = await (options.readHost ?? readHostIdentity)();
   const readHost: HostReader = () => Promise.resolve(host);
+  // Once linked, a report right away, as `teamai cloud push` sends it, so the
+  // dashboard sees the PC report at once; a failed one does not fail setup.
+  // Then whether anything goes on reporting: only supervise and `teamai cloud
+  // run` do, not the relay `teamai start` runs, and nothing is started here.
+  const startReporting = async (first: boolean): Promise<void> => {
+    const what = first ? '첫 보고' : '보고';
+    try {
+      const sent = await reportCloud({ signal: options.signal });
+      log(sent.outcome === 'sent' ? `${what}를 보냈습니다 (계정 ${sent.accounts}개).` : `${what}를 보내지 못했습니다 (${sent.outcome}${sent.status ? `, HTTP ${sent.status}` : ''}). teamai cloud push 로 다시 보냅니다.`);
+    } catch (error) { log(`${what}를 보내지 못했습니다 (${(error as Error).message}). teamai cloud push 로 다시 보냅니다.`); }
+    const pid = options.reporting ? await options.reporting() : undefined;
+    if (pid === undefined) log('앞으로의 보고는 teamai supervise 나 teamai cloud run 이 1분마다 보냅니다.');
+    else if (pid) log(`보고를 보내는 프로세스(pid ${pid})가 돌고 있어 앞으로 1분마다 보고합니다.`);
+    else log(`지금은 보고를 보내는 프로세스가 돌고 있지 않아 다음 보고가 가지 않습니다. 보고는 teamai supervise 나 teamai cloud run 이 도는 동안 1분마다 갑니다. 고칠 명령: ${REPORT_LOOP_FIX}`);
+  };
 
   // One key per server origin: the same origin keeps the key it had, so the
   // server's waiting row does not grow. A new key only after `teamai cloud unlink`.
@@ -455,6 +467,7 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
       // is and the background loop sends the values again, so setup still ends well.
       if (again.outcome === 'gone' || again.outcome === 'rejected' || again.outcome === 'refused') { log(`할 일: ${advice.action}.`); return { ok: false, outcome: again.outcome }; }
     } else if (again && typeof again === 'object') log(`식별값을 다시 알렸습니다 (${describeHost(host)}).`);
+    await startReporting(false);
     return { ok: true, outcome: 'already-linked' };
   }
 
@@ -466,11 +479,7 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
   let failures = 0; let toldFingerprint = false;
   const approved = async (machineName: string, savedHere: boolean): Promise<{ ok: true; outcome: 'approved' }> => {
     log(savedHere ? `승인됐습니다. 장비 이름 ${machineName}. 서버 키를 확인하고 연결 정보를 저장했습니다.` : `승인됐습니다. 장비 이름 ${machineName}. 함께 도는 teamai supervise 나 teamai doctor 가 먼저 확인하고 저장했습니다.`);
-    try {
-      const sent = await reportCloud({ signal: options.signal });
-      log(sent.outcome === 'sent' ? `첫 보고를 보냈습니다 (계정 ${sent.accounts}개).` : `첫 보고를 보내지 못했습니다 (${sent.outcome}${sent.status ? `, HTTP ${sent.status}` : ''}). teamai cloud push 로 다시 보냅니다.`);
-    } catch (error) { log(`첫 보고를 보내지 못했습니다 (${(error as Error).message}). teamai cloud push 로 다시 보냅니다.`); }
-    log('앞으로의 보고는 teamai supervise 나 teamai cloud run 이 1분마다 보냅니다.');
+    await startReporting(true);
     return { ok: true, outcome: 'approved' };
   };
   for (;;) {
@@ -1023,6 +1032,37 @@ export function nextReportIn(summary: ReportSummary | null, failures: number, se
   const count = failures + 1;
   if (outcome === 'gone' && summary?.goneSince !== undefined && sentAt - Date.parse(summary.goneSince) >= GONE_AFTER_MS) return { delayMs: GONE_MS, failures: count };
   return { delayMs: Math.max(Math.min(PERIOD_MS * 2 ** (count - 1), MAX_BACKOFF_MS), summary?.retryAfterMs ?? 0), failures: count };
+}
+
+// What starts the reporting when nothing does: `teamai cloud run` leaves a relay
+// that already runs alone (supervise would take it over and cut its sessions).
+export const REPORT_LOOP_FIX = 'teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)';
+
+// Each `teamai cloud run` names itself in cloud-run/<pid>.json while it
+// reports, as supervise does in supervisor.json, so setup and doctor can tell a
+// PC whose reports go on from one that reported once; one record per process,
+// so a second run ending does not hide the first. A live pid is not enough:
+// after a crash the OS can hand it to another program, so a record counts only
+// for a process that started before it was written (or, when that cannot be
+// read, one whose command line is `cloud run`). Stale records are left; only
+// their own process removes them, and they count for nothing.
+export async function recordedCloudRunPid(): Promise<number | null> {
+  let names: string[];
+  try { names = await readdir(paths().cloudRuns); } catch { return null; }
+  for (const name of names.filter((n) => /^[1-9][0-9]{0,9}\.json$/.test(n)).sort()) {
+    try {
+      const value = JSON.parse(await readFile(join(paths().cloudRuns, name), 'utf8')) as { pid?: unknown; startedAt?: unknown };
+      const pid = Number(name.slice(0, -5));
+      if (value.pid !== pid || !processAlive(pid)) continue;
+      if (pid === process.pid || (startedBy(pid, value.startedAt) ?? /\scloud\s+run(?:\s|$)/.test(processCommandLine(pid) ?? ''))) return pid;
+    } catch { /* being written, or not a record */ }
+  }
+  return null;
+}
+export async function markCloudRun(): Promise<() => Promise<void>> {
+  const file = join(paths().cloudRuns, `${process.pid}.json`);
+  await atomicWrite(file, { pid: process.pid, startedAt: new Date().toISOString() });
+  return async () => { await rm(file, { force: true }); };
 }
 
 // Every minute, and once more right after a state change. A failed or

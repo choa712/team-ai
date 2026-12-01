@@ -15,13 +15,15 @@ import { relayedCodexConfig } from './codex-config.js';
 import { launchCommand } from './launch.js';
 import { isRedactLevel } from './redact.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
-import { cloudStatus, linkCloud, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
+import { cloudStatus, linkCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
 import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
 import { ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
 import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
-import { recordedSupervisorPid, runSupervisor } from './supervisor.js';
+import { recordedSupervisorPid, reportingPid, runSupervisor } from './supervisor.js';
 import { runTui } from './tui.js';
 import { resolveInvocation } from './invocation.js';
+import { installRoot, NOT_INSTALLED, runUpdate, updateNotice } from './update.js';
+import { packageVersion } from './version.js';
 import { PROVIDER_IDS, type ProviderId, type TeamAIConfig } from './types.js';
 
 const invocation = resolveInvocation(process.argv[1], process.argv.slice(2));
@@ -41,6 +43,8 @@ async function main(): Promise<void> {
     case 'cloud': await cloud(args[0]); break;
     case 'setup': await setup(); break;
     case 'doctor': await doctor(); break;
+    case 'update': await update(); break;
+    case 'version': case '--version': console.log(await packageVersion()); break;
     case 'accounts': await accounts(args[0] ? provider(args[0]) : undefined); break;
     case 'enable': await toggle(true); break;
     case 'disable': await toggle(false); break;
@@ -112,7 +116,9 @@ async function cloud(action?: string): Promise<void> {
   if (action === 'run') {
     const controller = new AbortController(); const stop = (): void => controller.abort();
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
-    await runCloudLoop({ signal: controller.signal, log: (line) => console.log(`${new Date().toISOString()} ${line}`) });
+    // Named in cloud-run/<pid>.json while it runs, so setup and doctor know reports go on.
+    const release = await markCloudRun();
+    try { await runCloudLoop({ signal: controller.signal, log: (line) => console.log(`${new Date().toISOString()} ${line}`) }); } finally { await release(); }
     return;
   }
   throw new Error('Usage: teamai cloud link <enrollment string> --url <server> | push | status | unlink | run');
@@ -130,7 +136,7 @@ async function setup(): Promise<void> {
   const controller = new AbortController(); const stop = (): void => controller.abort();
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   try {
-    const result = await setupCloud({ url, serverKey, announce, log: (line) => console.log(line), signal: controller.signal });
+    const result = await setupCloud({ url, serverKey, announce, log: (line) => console.log(line), signal: controller.signal, reporting: reportingPid });
     if (!result.ok) process.exitCode = 1;
   } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
 }
@@ -139,6 +145,24 @@ async function doctor(): Promise<void> {
   const lines = await runDoctor();
   for (const line of lines) console.log(formatDoctorLine(line));
   if (lines.some((line) => line.level === 'problem')) process.exitCode = 1;
+}
+
+// `teamai update [--check]` (update.ts). A running relay, and a supervise
+// around it, keep the code they started with: restarting them here would cut
+// the sessions going through the relay, so they are only named.
+async function update(): Promise<void> {
+  if (args.some((arg) => arg !== '--check' && arg !== '--dry-run')) throw new Error('Usage: teamai update [--check]');
+  const root = await installRoot(); if (!root) throw new Error(NOT_INSTALLED);
+  if (hasFlag('--check') || hasFlag('--dry-run')) {
+    const lines = await updateNotice(root, { interactive: true, timeoutMs: 60_000 });
+    for (const line of lines) console.log(formatDoctorLine(line));
+    return;
+  }
+  const result = await runUpdate({ root });
+  if (result.outcome === 'current') return;
+  const relay = await runningPid(); const supervisor = await recordedSupervisorPid();
+  console.log(relay ? `실행 중인 중계(pid ${relay})는 teamai restart 전까지 옛 코드로 돕니다. 열린 세션이 끊기지 않게 다시 시작하지 않았습니다` : '중계는 꺼져 있습니다. 다음에 켜면 새 빌드로 돕니다');
+  if (supervisor) console.log(`teamai supervise(pid ${supervisor})도 옛 코드로 돕니다. 다시 시작해야 새 빌드로 돌고 TeamAI Cloud 에 새 버전을 알립니다 (macOS 로그인 항목이면 launchctl kickstart -k gui/$(id -u)/com.teamai.proxy)`);
 }
 
 async function priority(): Promise<void> { const id = provider(args[0]); const rankRaw = args.at(-1); const name = args.slice(1, -1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); if (!rankRaw || (rankRaw !== 'auto' && (!Number.isInteger(Number(rankRaw)) || Number(rankRaw) < 1))) throw new Error('Priority must be a positive integer or auto'); found.priority = rankRaw === 'auto' ? null : Number(rankRaw); await saveConfig(config); return found; }); console.log(`Priority ${account.priority ?? 'auto'}: ${account.label}`); }
@@ -325,8 +349,14 @@ Usage:
   teamai setup --url <server> --server-key <fingerprint> --announce <value>
                                        Announce this PC to TeamAI Cloud and wait
                                        for an administrator's approval
-  teamai doctor                        Check install, relay, logins and TeamAI
-                                       Cloud; one line per problem (Korean)
+  teamai doctor                        Check install, updates, relay, logins and
+                                       TeamAI Cloud; one line per problem (Korean)
+  teamai update [--check]              Move this install to choa712/team-ai main
+                                       (fast-forward only) and rebuild it with the
+                                       install script; --check only says whether a
+                                       newer one exists. The relay keeps running
+                                       the old code until "teamai restart"
+  teamai --version                     This build: package version + commit
   teamai cloud link <enrollment string> --url <server>
   teamai cloud push|status|unlink|run  Report this device's accounts to TeamAI
                                        Cloud (no token is ever sent)
