@@ -5,7 +5,8 @@
 // this user only, limited rights, no stored password (so it runs only while the
 // user is signed in, in their session), no time limit, started on battery too,
 // restarted when it fails, never a second copy. `teamai setup` runs it once the
-// PC is linked.
+// PC is linked. It runs `supervise --keep-relay`, which leaves a relay the user
+// started alone (reporting meanwhile), so starting it at any moment cuts no session.
 //
 // The task runs the installed build by absolute paths, node.exe and
 // <checkout>\dist\src\cli.js. That is what the npm and -UserBin shims
@@ -83,7 +84,8 @@ export function quoteArgument(value: string): string {
 const xml = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 export interface TaskTarget { sid: string; conhost: string; node: string; cli: string }
-export const taskArguments = (target: TaskTarget): string => ['--headless', quoteArgument(target.node), quoteArgument(target.cli), 'supervise'].join(' ');
+// --keep-relay: a relay the user started (tai, a launcher) is never taken over, so no open session is cut (supervisor.ts).
+export const taskArguments = (target: TaskTarget): string => ['--headless', quoteArgument(target.node), quoteArgument(target.cli), 'supervise', '--keep-relay'].join(' ');
 
 // The task as Task Scheduler's XML. Settings left out take the scheduler's
 // defaults, so the ones that matter are written: no 72-hour limit (PT0S), runs
@@ -183,26 +185,29 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
   try { return await taskExists(options); } catch { return null; }
 }
 
-// A relay running without a supervisor, as supervise would take it over (supervisor.ts takeOverServer).
-async function unsupervisedRelay(): Promise<number | null> { const pid = await recordedServerPid(); return pid && await ownsServerPid(pid) ? pid : null; }
+// A relay running now (started by tai or a launcher), only to say it is left alone.
+async function runningRelay(): Promise<number | null> { const pid = await recordedServerPid(); return pid && await ownsServerPid(pid) ? pid : null; }
 
 const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가 돌고 있습니다 (pid ${pid}).` : 'teamai supervise 는 지금 돌고 있지 않습니다.');
 
-// Starts the task now, unless that would cut something: a supervisor already
-// runs, or a relay runs that supervise would take over, ending its open sessions.
+// Starts the task now unless a supervisor already runs. Starting cuts nothing:
+// the task runs `supervise --keep-relay`, which never stops a relay it did not
+// start, whatever starts one meanwhile (supervisor.ts); it reports while that relay runs.
 async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string): Promise<string> {
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;
   const running = await supervisor();
   if (running) return `${registered}. teamai supervise(pid ${running})가 이미 돌고 있어 새로 띄우지 않았습니다.`;
-  const relay = await (options.relayPid ?? unsupervisedRelay)();
-  if (relay) return `${registered}. 감독 없이 도는 중계(pid ${relay})가 있어 지금은 띄우지 않았습니다 (supervise 가 넘겨받으면 열린 세션이 끊깁니다). 다음 로그인 때 뜹니다. 지금 띄우려면 열린 세션을 닫고 teamai stop 뒤에 ${FIX} 을 실행합니다.`;
+  const relay = await (options.relayPid ?? runningRelay)();
+  const kept = relay ? ` 이미 도는 중계(pid ${relay})는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.` : '';
   const started = await run(schtasks, ['/Run', '/TN', TASK_NAME]);
   if (started.code !== 0) return `${registered}. 지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`;
   const waitMs = options.waitMs ?? 15_000; const pause = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  // Both the pauses and the clock count: on Windows a look can itself take a second (supervisor.ts reads the start time through PowerShell).
+  const deadline = Date.now() + waitMs;
   for (let waited = 0; ; waited += 500) {
     const pid = await supervisor();
-    if (pid) return `${registered}. 지금 띄웠습니다 (teamai supervise pid ${pid}).`;
-    if (waited >= waitMs) return `${registered}. 지금 띄우라고 했지만 ${Math.round(waitMs / 1000)}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`;
+    if (pid) return `${registered}. 지금 띄웠습니다 (teamai supervise pid ${pid}).${kept}`;
+    if (waited >= waitMs || Date.now() >= deadline) return `${registered}. 지금 띄우라고 했지만 ${Math.round(waitMs / 1000)}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`;
     await pause(500);
   }
 }

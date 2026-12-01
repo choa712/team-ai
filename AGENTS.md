@@ -128,6 +128,7 @@ teamai stop
 teamai restart
 teamai server                             # run relay in the foreground (for a supervisor)
 teamai supervise                          # run relay with authenticated health recovery
+teamai supervise --keep-relay             # same, but never stop a relay it did not start (report meanwhile)
 teamai tui                                # dashboard only (needs a TTY)
 teamai codex-app bind|unbind|status       # manage Codex App routing
 teamai enable  <claude|codex> <account>
@@ -153,15 +154,17 @@ doctor` (it asks the server once) or `teamai cloud status`. Once the PC is
 linked (also when it already was), `setup` sends one report and says whether
 anything goes on reporting. Only `teamai supervise` and `teamai cloud run`
 report; the relay `teamai start` runs does not. Do not start either for the
-user: `supervise` takes over a relay that already runs, which cuts its sessions.
+user: `supervise` takes over a relay that already runs, which cuts its sessions
+(`supervise --keep-relay` does not).
 
 On Windows, once the PC is linked (also when it already was), `setup` runs
 `teamai autostart on` itself: it registers the per-user Task Scheduler task
 `TeamAI Supervise` (at the user's sign-in, limited rights, no stored password,
 no time limit, `conhost.exe --headless <node.exe> <checkout>\dist\src\cli.js
-supervise`) and starts supervise now only when neither a supervisor nor a relay
-runs, so no session is cut. It prints one line either way and a failure does
-not fail `setup`. Pass `--no-autostart` when the user does not want it. Do not
+supervise --keep-relay`) and starts it now unless a supervisor runs. That cuts
+no session: `--keep-relay` never stops a relay it did not start; while one
+runs it only reports, and it supervises its own once that relay stops. It
+prints one line and a failure does not fail `setup`. Pass `--no-autostart` when the user does not want it. Do not
 run `teamai autostart on` or `off` unprompted otherwise: it adds or removes
 something that starts at every sign-in. `teamai autostart status` is read-only.
 `teamai doctor` reports a linked Windows PC without the task as a problem
@@ -171,7 +174,7 @@ needs no new task, since it moves the checkout in place.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| `감독 없이 도는 중계(pid N)가 있어 지금은 띄우지 않았습니다` | A relay started by `tai` or a launcher runs; supervise would take it over and cut its sessions | Nothing to fix: the task starts it at the next sign-in. To start it now, the user closes the sessions, runs `teamai stop`, then `teamai autostart on`. |
+| `지금 띄우라고 했지만 15초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다` | The task started but supervise did not name itself in time, or exited (another supervisor, a broken path) | Run `teamai autostart status` and `teamai doctor`; if the paths moved, `teamai autostart on` again. |
 | `작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다` | Policy forbids the user's own tasks, or Task Scheduler is off | Hand the line to the user; an administrator may need to allow it. Do not register it as another user or elevated. |
 | `경로에 % 나 " 가 있어 로그인 작업에 넣지 않았습니다` | The checkout or node.exe path holds `%` (the scheduler expands it) or `"` | Install into a folder without those characters, then `teamai autostart on`. |
 

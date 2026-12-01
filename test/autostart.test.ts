@@ -93,7 +93,7 @@ const EXPECTED_XML = [
   '  <Actions Context="Author">',
   '    <Exec>',
   '      <Command>C:\\Windows\\System32\\conhost.exe</Command>',
-  '      <Arguments>--headless "C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\홍 길동\\team ai &amp; co\\dist\\src\\cli.js" supervise</Arguments>',
+  '      <Arguments>--headless "C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\홍 길동\\team ai &amp; co\\dist\\src\\cli.js" supervise --keep-relay</Arguments>',
   '    </Exec>',
   '  </Actions>',
   '</Task>',
@@ -133,10 +133,10 @@ test('on twice leaves one task, with the paths of the install that ran it last',
   await autostartOn({ ...windows(s, { root: 'D:\\새 폴더\\team-ai', execPath: 'D:\\node\\node.exe' }), start: false });
   assert.equal(s.tasks.size, 1);
   assert.equal(s.calls.filter((c) => c.args[0] === '/Create' && c.args.includes('/F')).length, 2);
-  assert.match(s.tasks.get(TASK_NAME)!, /<Arguments>--headless "D:\\node\\node\.exe" "D:\\새 폴더\\team-ai\\dist\\src\\cli\.js" supervise<\/Arguments>/);
+  assert.match(s.tasks.get(TASK_NAME)!, /<Arguments>--headless "D:\\node\\node\.exe" "D:\\새 폴더\\team-ai\\dist\\src\\cli\.js" supervise --keep-relay<\/Arguments>/);
 });
 
-test('on starts supervise now only when nothing would be cut', async () => {
+test('on starts supervise now unless one runs; a running relay is left alone, since the task runs supervise --keep-relay', async () => {
   const runs = (s: ReturnType<typeof scheduler>): number => s.calls.filter((c) => c.args[0] === '/Run').length;
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_NAME}" 를 등록했습니다`;
   // Nothing runs: the task is started and the supervisor it started is named.
@@ -149,11 +149,11 @@ test('on starts supervise now only when nothing would be cut', async () => {
   result = await autostartOn(windows(s, { supervisorPid: async () => 777 }));
   assert.deepEqual(result.lines, [`${registered}. teamai supervise(pid 777)가 이미 돌고 있어 새로 띄우지 않았습니다.`]);
   assert.equal(runs(s), 0);
-  // A relay runs without one: supervise would take it over and cut its sessions, so it waits for the next sign-in.
-  s = scheduler();
-  result = await autostartOn(windows(s, { relayPid: async () => 555 }));
-  assert.deepEqual(result.lines, [`${registered}. 감독 없이 도는 중계(pid 555)가 있어 지금은 띄우지 않았습니다 (supervise 가 넘겨받으면 열린 세션이 끊깁니다). 다음 로그인 때 뜹니다. 지금 띄우려면 열린 세션을 닫고 teamai stop 뒤에 teamai autostart on 을 실행합니다.`]);
-  assert.equal(runs(s), 0);
+  // A relay runs without one: started all the same, and the line says that relay is left running.
+  s = scheduler(); looks = 0;
+  result = await autostartOn(windows(s, { relayPid: async () => 555, supervisorPid: async () => (++looks >= 2 ? 4243 : null) }));
+  assert.deepEqual(result.lines, [`${registered}. 지금 띄웠습니다 (teamai supervise pid 4243). 이미 도는 중계(pid 555)는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.`]);
+  assert.equal(runs(s), 1);
   // --no-start: registered only.
   s = scheduler();
   await autostartOn({ ...windows(s), start: false });

@@ -53,7 +53,7 @@ async function main(): Promise<void> {
     case 'priority': await priority(); break;
     case 'fable-only': await fableOnly(); break;
     case 'server': await runServer(); break;
-    case 'supervise': await runSupervisor(fileURLToPath(import.meta.url)); break;
+    case 'supervise': await runSupervisor(fileURLToPath(import.meta.url), { keepRelay: hasFlag('--keep-relay') }); break;
     case 'codex-app': await codexApp(args[0]); break;
     case 'start': await ensureServer(); await runTui(); break;
     case 'status': await status(); break;
@@ -350,6 +350,9 @@ Usage:
   teamai import <claude|codex|grok> [--from PATH] [--dry-run] [--private]
   teamai accounts [claude|codex|grok]
   teamai start|restart|status|stop|supervise
+  teamai supervise --keep-relay        Leave a relay it did not start running
+                                       (reporting meanwhile) instead of taking
+                                       it over; supervise once that one stops
   teamai codex-app bind|unbind|status
   teamai usage [--json] [--redact partial|full|none]
                                        Quota per account and window, live from
@@ -367,10 +370,10 @@ Usage:
   teamai autostart on [--no-start]|off|status
                                        Windows: a Task Scheduler task that starts
                                        "teamai supervise" (the relay and TeamAI
-                                       Cloud reports) when you sign in; on starts
-                                       it now too unless that would cut a running
-                                       relay's sessions. macOS/Linux: status shows
-                                       the launchd login item, on/off print steps
+                                       Cloud reports) when you sign in, as
+                                       "supervise --keep-relay"; on starts it now
+                                       too. macOS/Linux: status shows the launchd
+                                       login item, on/off print steps
   teamai doctor                        Check install, updates, relay, logins and
                                        TeamAI Cloud; one line per problem (Korean)
   teamai update [--check]              Move this install to choa712/team-ai main

@@ -139,6 +139,13 @@ export async function claimSupervisorRecord(pid: number = process.pid): Promise<
   }
 }
 
+// A relay running that this supervisor did not start (alive, and proving it is
+// a TeamAI relay as takeOverServer requires), or null.
+async function otherRelay(): Promise<number | null> {
+  const pid = await recordedServerPid();
+  return pid && pid !== process.pid && alive(pid) && await ownsServerPid(pid) ? pid : null;
+}
+
 async function removeOwnRecord(): Promise<void> {
   try {
     const value = JSON.parse(await readFile(paths().supervisor, 'utf8')) as { pid?: number };
@@ -146,7 +153,13 @@ async function removeOwnRecord(): Promise<void> {
   } catch { /* no supervisor record */ }
 }
 
-export async function runSupervisor(cliPath: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+// keepRelay (`supervise --keep-relay`, what Windows' sign-in task runs,
+// autostart.ts): a relay this supervisor did not start is never stopped, not at
+// start and not later, so starting it can cut no session whatever raced it (a
+// launcher starting a relay meanwhile). While such a relay runs it only reports
+// (the cloud loop reads that relay) and looks again every interval; once that
+// relay is gone it starts and supervises its own.
+export async function runSupervisor(cliPath: string, options: { signal?: AbortSignal; keepRelay?: boolean } = {}): Promise<void> {
   const intervalMs = numberFromEnv('TEAMAI_SUPERVISOR_INTERVAL_MS', 10_000);
   const startupGraceMs = numberFromEnv('TEAMAI_SUPERVISOR_STARTUP_GRACE_MS', 10_000);
   const maxFailures = numberFromEnv('TEAMAI_SUPERVISOR_MAX_FAILURES', 3);
@@ -156,22 +169,35 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
   const initialBackoffMs = numberFromEnv('TEAMAI_SUPERVISOR_BACKOFF_MS', 1_000);
   const maxBackoffMs = numberFromEnv('TEAMAI_SUPERVISOR_MAX_BACKOFF_MS', 30_000);
   await claimSupervisorRecord();
-  try {
-    const taken = await takeOverServer(stopGraceMs);
-    if (taken) console.error(`[TeamAI] supervisor took over from unsupervised server pid=${taken}`);
-  } catch (error) { await removeOwnRecord(); throw error; }
+  if (!options.keepRelay) {
+    try {
+      const taken = await takeOverServer(stopGraceMs);
+      if (taken) console.error(`[TeamAI] supervisor took over from unsupervised server pid=${taken}`);
+    } catch (error) { await removeOwnRecord(); throw error; }
+  }
   let stopping = options.signal?.aborted ?? false; let child: ChildProcess | null = null; let backoffMs = initialBackoffMs;
+  let wake: () => void = () => undefined; const stopped = new Promise<void>((resolve) => { wake = resolve; });
+  let leftAlone: number | null = null;
   // TeamAI Cloud reporting rides on the supervisor, which is what launchd keeps
   // alive. It idles while the device is not linked, so linking later needs no
   // restart, and asks for approval while a PC announced with `teamai setup`
   // waits; its failures are its own and never touch the relay.
   const cloud = new AbortController();
   const cloudLoop = runCloudLoop({ signal: cloud.signal, idleWhenUnlinked: true }).catch((error: Error) => console.error(`[TeamAI] cloud: stopped: ${error.message}`));
-  const stop = (): void => { stopping = true; cloud.abort(); if (child) signalTerm(child); };
+  const stop = (): void => { stopping = true; wake(); cloud.abort(); if (child) signalTerm(child); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   options.signal?.addEventListener('abort', stop, { once: true });
   try {
     while (!stopping) {
+      // Looked at before every start, so a relay that won the port during a backoff is left alone too.
+      const other = options.keepRelay ? await otherRelay() : null;
+      if (other) {
+        if (other !== leftAlone) console.error(`[TeamAI] supervisor: leaving relay pid=${other} running (not started by this supervisor); reporting meanwhile, supervising once it stops`);
+        leftAlone = other; child = null;
+        await Promise.race([stopped, unrefWait(intervalMs)]);
+        continue;
+      }
+      leftAlone = null;
       child = spawn(process.execPath, [cliPath, 'server'], { stdio: 'inherit', env: process.env });
       const ended = closed(child); const health = new HealthFailureWindow(maxFailures, startupGraceMs);
       let restartForHealth = false;

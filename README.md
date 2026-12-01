@@ -254,18 +254,20 @@ password is stored. It has no time limit (the scheduler's 72-hour default is
 off), runs on battery, has the scheduler's restart on failure set (three tries,
 a minute apart), and never starts a second copy while one runs. It runs this
 install by absolute paths: `conhost.exe --headless "<node.exe>"
-"<checkout>\dist\src\cli.js" supervise`, where `node.exe` is the one that ran
-`on`. That is what the `teamai` command runs in the end, without `cmd.exe` and
+"<checkout>\dist\src\cli.js" supervise --keep-relay`, where `node.exe` is the
+one that ran `on`. That is what the `teamai` command runs in the end, without `cmd.exe` and
 without a PATH lookup at sign-in; `conhost --headless` keeps the console window
 out of sight. Nothing is downloaded at sign-in. Run `on` again after installing
 in another folder or moving Node: it replaces the task, so there is still one,
 with the new paths. A path with `%` or `"` in it is refused.
 
-`on` starts supervise at once only when nothing would be cut: not when a
-supervisor already runs, and not when a relay started by `tai` or a launcher
-runs, because supervise takes that relay over and its open sessions would end.
-Then the task starts it at the next sign-in; to start it now, close those
-sessions, run `teamai stop`, then `teamai autostart on`. `teamai cloud unlink`
+`on` also starts the task at once, unless a supervisor already runs. That cuts
+nothing: plain `teamai supervise` takes over a relay that already runs (and
+ends its open sessions), but `--keep-relay` never stops a relay it did not
+start, at start or later (not even one that stopped answering: `teamai
+restart` replaces that one). While a relay started by `tai` or a launcher runs, it
+leaves it alone and only reports (the TeamAI Cloud loop reads that relay); once
+that relay stops, it starts and supervises its own. `teamai cloud unlink`
 leaves the task, since supervise also runs the relay. To uninstall, run
 `teamai autostart off` before `scripts\install.cmd -Uninstall`.
 
@@ -309,6 +311,7 @@ teamai stop                                    # stop the relay
 teamai restart                                 # stop, start, open dashboard
 teamai server                                  # run the relay in the foreground
 teamai supervise                               # run and health-supervise the relay
+teamai supervise --keep-relay                  # same, but leave a relay it did not start running until it stops
 teamai tui                                     # dashboard only, no auto-start
 teamai codex-app bind                          # route Codex App through TeamAI
 teamai codex-app status
@@ -570,7 +573,7 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   when neither runs, it prints the command to run and starts nothing itself. On
   Windows, once the PC is linked (also when it already was), `setup` first runs
   `teamai autostart on`: it registers the sign-in task and starts supervise
-  unless a relay already runs, and says so in one line
+  (which leaves a running relay alone), and says so in one line
   ([Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart));
   `--no-autostart` skips that.
 - **Identification values.** The host name (sent only if it fits the server's
