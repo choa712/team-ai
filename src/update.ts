@@ -369,7 +369,8 @@ async function updateLocked(root: string, env: NodeJS.ProcessEnv, options: Updat
   } else if (await isAncestor(root, head, latest, env)) {
     const branch = (await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], env)).out.trim();
     log(`${branch ? `${branch} 브랜치` : '분리된 HEAD'}를 ${shortCommit(head)} → ${shortCommit(latest)} 로 앞으로 옮깁니다`);
-    const args = branch ? ['merge', '--ff-only', '--quiet', latest] : ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', latest];
+    // Untracked files git never overwrites; ignored ones it would by default, when main starts tracking their path.
+    const args = branch ? ['merge', '--ff-only', '--no-overwrite-ignore', '--quiet', latest] : ['-c', 'advice.detachedHead=false', 'checkout', '--no-overwrite-ignore', '--quiet', '--detach', latest];
     const moved = await git(root, args, env, 'shown');
     if (moved.code !== 0 || await revParse(root, 'HEAD', env) !== latest) throw new Error(`${shortCommit(latest)} 로 옮기지 못했습니다 (git ${branch ? 'merge --ff-only' : 'checkout --detach'} 종료 코드 ${moved.code}). 위의 git 메시지를 봅니다. 빌드는 그대로입니다`);
     outcome = 'updated';

@@ -112,6 +112,20 @@ test('uncommitted changes to tracked files: refused with the files named, before
   assert.equal(existsSync(join(f.root, '.git', 'FETCH_HEAD')), false);
 });
 
+test('an ignored local file that main starts tracking is not overwritten: the move stops, on a branch or detached', async () => {
+  for (const detached of [false, true]) {
+    const f = await fixture(); const calls: string[] = [];
+    if (detached) git(f.root, 'checkout', '-q', '--detach');
+    await mkdir(join(f.root, 'dist'), { recursive: true }); await writeFile(join(f.root, 'dist', 'notes.txt'), 'local only\n');
+    await mkdir(join(f.seed, 'dist'), { recursive: true }); await writeFile(join(f.seed, 'dist', 'notes.txt'), 'from main\n');
+    git(f.seed, 'add', '-f', 'dist/notes.txt'); git(f.seed, 'commit', '-qm', 'track dist/notes.txt'); git(f.seed, 'push', '-q', join(f.host, 'choa712', 'team-ai.git'), 'main');
+    const head = f.head();
+    await assert.rejects(update(f.root, calls), /로 옮기지 못했습니다 \(git (merge --ff-only|checkout --detach) 종료 코드 [1-9][0-9]*\)/);
+    assert.equal(await readFile(join(f.root, 'dist', 'notes.txt'), 'utf8'), 'local only\n', detached ? 'detached' : 'branch');
+    assert.equal(f.head(), head); assert.equal(calls.length, 0);
+  }
+});
+
 test('a checkout that cannot move forward (its own commits): refused, nothing changed', async () => {
   const f = await fixture(); const calls: string[] = [];
   await writeFile(join(f.root, 'b.txt'), 'local\n'); git(f.root, 'add', 'b.txt'); git(f.root, 'commit', '-qm', 'local');
