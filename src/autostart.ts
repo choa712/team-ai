@@ -212,22 +212,25 @@ const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가
 // Starts the task now unless a supervisor already runs. Starting cuts nothing:
 // the task runs `supervise --keep-relay`, which never stops a relay it did not
 // start, whatever starts one meanwhile (supervisor.ts); it reports while that relay runs.
-async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<string> {
+async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<AutostartResult> {
+  const done = (ok: boolean, line: string): AutostartResult => ({ ok, lines: [`${registered}. ${line}`] });
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;
   const running = await supervisor();
-  if (running) return `${registered}. teamai supervise(pid ${running})가 이미 돌고 있어 새로 띄우지 않았습니다.`;
-  if (options.signal?.aborted) return `${registered}. 멈추라고 해서 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.`;
+  if (running) return done(true, `teamai supervise(pid ${running})가 이미 돌고 있어 새로 띄우지 않았습니다.`);
   const relay = await (options.relayPid ?? runningRelay)();
   const kept = relay ? ` 이미 도는 중계(pid ${relay})는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.` : '';
+  // Looked at right before the start, after every wait above.
+  if (options.signal?.aborted) return done(true, '멈추라고 해서 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.');
   const started = await run(schtasks, ['/Run', '/TN', name]);
-  if (started.code !== 0) return `${registered}. 지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`;
+  // Registered but not started: `on` fails (exit 1); setup, which only prints the line, does not.
+  if (started.code !== 0) return done(false, `지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`);
   const waitMs = options.waitMs ?? 15_000; const pause = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // Both the pauses and the clock count: on Windows a look can itself take a second (supervisor.ts reads the start time through PowerShell).
   const deadline = Date.now() + waitMs;
   for (let waited = 0; ; waited += 500) {
     const pid = await supervisor();
-    if (pid) return `${registered}. 지금 띄웠습니다 (teamai supervise pid ${pid}).${kept}`;
-    if (waited >= waitMs || Date.now() >= deadline || options.signal?.aborted) return `${registered}. 지금 띄우라고 했지만 ${Math.round(waitMs / 1000)}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`;
+    if (pid) return done(true, `지금 띄웠습니다 (teamai supervise pid ${pid}).${kept}`);
+    if (waited >= waitMs || Date.now() >= deadline || options.signal?.aborted) return done(false, `지금 띄우라고 했지만 ${Math.round(waitMs / 1000)}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`);
     await pause(500);
   }
 }
@@ -277,7 +280,7 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   if (created.code !== 0) throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
-  return { ok: true, lines: [await startNow(registered, options, run, schtasks, name)] };
+  return startNow(registered, options, run, schtasks, name);
 }
 
 export async function autostartOff(options: AutostartOptions = {}): Promise<AutostartResult> {

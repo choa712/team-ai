@@ -192,10 +192,11 @@ test('on starts supervise now unless one runs; a running relay is left alone, si
   assert.equal(runs(s), 0);
   // The start fails, or nothing names itself in time: still registered, and said so.
   s = scheduler({ run: 1 });
-  assert.deepEqual((await autostartOn(windows(s))).lines, [`${registered}. 지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 1). 다음 로그인 때 뜹니다.`]);
+  // Registered but not started: `on` fails, so the command exits 1.
+  assert.deepEqual(await autostartOn(windows(s)), { ok: false, lines: [`${registered}. 지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 1). 다음 로그인 때 뜹니다.`] });
   s = scheduler();
   result = await autostartOn(windows(s, { waitMs: 1_000 }));
-  assert.deepEqual(result, { ok: true, lines: [`${registered}. 지금 띄우라고 했지만 1초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`] });
+  assert.deepEqual(result, { ok: false, lines: [`${registered}. 지금 띄우라고 했지만 1초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`] });
   assert.equal(s.tasks.size, 1);
 });
 
@@ -266,6 +267,13 @@ test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one
   const stopped = scheduler(); const controller = new AbortController(); controller.abort();
   assert.equal(await setupAutostart('win32', false, windows(stopped))!(controller.signal), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (멈추라고 해서 등록하지 않았습니다). 고칠 명령: teamai autostart on');
   assert.equal(stopped.calls.some((c) => c.args[0] === '/Create' || c.args[0] === '/Run'), false);
+  // Stopped while it looked at what runs, after registering: the task is not started.
+  const late = scheduler(); const lateStop = new AbortController();
+  const line = await setupAutostart('win32', false, windows(late, { relayPid: async () => { lateStop.abort(); return null; } }))!(lateStop.signal);
+  assert.equal(line, `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. 멈추라고 해서 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.`);
+  assert.equal(late.calls.some((c) => c.args[0] === '/Run'), false);
+  // A start that failed is still one line for setup, which goes on.
+  assert.match(await setupAutostart('win32', false, windows(scheduler({ run: 1 })))!(), /지금 띄우지는 못했습니다 \(schtasks \/Run 종료 코드 1\)/);
   const failing = setupAutostart('win32', false, windows(scheduler({ create: { code: 1, out: '', err: 'ERROR: Access is denied.' } })))!;
   assert.equal(await failing(), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다 (schtasks 종료 코드 1: ERROR: Access is denied.)). 고칠 명령: teamai autostart on');
 });
