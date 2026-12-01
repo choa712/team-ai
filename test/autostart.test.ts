@@ -267,6 +267,11 @@ test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one
   const stopped = scheduler(); const controller = new AbortController(); controller.abort();
   assert.equal(await setupAutostart('win32', false, windows(stopped))!(controller.signal), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (멈추라고 해서 등록하지 않았습니다). 고칠 명령: teamai autostart on');
   assert.equal(stopped.calls.some((c) => c.args[0] === '/Create' || c.args[0] === '/Run'), false);
+  // Stopped at any await before the registration (here while whoami answers): /Create is not called.
+  const early = scheduler(); const earlyStop = new AbortController();
+  const asking: Runner = async (file, args) => { if (file.endsWith('whoami.exe')) earlyStop.abort(); return early.run(file, args); };
+  assert.match(await setupAutostart('win32', false, windows(early, { run: asking }))!(earlyStop.signal), /멈추라고 해서 등록하지 않았습니다/);
+  assert.equal(early.calls.some((c) => c.args[0] === '/Create'), false);
   // Stopped while it looked at what runs, after registering: the task is not started.
   const late = scheduler(); const lateStop = new AbortController();
   const line = await setupAutostart('win32', false, windows(late, { relayPid: async () => { lateStop.abort(); return null; } }))!(lateStop.signal);

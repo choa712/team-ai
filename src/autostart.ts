@@ -204,6 +204,14 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
 }
 
+// The rule for a stopped setup (Ctrl-C): every schtasks call that changes
+// something (/Create, /Run) goes through here, which looks at the signal right
+// before the call with nothing awaited in between, so no stop can slip past it.
+const STOPPED = '멈추라고 해서';
+function changing(options: AutostartOptions, run: Runner, schtasks: string, args: string[]): Promise<RunResult> | null {
+  return options.signal?.aborted ? null : run(schtasks, args);
+}
+
 // A relay running now (started by tai or a launcher), only to say it is left alone.
 async function runningRelay(): Promise<number | null> { const pid = await recordedServerPid(); return pid && await ownsServerPid(pid) ? pid : null; }
 
@@ -219,9 +227,9 @@ async function startNow(registered: string, options: AutostartOptions, run: Runn
   if (running) return done(true, `teamai supervise(pid ${running})가 이미 돌고 있어 새로 띄우지 않았습니다.`);
   const relay = await (options.relayPid ?? runningRelay)();
   const kept = relay ? ` 이미 도는 중계(pid ${relay})는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.` : '';
-  // Looked at right before the start, after every wait above.
-  if (options.signal?.aborted) return done(true, '멈추라고 해서 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.');
-  const started = await run(schtasks, ['/Run', '/TN', name]);
+  const starting = changing(options, run, schtasks, ['/Run', '/TN', name]);
+  if (!starting) return done(true, `${STOPPED} 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.`);
+  const started = await starting;
   // Registered but not started: `on` fails (exit 1); setup, which only prints the line, does not.
   if (started.code !== 0) return done(false, `지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`);
   const waitMs = options.waitMs ?? 15_000; const pause = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -274,9 +282,8 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   if (platform !== 'win32') return { ok: false, lines: [`${OTHER_OS}.`] };
   const env = options.env ?? process.env; const schtasks = system32(env, 'schtasks.exe');
   const target = await windowsTarget(options, env, run); const name = taskName(target.sid);
-  if (options.signal?.aborted) throw new Error('멈추라고 해서 등록하지 않았습니다');
   // /F replaces this user's task: running `on` again leaves one task, with this install's paths.
-  const created = await withTaskFile(taskXml(target), (file) => run(schtasks, ['/Create', '/TN', name, '/XML', file, '/F']));
+  const created = await withTaskFile(taskXml(target), (file) => changing(options, run, schtasks, ['/Create', '/TN', name, '/XML', file, '/F']) ?? Promise.reject(new Error(`${STOPPED} 등록하지 않았습니다`)));
   if (created.code !== 0) throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
