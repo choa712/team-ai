@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -193,6 +193,31 @@ test('a stop while the install script runs ends its whole tree, and the update h
   // Ended, and the lock with it: the next update runs.
   assert.equal(existsSync(join(git(f.root, 'rev-parse', '--absolute-git-dir'), 'teamai-update.install.json')), false);
   assert.equal((await update(f.root, calls)).result.outcome, 'rebuilt');
+});
+
+test('a process under the install script that ignores a stop and closes its output is ended too, stopped or not', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture(); const calls: string[] = [];
+  await mkdir(join(f.root, 'scripts'));
+  const survivor = join(f.base, 'survivor.pid');
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const settle = async (pid: number): Promise<boolean> => { for (let waited = 0; waited < 3_000 && alive(pid); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50)); return alive(pid); };
+  // A child that ignores SIGTERM and lets go of the pipes, as a build step could.
+  const script = (tail: string): string => `#!/bin/sh\nsh -c 'trap "" TERM; exec >/dev/null 2>&1; echo $$ > ../survivor.tmp; mv ../survivor.tmp ../survivor.pid; exec sleep 60' &\n${tail}\n`;
+  // Stopped while it runs.
+  await writeFile(join(f.root, 'scripts', 'install.sh'), script('sleep 30'));
+  const running = runUpdate({ root: f.root, log: () => {} });
+  for (let waited = 0; !existsSync(survivor) && waited < 10_000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+  const first = Number((await readFile(survivor, 'utf8')).trim()); await rm(survivor);
+  process.emit('SIGTERM', 'SIGTERM');
+  await assert.rejects(running, /설치 스크립트를 멈췄습니다 \(SIGTERM\)/);
+  assert.equal(await settle(first), false, 'the process that ignored the stop was left running');
+  // Finished normally, a straggler left behind: ended as well before the lock goes.
+  await writeFile(join(f.root, 'scripts', 'install.sh'), script('while [ ! -f ../survivor.pid ]; do sleep 0.05; done'));
+  assert.equal((await runUpdate({ root: f.root, log: () => {} })).outcome, 'rebuilt');
+  const second = Number((await readFile(survivor, 'utf8')).trim());
+  assert.equal(await settle(second), false, 'a straggler outlived the install');
+  assert.equal(existsSync(join(git(f.root, 'rev-parse', '--absolute-git-dir'), 'teamai-update.install.json')), false);
+  assert.equal(calls.length, 0);
 });
 
 test('an install script left running by an updater killed outright keeps the next update out until it ends', { skip: process.platform === 'win32' }, async () => {

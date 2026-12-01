@@ -273,7 +273,23 @@ async function runInstall(root: string, env: NodeJS.ProcessEnv, marker: string):
     throw new Error(`설치 기록(${marker})을 쓰지 못해 설치 스크립트를 시작하지 않았습니다. 체크아웃은 이미 옮겨졌을 수 있습니다: ${firstLine((error as Error).message)}`);
   }
   child.stdin?.end('go\n');
-  try { return await ended; } finally { await rm(marker, { force: true }); }
+  try { return await ended; } finally { if (await endGroup(child.pid, group)) await rm(marker, { force: true }); }
+}
+
+// Once the gate has closed, whatever is left of its process group (macOS,
+// Linux) is asked to end, then made to: a process under it that ignored a stop
+// and closed its output outlives the gate unseen. True when nothing of it is
+// left; otherwise the record stays and the next update waits for it. On
+// Windows a stop already ends the whole tree by force (taskkill /T /F).
+async function endGroup(pid: number, group: boolean): Promise<boolean> {
+  if (!group) return true;
+  const left = (): boolean => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+  for (const [signal, waitMs] of [['SIGTERM', 3_000], ['SIGKILL', 2_000]] as const) {
+    if (!left()) return true;
+    try { process.kill(-pid, signal); } catch { return true; }
+    for (let waited = 0; waited < waitMs && left(); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !left();
 }
 
 // The install script a previous update left running, or null: its updater was
