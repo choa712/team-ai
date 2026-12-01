@@ -10,7 +10,7 @@
     "tax": "dist/src/bin/tax.js",
     "tag": "dist/src/bin/tag.js"
   },
-  "files": ["dist/src", "LICENSE", "NOTICE", "README.md", "SECURITY.md"],
+  "files": ["dist/src", "dist/build-info.json", "LICENSE", "NOTICE", "README.md", "SECURITY.md"],
   "scripts": {
     "build": "node scripts/stamp-build.mjs --clear && tsc -p tsconfig.json && node scripts/stamp-build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
