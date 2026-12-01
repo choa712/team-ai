@@ -1,0 +1,256 @@
+// `teamai update`, its doctor line and the build's version string. Every git
+// here works on temporary repositories: no user or system git config (hooks,
+// signing, url rewrites) and no location variable a hook running the tests may
+// set reaches it. The "GitHub" these checkouts fetch from is a bare repository
+// on disk, reached through a url.<path>.insteadOf rewrite of
+// https://github.com/, so the remote URLs are the real shapes and nothing goes
+// over the network. The install script is a stand-in that writes the stamp.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import test from 'node:test';
+import { formatDoctorLine, runDoctor } from '../src/doctor.js';
+import { installCommand, installRoot, isOurRemoteUrl, runUpdate, updateNotice, type InstallResult } from '../src/update.js';
+import { formatVersion, readBuildInfo, SERVER_VERSION } from '../src/version.js';
+
+const sandbox = await realpath(await mkdtemp(join(tmpdir(), 'teamai-update-')));
+await writeFile(join(sandbox, 'gitconfig'), '');
+Object.assign(process.env, { GIT_CONFIG_GLOBAL: join(sandbox, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid', TEAMAI_HOME: join(sandbox, 'teamai-home') });
+for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX']) delete process.env[name];
+
+function git(cwd: string, ...args: string[]): string {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+const short = (sha: string): string => sha.slice(0, 7);
+
+let cases = 0;
+async function fixture(owner = 'choa712') {
+  const base = join(sandbox, `case-${++cases}`);
+  const host = join(base, 'github');
+  const bare = join(host, owner, 'team-ai.git');
+  await mkdir(bare, { recursive: true }); git(bare, 'init', '-q', '--bare', '-b', 'main');
+  const seed = join(base, 'seed'); await mkdir(seed); git(seed, 'init', '-q', '-b', 'main');
+  await writeFile(join(seed, 'package.json'), JSON.stringify({ name: 'teamai-cli', version: '0.1.0' }));
+  await writeFile(join(seed, '.gitignore'), 'dist/\n'); await writeFile(join(seed, 'a.txt'), 'one\n');
+  git(seed, 'add', '.'); git(seed, 'commit', '-qm', 'one'); git(seed, 'push', '-q', bare, 'main');
+  // A folder name with a space and Korean, as under a Windows profile.
+  const root = join(base, '설치 폴더');
+  git(base, 'clone', '-q', bare, root);
+  git(root, 'remote', 'set-url', 'origin', `https://github.com/${owner}/team-ai.git`);
+  git(root, 'config', `url.${host}/.insteadOf`, 'https://github.com/');
+  const publish = async (text: string): Promise<string> => { await writeFile(join(seed, 'a.txt'), `${text}\n`); git(seed, 'commit', '-qam', text); git(seed, 'push', '-q', bare, 'main'); return git(seed, 'rev-parse', 'HEAD'); };
+  return { base, host, root, seed, publish, head: (): string => git(root, 'rev-parse', 'HEAD') };
+}
+
+// The install script's stand-in: what install.sh leaves behind (a build and its stamp), and a record that it ran.
+function fakeInstall(calls: string[], result: Partial<InstallResult> = {}) {
+  return async (root: string): Promise<InstallResult> => {
+    calls.push(root);
+    await mkdir(join(root, 'dist', 'src'), { recursive: true }); await writeFile(join(root, 'dist', 'src', 'cli.js'), '');
+    await writeFile(join(root, 'dist', 'build-info.json'), JSON.stringify({ commit: git(root, 'rev-parse', 'HEAD'), dirty: false }));
+    return { code: 0, step: null, ...result };
+  };
+}
+async function update(root: string, calls: string[], extra: Partial<Parameters<typeof runUpdate>[0]> = {}): Promise<{ result: Awaited<ReturnType<typeof runUpdate>>; out: string[] }> {
+  const out: string[] = [];
+  const result = await runUpdate({ root, log: (line) => out.push(line), install: fakeInstall(calls), ...extra });
+  return { result, out };
+}
+// Everything a refused or read-only run must leave as it was: the commit, every ref, FETCH_HEAD and the files.
+const snapshot = async (root: string): Promise<string> => [git(root, 'rev-parse', 'HEAD'), git(root, 'for-each-ref'), existsSync(join(root, '.git', 'FETCH_HEAD')) ? await readFile(join(root, '.git', 'FETCH_HEAD'), 'utf8') : 'no FETCH_HEAD', git(root, 'status', '--porcelain')].join('\n');
+
+test('up to date: says so, and runs the install only when the build is not of this commit', async () => {
+  const f = await fixture(); const calls: string[] = []; const head = f.head();
+  await writeFile(join(f.root, 'notes.txt'), 'untracked files do not block an update\n');
+  const first = await update(f.root, calls);
+  assert.equal(first.result.outcome, 'rebuilt'); assert.equal(calls.length, 1); assert.equal(f.head(), head);
+  assert.ok(first.out.includes(`이미 최신입니다 (${short(head)})`), first.out.join('\n'));
+  assert.match(first.out.join('\n'), /빌드가 이 커밋이 아닙니다 \(빌드 기록 없음\)/);
+  const second = await update(f.root, calls);
+  assert.equal(second.result.outcome, 'current'); assert.equal(calls.length, 1);
+  assert.ok(second.out.includes(`빌드도 이 커밋입니다 (TeamAI 0.1.0+${short(head)})`), second.out.join('\n'));
+});
+
+test('behind: moves the branch forward only, then runs the install script', async () => {
+  const f = await fixture(); const calls: string[] = []; const old = f.head();
+  const next = await f.publish('two');
+  const { result, out } = await update(f.root, calls);
+  assert.deepEqual([result.outcome, result.from, result.to, result.version], ['updated', old, next, `0.1.0+${short(next)}`]);
+  assert.equal(f.head(), next); assert.equal(git(f.root, 'symbolic-ref', '--short', 'HEAD'), 'main');
+  assert.deepEqual(calls, [f.root]);
+  assert.ok(out.includes(`main 브랜치를 ${short(old)} → ${short(next)} 로 앞으로 옮깁니다`), out.join('\n'));
+  assert.ok(out.includes(`갱신했습니다: ${short(old)} → ${short(next)} (TeamAI 0.1.0+${short(next)})`), out.join('\n'));
+  assert.equal(await readFile(join(f.root, 'a.txt'), 'utf8'), 'two\n');
+});
+
+test('a detached HEAD moves forward and stays detached', async () => {
+  const f = await fixture(); const calls: string[] = [];
+  git(f.root, 'checkout', '-q', '--detach');
+  const next = await f.publish('two');
+  assert.equal((await update(f.root, calls)).result.outcome, 'updated');
+  assert.equal(f.head(), next);
+  assert.notEqual(spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: f.root }).status, 0);
+});
+
+test('uncommitted changes to tracked files: refused with the files named, before anything is fetched', async () => {
+  const f = await fixture(); const calls: string[] = [];
+  await f.publish('two'); await writeFile(join(f.root, 'a.txt'), 'a local edit\n');
+  const before = await snapshot(f.root);
+  await assert.rejects(update(f.root, calls), (error: Error) => /커밋하지 않은 변경이 있어 갱신하지 않았습니다/.test(error.message) && / M a\.txt/.test(error.message));
+  assert.equal(await snapshot(f.root), before); assert.equal(calls.length, 0);
+  assert.equal(existsSync(join(f.root, '.git', 'FETCH_HEAD')), false);
+});
+
+test('a checkout that cannot move forward (its own commits): refused, nothing changed', async () => {
+  const f = await fixture(); const calls: string[] = [];
+  await writeFile(join(f.root, 'b.txt'), 'local\n'); git(f.root, 'add', 'b.txt'); git(f.root, 'commit', '-qm', 'local');
+  const local = f.head(); await f.publish('two');
+  await assert.rejects(update(f.root, calls), /갈라져 있어 앞으로만 옮길 수 없습니다\. 아무것도 바꾸지 않았습니다/);
+  assert.equal(f.head(), local); assert.equal(calls.length, 0);
+  assert.equal(git(f.root, 'status', '--porcelain'), '');
+});
+
+test('the remote must be choa712/team-ai: soulduse alone is refused with the command to add it, and never fetched', async () => {
+  const f = await fixture('soulduse'); const calls: string[] = [];
+  await f.publish('two'); const before = await snapshot(f.root);
+  await assert.rejects(update(f.root, calls), (error: Error) => error.message.includes('이 체크아웃에 choa712/team-ai 원격이 없습니다 (있는 원격: origin)')
+    && error.message.includes(`추가하는 명령: git -C "${f.root}" remote add choa712 https://github.com/choa712/team-ai.git`));
+  assert.equal(await snapshot(f.root), before); assert.equal(calls.length, 0);
+  assert.equal(existsSync(join(f.root, '.git', 'FETCH_HEAD')), false);
+});
+
+test('with soulduse as origin and choa712 under another name, only the choa712 remote is fetched', async () => {
+  const f = await fixture('choa712'); const calls: string[] = [];
+  const upstream = join(f.host, 'soulduse', 'team-ai.git'); await mkdir(upstream, { recursive: true });
+  git(f.base, 'clone', '-q', '--bare', join(f.host, 'choa712', 'team-ai.git'), upstream);
+  git(f.root, 'remote', 'rename', 'origin', 'fork');
+  git(f.root, 'remote', 'add', 'origin', 'https://github.com/soulduse/team-ai.git');
+  const next = await f.publish('two');
+  assert.equal((await update(f.root, calls)).result.outcome, 'updated');
+  assert.equal(f.head(), next);
+  assert.match(await readFile(join(f.root, '.git', 'FETCH_HEAD'), 'utf8'), /branch 'main' of .*\/github\/choa712\/team-ai\n$/);
+  assert.equal(git(f.root, 'for-each-ref', 'refs/remotes/origin'), '');
+});
+
+test('the install script failing is reported with its step and how to run it again', async () => {
+  const f = await fixture(); const calls: string[] = []; const next = await f.publish('two');
+  const out: string[] = [];
+  await assert.rejects(runUpdate({ root: f.root, log: (line) => out.push(line), install: fakeInstall(calls, { code: 2, step: 'Building' }) }), (error: Error) =>
+    error.message.includes(`설치 스크립트가 "Building" 단계에서 실패했습니다 (종료 코드 2). 체크아웃은 이미 ${short(next)} 에 있고`) && error.message.includes('./scripts/install.sh --no-shell 를 다시 실행합니다'));
+  assert.ok(out.includes('설치 스크립트를 실행합니다: ./scripts/install.sh --no-shell'));
+});
+
+test('git, node, npm or bash missing from PATH: named, before anything is fetched or moved', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture(); const calls: string[] = []; await f.publish('two');
+  const gitPath = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  const onlyGit = join(f.base, 'only-git'); await mkdir(onlyGit);
+  await writeFile(join(onlyGit, 'git'), `#!/bin/sh\nexec "${gitPath}" "$@"\n`); await chmod(join(onlyGit, 'git'), 0o755);
+  const before = await snapshot(f.root);
+  await assert.rejects(update(f.root, calls, { env: { ...process.env, PATH: onlyGit } }), /^Error: node, npm, bash 명령을 찾지 못했습니다 \(PATH 에 없습니다\)\. Node\.js 20 이상을 설치한 뒤 새 터미널에서/);
+  const empty = join(f.base, 'empty'); await mkdir(empty);
+  await assert.rejects(update(f.root, calls, { env: { ...process.env, PATH: empty } }), /git 명령을 찾지 못했습니다 \(PATH 에 없습니다\)\. Git을 설치한 뒤/);
+  assert.equal(await snapshot(f.root), before); assert.equal(calls.length, 0);
+});
+
+test('update --check and doctor: one line on what is newer, and nothing changes', async () => {
+  const f = await fixture(); const calls: string[] = [];
+  await update(f.root, calls); const built = f.head();
+  const lines = async (): Promise<string[]> => (await updateNotice(f.root)).map(formatDoctorLine);
+  assert.deepEqual(await lines(), [`[정상] 업데이트: choa712/team-ai main 과 같은 커밋입니다 (${short(built)})`]);
+  const next = await f.publish('two'); let before = await snapshot(f.root);
+  assert.deepEqual(await lines(), [`[안내] 업데이트: 새 판이 있습니다 (지금 ${short(built)}, 새 판 ${short(next)}). 고칠 명령: teamai update`]);
+  assert.equal(await snapshot(f.root), before);
+  // A tracked change is said too: update would refuse it.
+  await writeFile(join(f.root, 'a.txt'), 'edit\n');
+  assert.equal((await lines())[1], '[안내] 업데이트: 커밋하지 않은 변경이 있어 teamai update 가 거절합니다 (a.txt). 할 일: 그 변경을 커밋하거나 다른 곳에 옮깁니다');
+  git(f.root, 'checkout', '--', 'a.txt');
+  // A pull without the install script: the checkout is current, the build is not.
+  git(f.root, 'pull', '-q', '--ff-only'); before = await snapshot(f.root);
+  assert.deepEqual(await lines(), [`[안내] 업데이트: 빌드가 받아 둔 커밋(${short(next)})과 다릅니다 (빌드 ${short(built)}). 고칠 명령: teamai update`]);
+  assert.equal(await snapshot(f.root), before);
+  // Offline: one neutral line, never a problem.
+  git(f.root, 'config', `url.${join(f.base, 'nowhere')}/.insteadOf`, 'https://github.com/'); git(f.root, 'config', '--unset', `url.${f.host}/.insteadOf`);
+  assert.deepEqual(await lines(), ['[안내] 업데이트: choa712/team-ai main 에 새 커밋이 있는지 확인하지 못했습니다 (원격 origin 에 닿지 못했습니다)']);
+  // Doctor carries the same line; it stays read-only and does not make doctor fail.
+  const doctor = (await runDoctor({ installRoot: f.root, readHost: () => Promise.reject(new Error('no host')) })).filter((line) => line.area === '업데이트');
+  assert.deepEqual(doctor.map((line) => line.level), ['info']);
+  assert.equal(await snapshot(f.root), before);
+});
+
+test('doctor: a remote that never answers is cut at the timeout, the ssh under git with it', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture();
+  git(f.root, 'remote', 'set-url', 'origin', 'ssh://git@example.invalid/choa712/team-ai.git');
+  // An ssh that records its pid and then hangs, as one waiting on a passphrase or a dead route would.
+  const pidFile = join(f.base, 'ssh.pid'); const ssh = join(f.base, 'hanging-ssh');
+  await writeFile(ssh, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n`); await chmod(ssh, 0o755);
+  const started = Date.now();
+  const lines = (await updateNotice(f.root, { timeoutMs: 1_000, env: { ...process.env, GIT_SSH_COMMAND: ssh } })).map(formatDoctorLine);
+  assert.ok(Date.now() - started < 10_000);
+  assert.deepEqual(lines, ['[안내] 업데이트: choa712/team-ai main 에 새 커밋이 있는지 확인하지 못했습니다 (원격 origin 에 닿지 못했습니다)']);
+  const pid = Number((await readFile(pidFile, 'utf8')).trim());
+  for (let waited = 0; waited < 3_000 && (() => { try { process.kill(pid, 0); return true; } catch { return false; } })(); waited += 50) await new Promise((r) => setTimeout(r, 50));
+  assert.throws(() => process.kill(pid, 0), 'the hanging ssh was left running');
+});
+
+test('doctor and update need a checkout of choa712/team-ai', async () => {
+  const f = await fixture('soulduse');
+  assert.deepEqual((await updateNotice(f.root)).map(formatDoctorLine), [`[안내] 업데이트: 이 체크아웃에 choa712/team-ai 원격이 없습니다 (있는 원격: origin). 새 커밋을 확인하지 못했습니다. 고칠 명령: git -C "${f.root}" remote add choa712 https://github.com/choa712/team-ai.git`]);
+  const plain = join(f.base, 'plain'); await mkdir(plain);
+  assert.match(formatDoctorLine((await updateNotice(plain))[0]!), /^\[안내\] 업데이트: 설치 폴더 .* 를 git 체크아웃으로 쓸 수 없습니다 \(/);
+  await assert.rejects(update(plain, []), /git 체크아웃으로 쓸 수 없습니다.*git clone 으로 받아/);
+  // A folder inside another checkout is not a checkout of its own.
+  const inner = join(f.root, 'inner'); await mkdir(inner);
+  await assert.rejects(update(inner, []), /다른 저장소 안에 있는 폴더입니다/);
+});
+
+test('the install root is the checkout a dist/src build runs from; a source run has none', async () => {
+  const f = await fixture();
+  const file = join(f.root, 'dist', 'src', 'cli.js'); await mkdir(join(f.root, 'dist', 'src'), { recursive: true }); await writeFile(file, '');
+  assert.equal(await installRoot(pathToFileURL(file).href), f.root);
+  assert.equal(await installRoot(new URL('../src/update.ts', import.meta.url).href), null);
+  await writeFile(join(f.root, 'package.json'), JSON.stringify({ name: 'something-else' }));
+  assert.equal(await installRoot(pathToFileURL(file).href), null);
+});
+
+test('which remote URLs are choa712/team-ai', () => {
+  for (const url of ['https://github.com/choa712/team-ai.git', 'https://github.com/choa712/team-ai', 'https://github.com/Choa712/Team-AI.git/', 'git@github.com:choa712/team-ai.git', 'git@github-choa712:choa712/team-ai.git', 'ssh://git@github.com/choa712/team-ai.git', 'ssh://git@github.com:22/choa712/team-ai', 'https://user@github.com/choa712/team-ai.git']) assert.equal(isOurRemoteUrl(url), true, url);
+  for (const url of ['https://github.com/soulduse/team-ai.git', 'https://github.com/xchoa712/team-ai.git', 'https://github.com/choa712/team-ai-other.git', 'https://evil.example/x/choa712/team-ai.git', 'http://github.com/choa712/team-ai.git', 'git://github.com/choa712/team-ai.git', '/srv/git/choa712/team-ai.git', 'file:///srv/choa712/team-ai.git', 'C:choa712/team-ai', '../choa712/team-ai.git']) assert.equal(isOurRemoteUrl(url), false, url);
+});
+
+test('the install command: an argument list, the folder as one argument whatever its characters', async () => {
+  const root = 'C:\\Users\\홍 길동\\team ai';
+  const windows = installCommand(root, 'win32', { SystemRoot: 'C:\\Windows' });
+  assert.deepEqual(windows, { file: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\Users\\홍 길동\\team ai\\scripts\\install.ps1'], display: 'scripts\\install.cmd' });
+  // An install that went to its own folder (-UserBin) goes there again.
+  const userBin = join(sandbox, 'user-bin'); await mkdir(userBin, { recursive: true }); await writeFile(join(userBin, 'teamai.cmd'), '');
+  assert.deepEqual(installCommand(root, 'win32', { SystemRoot: 'C:\\Windows', TEAMAI_BIN_DIR: userBin }).args.slice(-1), ['-UserBin']);
+  assert.deepEqual(installCommand('/Users/홍 길동/team ai', 'darwin', {}), { file: 'bash', args: ['/Users/홍 길동/team ai/scripts/install.sh', '--no-shell'], display: './scripts/install.sh --no-shell' });
+});
+
+test('the version names the build: package version and commit, in the shape TeamAI Cloud takes', async () => {
+  const commit = `7b2d0f6${'0'.repeat(33)}`;
+  // routes/collectors.ts, routes/announce.ts and report/schema.ts all take this pattern.
+  assert.equal(SERVER_VERSION.source, '^[0-9A-Za-z.+-]{1,32}$');
+  for (const [version, dirty, expected] of [['0.1.0', false, '0.1.0+7b2d0f6'], ['0.1.0', true, '0.1.0+7b2d0f6.dirty'], ['1.0.0+meta', false, '1.0.0+meta.7b2d0f6'], ['1.2.3-beta.10000000000000000', false, '1.2.3-beta.10000000000000000']] as const) {
+    const formatted = formatVersion(version, { commit, dirty });
+    assert.equal(formatted, expected); assert.match(formatted, SERVER_VERSION);
+  }
+  assert.equal(formatVersion('0.1.0', null), '0.1.0');
+  const file = join(sandbox, 'build-info.json');
+  await writeFile(file, JSON.stringify({ commit, dirty: false })); assert.deepEqual(await readBuildInfo(file), { commit, dirty: false });
+  await writeFile(file, JSON.stringify({ commit: 'not-a-commit' })); assert.equal(await readBuildInfo(file), null);
+  assert.equal(await readBuildInfo(join(sandbox, 'missing.json')), null);
+  // A source run has no stamp: the package version alone. `update` there has no install to move.
+  const repo = fileURLToPath(new URL('..', import.meta.url)); const cli = join(repo, 'src', 'cli.ts');
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', cli, ...args], { cwd: repo, encoding: 'utf8' });
+  const version = run('--version');
+  assert.equal(version.status, 0, version.stderr); assert.equal(version.stdout.trim(), JSON.parse(await readFile(join(repo, 'package.json'), 'utf8')).version);
+  const refused = run('update');
+  assert.equal(refused.status, 1); assert.match(refused.stderr, /teamai: 이 teamai 는 설치 폴더의 빌드\(dist\/src\)에서 실행되지 않아/);
+});

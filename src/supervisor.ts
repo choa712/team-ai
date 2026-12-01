@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { loadConfig, paths } from './storage.js';
 import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile } from './runtime.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
-import { runCloudLoop } from './cloud.js';
+import { recordedCloudRunPid, runCloudLoop } from './cloud.js';
 
 const numberFromEnv = (name: string, fallback: number): number => {
   const parsed = Number(process.env[name]);
@@ -102,6 +102,10 @@ export async function recordedSupervisorPid(): Promise<number | null> {
   const started = startedBy(record.pid, record.startedAt);
   return (started ?? isSupervisorCommandLine(processCommandLine(record.pid))) ? record.pid : null;
 }
+
+// The process that sends TeamAI Cloud reports, or null: a supervisor, or
+// `teamai cloud run`. The relay that `teamai start` runs reports nothing.
+export async function reportingPid(): Promise<number | null> { return await recordedSupervisorPid() ?? await recordedCloudRunPid(); }
 
 // Take supervisor.json for this supervisor, or throw when another one holds it.
 // The record is created exclusively ('wx'), so two supervisors starting at once

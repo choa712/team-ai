@@ -23,6 +23,8 @@ export const paths = () => ({
   // Not cloud.json: builds before the team share kept their TeamClaude Cloud key
   // there. Machines that update still have that file; it is never read or written.
   cloud: join(dataDir(), 'teamai-cloud.json'),
+  // `teamai cloud run` while it reports (supervise has supervisor.json).
+  cloudRun: join(dataDir(), 'cloud-run.json'),
 });
 
 export function defaultConfig(): TeamAIConfig {

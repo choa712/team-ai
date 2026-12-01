@@ -65,6 +65,32 @@ command -v teamai && teamai help >/dev/null && echo INSTALL_OK
 | `teamai: command not found` after linking | npm bin dir not on PATH | Print `npm bin -g`, tell the user to add it to PATH. |
 | Build fails | Toolchain mismatch | Run `npm run typecheck` and report the output. Do not edit `tsconfig.json` to force it through. |
 
+## Update
+
+```bash
+teamai update --check     # read-only: does choa712/team-ai main have a newer commit, or is the build stale?
+teamai update             # fetch that main, fast-forward this checkout, run the install script (--no-shell)
+teamai --version          # the running build: <package version>+<commit>[.dirty]
+```
+
+`teamai update` acts on the checkout the running `teamai` was built in
+(`<checkout>/dist/src`). It fetches only from a remote whose URL is
+`choa712/team-ai`, moves fast-forward only (never reset, rebase or force),
+then runs `./scripts/install.sh --no-shell` (Windows: what
+`scripts\install.cmd` runs). It does not restart the relay or `teamai
+supervise`; tell the user to run `teamai restart` when no session needs to be
+kept. On a branch it fast-forwards that branch, so do not run it in a checkout
+the user develops in. An install older than this command is updated once by
+hand: `git pull --ff-only`, then the install script.
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `이 체크아웃에 choa712/team-ai 원격이 없습니다` | Only `upstream` (soulduse) or no remote | Run the printed `git remote add` line only with the user's agreement, then re-run. |
+| `커밋하지 않은 변경이 있어 갱신하지 않았습니다` | Local edits to tracked files | Show the list to the user. Do not stash, reset or check them out yourself. |
+| `갈라져 있어 앞으로만 옮길 수 없습니다` | Local commits that are not in `main` | Hand it to the user. Do not reset or rebase. |
+| `설치 스크립트가 "<step>" 단계에서 실패했습니다` | The install script failed after the checkout moved; the build may be half done | Read the output, fix it per the Install failure branches, re-run `./scripts/install.sh --no-shell` (Windows: `scripts\install.cmd`). |
+| `... 명령을 찾지 못했습니다 (PATH 에 없습니다)` | git, node or npm not on PATH, often a terminal opened before they were installed | Tell the user to open a new terminal. Do not edit PATH. |
+
 ## Add accounts
 
 Login is interactive and opens a browser. **An agent cannot complete it.** Hand
@@ -107,7 +133,9 @@ teamai fable-only claude <account> on|off   # Fable first; no other model while 
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png; no TTY needed
 teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud is told; not a routing input
 teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX>   # announce this PC, wait up to 10 min for approval
-teamai doctor                             # install, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
+teamai doctor                             # install, updates, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
+teamai update [--check]                   # see "Update"
+teamai --version                          # <package version>+<commit>[.dirty]
 teamai cloud link <enrollment string> --url <https origin>   # enroll with TeamAI Cloud (http only for loopback)
 teamai cloud push|status|unlink|run       # one report / state / delete key here / report every minute
 ```
@@ -116,7 +144,11 @@ teamai cloud push|status|unlink|run       # one report / state / delete key here
 Cloud dashboard, and only an administrator can approve the PC; an agent can run
 it with the user's line but cannot complete the approval. It blocks for up to
 10 minutes in the foreground. To check state without waiting, use `teamai
-doctor` (it asks the server once) or `teamai cloud status`.
+doctor` (it asks the server once) or `teamai cloud status`. Once the PC is
+linked (also when it already was), `setup` sends one report and says whether
+anything goes on reporting. Only `teamai supervise` and `teamai cloud run`
+report; the relay `teamai start` runs does not. Do not start either for the
+user: `supervise` takes over a relay that already runs, which cuts its sessions.
 
 `teamai cloud link` needs a one-time enrollment string an administrator issues
 on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
@@ -193,7 +225,10 @@ before speculating; a port conflict is the common cause.
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
-| `src/doctor.ts` | `teamai doctor`: install, relay, login and TeamAI Cloud checks, one Korean line each |
+| `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |
+| `src/update.ts` | `teamai update`: the install's checkout, the `choa712/team-ai` remote, fast-forward, the install script; doctor's update line (`git ls-remote`) |
+| `src/version.ts` | The build's version: package version + commit from `dist/build-info.json`, read once per process |
+| `scripts/stamp-build.mjs` | Run by `npm run build`: writes `dist/build-info.json` (commit, dirty), cleared first so a failed build has none |
 | `src/signals.ts` | Typed account events the relay records for TeamAI Cloud (`GET /events`) |
 | `test/` | `node --test` suites |
 

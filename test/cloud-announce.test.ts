@@ -3,12 +3,13 @@
 // server in cloud-fake.ts. Every key, value, address and account is made up per
 // test; the identification values are given, never read from this machine.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { announceIdentity, cloudStatus, linkCloud, loadCloud, pollAnnounce, reportCloud, runCloudLoop, setupCloud, unlinkCloud, type SetupOptions } from '../src/cloud.js';
+import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, runCloudLoop, setupCloud, unlinkCloud, type SetupOptions } from '../src/cloud.js';
 import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
 import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
@@ -467,7 +468,8 @@ test('doctor: a report the server keeps refusing is a problem with its cause, ev
   const w = await world();
   try {
     await linkCloud(w.cloud.registration, w.cloud.url);
-    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    // A report loop runs (supervise or cloud run): these are the server's answers, not a missing loop.
+    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, reportingPid: async () => process.pid })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
     const ageLastSent = async (minutes: number): Promise<void> => { const store = (await loadCloud())! as unknown as Record<string, unknown>; store.lastSent = new Date(Date.now() - minutes * 60_000).toISOString(); await writeFile(paths().cloud, JSON.stringify(store)); };
     assert.equal((await reportCloud()).outcome, 'sent');
     let out = await doctor();
@@ -501,7 +503,7 @@ function answer(status: number, body: unknown, headers: Record<string, string> =
 test('doctor: each result of the plan\'s table, one Korean line with what to do, and nothing private printed', async () => {
   const w = await world();
   try {
-    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine);
+    const doctor = async (looping = false): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, ...(looping ? { reportingPid: async () => process.pid } : {}) })).map(formatDoctorLine);
     let out = await doctor();
     assert.ok(out.includes('[안내] TeamAI Cloud: 연결되어 있지 않습니다. 할 일: 관리자가 알린 teamai setup 한 줄을 실행합니다. TeamAI Cloud 를 쓰지 않으면 할 일이 없습니다'), out.join('\n'));
     assert.ok(out.includes('[문제] 중계: 꺼져 있습니다. 고칠 명령: teamai start (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)'));
@@ -532,7 +534,7 @@ test('doctor: each result of the plan\'s table, one Korean line with what to do,
     out = await doctor();
     assert.ok(out.some((l) => l.startsWith('[정상] TeamAI Cloud: 방금 승인을 확인했습니다. 장비 이름 test-mbp (dev)')), out.join('\n'));
     await reportCloud();
-    out = await doctor();
+    out = await doctor(true);
     assert.ok(out.some((l) => l.startsWith(`[정상] TeamAI Cloud: 연결됨. 장비 이름 test-mbp (dev), 서버 ${w.cloud.origin}, 장비 키 지문 ${fingerprint}`)), out.join('\n'));
     // A linked device the server now calls unlinked.
     w.cloud.setState('unlinked', (await loadCloud())!.publicKey);
@@ -540,4 +542,71 @@ test('doctor: each result of the plan\'s table, one Korean line with what to do,
     assert.ok(out.some((l) => /^\[문제\] TeamAI Cloud: 이 PC 의 장비 등록이 해제됐습니다/.test(l)), out.join('\n'));
     assert.equal((await loadCloud())!.collectorId, w.cloud.collectorId, 'an unsigned 410 deletes nothing');
   } finally { await done(w); }
+});
+
+test('setup reports at once once linked, and says whether anything goes on reporting', async () => {
+  const w = await world();
+  try {
+    // Approved now, nothing reporting after it: the first report goes, and the line says what to run.
+    const nothing = setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); }, reporting: async () => null });
+    assert.deepEqual(await nothing.run(), { ok: true, outcome: 'approved' });
+    assert.equal(w.cloud.reports.length, 1);
+    assert.ok(nothing.lines.includes('첫 보고를 보냈습니다 (계정 2개).'), nothing.lines.join('\n'));
+    assert.equal(nothing.lines.at(-1), '지금은 보고를 보내는 프로세스가 돌고 있지 않아 다음 보고가 가지 않습니다. 보고는 teamai supervise 나 teamai cloud run 이 도는 동안 1분마다 갑니다. 고칠 명령: teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)');
+    // Already linked: setup reports again too, and names the process that goes on.
+    const running = setupWith(w, { reporting: async () => 4242 });
+    assert.deepEqual(await running.run(), { ok: true, outcome: 'already-linked' });
+    assert.equal(w.cloud.reports.length, 2);
+    assert.ok(running.lines.includes('보고를 보냈습니다 (계정 2개).'), running.lines.join('\n'));
+    assert.equal(running.lines.at(-1), '보고를 보내는 프로세스(pid 4242)가 돌고 있어 앞으로 1분마다 보고합니다.');
+    // A report the server does not take does not fail setup; it says what to do.
+    w.cloud.answers.push(() => ({ status: 503, body: { error: 'busy' }, signature: 'none', headers: { 'retry-after': '30' } }));
+    const busy = setupWith(w, { reporting: async () => null });
+    assert.deepEqual(await busy.run(), { ok: true, outcome: 'already-linked' });
+    assert.ok(busy.lines.includes('보고를 보내지 못했습니다 (busy, HTTP 503). teamai cloud push 로 다시 보냅니다.'), busy.lines.join('\n'));
+    // Nothing was started: no supervisor or cloud-run record appeared.
+    assert.equal(await recordedCloudRunPid(), null);
+    await assert.rejects(readFile(paths().supervisor, 'utf8'));
+  } finally { await done(w); }
+});
+
+test('doctor: linked with nothing reporting is a problem, with the command that reports', async () => {
+  const w = await world();
+  try {
+    await linkCloud(w.cloud.registration, w.cloud.url);
+    assert.equal((await reportCloud()).outcome, 'sent');
+    const cloudLines = async (reporting?: () => Promise<number | null>): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, ...(reporting ? { reportingPid: reporting } : {}) })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    let out = await cloudLines();
+    assert.ok(out.includes('[문제] TeamAI Cloud: 연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (서버가 받아들인 마지막 보고 0분 전). 고칠 명령: teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)'), out.join('\n'));
+    assert.equal(out.some((l) => l.startsWith('[정상] TeamAI Cloud: 연결됨')), false);
+    // Half an hour later it is still one line about the missing process, not a second one about the age.
+    const store = (await loadCloud())! as unknown as Record<string, unknown>; store.lastSent = new Date(Date.now() - 30 * 60_000).toISOString(); (store.last as Record<string, unknown>).at = store.lastSent; await writeFile(paths().cloud, JSON.stringify(store));
+    out = (await cloudLines()).filter((l) => l.startsWith('[문제]'));
+    assert.deepEqual(out, ['[문제] TeamAI Cloud: 연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (서버가 받아들인 마지막 보고 30분 전). 고칠 명령: teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)']);
+    // `teamai cloud run` counts as reporting, through its record.
+    const release = await markCloudRun();
+    assert.equal(await recordedCloudRunPid(), process.pid);
+    out = (await cloudLines()).filter((l) => l.startsWith('[문제]'));
+    assert.ok(out.length === 1 && out[0]!.startsWith('[문제] TeamAI Cloud: 서버가 받아들인 마지막 보고가 30분 전입니다'), out.join('\n'));
+    assert.match(out[0]!, /보고를 보내는 프로세스\(teamai supervise 나 teamai cloud run\)가 도는데 보고가 멈췄습니다/);
+    await release();
+    assert.equal(await recordedCloudRunPid(), null);
+  } finally { await done(w); }
+});
+
+test('the cloud-run record counts only for a live process that started before it was written', { skip: process.platform === 'win32' }, async () => {
+  const w = await world();
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    await new Promise((resolve) => child.once('spawn', resolve));
+    const record = async (pid: number | undefined, startedAt: string): Promise<number | null> => { await writeFile(paths().cloudRun, JSON.stringify({ pid, startedAt })); return recordedCloudRunPid(); };
+    assert.equal(await record(child.pid, new Date(Date.now() + 60_000).toISOString()), child.pid);
+    // The pid of a process that started after the record: the OS reused a dead one's pid.
+    assert.equal(await record(child.pid, new Date(Date.now() - 3_600_000).toISOString()), null);
+    child.kill(); await new Promise((resolve) => child.once('exit', resolve));
+    assert.equal(await record(child.pid, new Date(Date.now() + 60_000).toISOString()), null);
+    // Another run's record is not removed by this one's release.
+    const release = await markCloudRun(); await writeFile(paths().cloudRun, JSON.stringify({ pid: 1, startedAt: new Date().toISOString() }));
+    await release(); assert.ok(await readFile(paths().cloudRun, 'utf8'));
+  } finally { child.kill(); await done(w); }
 });
