@@ -4,7 +4,7 @@ import test from 'node:test';
 import { AccountPool } from '../src/account-pool.js';
 import { codexProvider } from '../src/providers.js';
 import { defaultConfig } from '../src/storage.js';
-import type { OAuthCredential, PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
+import type { OAuthCredential, PersistedState, StoredAccount, SubscriptionProfile, TeamAIConfig } from '../src/types.js';
 import { buildUsageReport, formatUsageTable, requestUrl, serveUsage } from '../src/usage.js';
 
 const NOW = Date.UTC(2026, 10, 17, 12, 0, 0);
@@ -114,4 +114,58 @@ test('usage report says whether an error heals on its own or needs a re-login', 
   assert.equal(alice!.errorKind, 'unreachable'); assert.equal(bob!.errorKind, 'refused');
   const table = formatUsageTable(report);
   assert.match(table, /\[retrying\]/); assert.match(table, /error/);
+});
+
+// The guess of the next monthly renewal (plan D-370): a local calendar date, built at a fixed local
+// noon from local date parts so the tests hold in any time zone.
+const at = (year: number, month: number, day: number): Date => new Date(year, month - 1, day, 12);
+function renewalGuessFor(now: Date, provider: 'claude' | 'codex', profile: Partial<SubscriptionProfile> | null): string | null {
+  const config = { ...defaultConfig(), accounts: [stored('g', provider, 'g@example.com')] };
+  const full: SubscriptionProfile | null = profile && { status: 'active', createdAt: null, rateLimitTier: null, orgType: null, hasClaudeMax: true, hasClaudePro: null, fetchedAt: 0, ...profile };
+  const state: PersistedState = { version: 1, accounts: { 'cred-g': { usage: null, resetsAt: null, windows: {}, profile: full, cooldownUntil: null, lastUsed: null, error: null } } };
+  return buildUsageReport(config, state, { source: 'state', now: now.getTime() }).providers[provider].accounts[0]!.renewalGuess;
+}
+
+test('renewalGuess: the next monthly renewal for a Claude account in good standing, as a local YYYY-MM-DD', () => {
+  const guess = (now: Date, created: Date, status: string | null = 'active') => renewalGuessFor(now, 'claude', { createdAt: created.toISOString(), status });
+  assert.equal(guess(at(2026, 12, 1), at(2026, 10, 15)), '2026-12-15');
+  assert.equal(guess(at(2026, 12, 15), at(2026, 10, 15)), '2026-12-15', 'today counts');
+  assert.equal(guess(at(2026, 12, 16), at(2026, 10, 15)), '2027-01-15', 'past this month: next month, across the year end');
+  assert.equal(guess(at(2026, 12, 31), at(2025, 1, 5)), '2027-01-05');
+  assert.equal(guess(at(2026, 12, 1), at(2026, 10, 15), null), '2026-12-15', 'no status is unknown, not unhealthy');
+  assert.equal(guess(at(2026, 12, 1), at(2026, 10, 15), 'trialing'), '2026-12-15');
+});
+
+test('renewalGuess: created on the 31st keeps the day where the month has it and clamps where it does not', () => {
+  const guess = (now: Date) => renewalGuessFor(now, 'claude', { createdAt: at(2026, 8, 31).toISOString() });
+  assert.equal(guess(at(2026, 12, 1)), '2026-12-31');
+  assert.equal(guess(at(2026, 11, 5)), '2026-11-30', 'November has 30 days');
+  assert.equal(guess(at(2027, 2, 10)), '2027-02-28', 'February 2027 has 28 days');
+  assert.equal(guess(at(2028, 2, 10)), '2028-02-29', 'February 2028 has 29 days');
+  assert.equal(guess(at(2026, 12, 31)), '2026-12-31');
+  assert.equal(guess(at(2027, 1, 31)), '2027-01-31');
+  assert.equal(guess(at(2027, 2, 1)), '2027-02-28', 'Jan 31 has passed');
+  assert.equal(renewalGuessFor(at(2026, 12, 31), 'claude', { createdAt: at(2026, 8, 30).toISOString() }), '2027-01-30');
+});
+
+test('renewalGuess: null for Codex, an account not in good standing, and a missing or unreadable creation date', () => {
+  const created = at(2026, 10, 15).toISOString(); const now = at(2026, 12, 1);
+  assert.equal(renewalGuessFor(now, 'codex', { createdAt: created }), null, 'only Claude has a guess, whatever a profile holds');
+  assert.equal(renewalGuessFor(now, 'claude', { createdAt: created, status: 'past_due' }), null);
+  assert.equal(renewalGuessFor(now, 'claude', { createdAt: created, status: 'canceled' }), null);
+  assert.equal(renewalGuessFor(now, 'claude', { createdAt: null }), null);
+  assert.equal(renewalGuessFor(now, 'claude', { createdAt: 'not a date' }), null);
+  assert.equal(renewalGuessFor(now, 'claude', null), null, 'a profile not read yet');
+  const { config, state } = fixture();
+  const report = buildUsageReport(config, state, { source: 'state', now: NOW });
+  assert.deepEqual([...report.providers.claude.accounts, ...report.providers.codex.accounts].map((a) => a.renewalGuess), [null, null, null], 'an account with no profile or creation date');
+});
+
+test('renewalGuess is a date and nothing else: it reaches the JSON as a string without an address', () => {
+  const config = { ...defaultConfig(), accounts: [stored('g', 'claude', 'g@example.com')] };
+  const profile: SubscriptionProfile = { status: 'active', createdAt: at(2026, 10, 15).toISOString(), rateLimitTier: null, orgType: null, hasClaudeMax: true, hasClaudePro: null, fetchedAt: 0 };
+  const state: PersistedState = { version: 1, accounts: { 'cred-g': { usage: null, resetsAt: null, windows: {}, profile, cooldownUntil: null, lastUsed: null, error: null } } };
+  const parsed = JSON.parse(JSON.stringify(buildUsageReport(config, state, { source: 'state', level: 'full', now: at(2026, 12, 1).getTime() }))) as { providers: { claude: { accounts: Array<Record<string, unknown>> } } };
+  assert.equal(parsed.providers.claude.accounts[0]!.renewalGuess, '2026-12-15');
+  assert.doesNotMatch(String(parsed.providers.claude.accounts[0]!.renewalGuess), /@/);
 });

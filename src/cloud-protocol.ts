@@ -307,6 +307,15 @@ export function validDateTime(text: unknown): text is string {
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === text.slice(0, 19);
 }
 
+// A calendar date `YYYY-MM-DD` that exists, in the years 2000-2099 (the server's B-050).
+const DATE = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}$/;
+export function validDate(text: unknown): text is string {
+  if (typeof text !== 'string' || !DATE.test(text)) return false;
+  const [year, month, day] = text.split('-').map(Number) as [number, number, number];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 // A company account's label the server takes. The dashboard is for
 // administrators only, so the address goes as it is (choa, 2026-12-01): up to
 // 254 characters, the longest an address can be, free text, and nothing shaped like a key.

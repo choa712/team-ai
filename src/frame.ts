@@ -177,9 +177,18 @@ export function resetTicketsNote(credits: ResetCredits | null | undefined): stri
   return ` resets ${tickets}${expiry}${resetTicketsStale(credits) ? ', stale' : ''}`;
 }
 
+// The guessed next renewal of a subscription in good standing: monthly, on the day of the month it was
+// created, clamped to the month's end, as a local midnight; today counts. Null when there is no guess
+// (not in good standing, no creation date or one that does not parse). The dashboard's D-N and the
+// `renewalGuess` of `teamai usage` both come from this.
+export function nextRenewal(profile: SubscriptionProfile | null | undefined, now = new Date()): Date | null {
+  if (!profile?.createdAt || !healthy(profile)) return null; const created = new Date(profile.createdAt); if (!Number.isFinite(created.getTime())) return null;
+  const day = created.getDate(); const build = (year: number, month: number): Date => new Date(year, month, Math.min(day, new Date(year, month + 1, 0).getDate())); let target = build(now.getFullYear(), now.getMonth()); if (target < new Date(now.getFullYear(), now.getMonth(), now.getDate())) target = build(now.getFullYear(), now.getMonth() + 1);
+  return target;
+}
+
 function renewal(profile: SubscriptionProfile | null | undefined): string {
-  if (!profile?.createdAt || !healthy(profile)) return '—'; const created = new Date(profile.createdAt); if (!Number.isFinite(created.getTime())) return '—';
-  const now = new Date(); const day = created.getDate(); const build = (year: number, month: number): Date => new Date(year, month, Math.min(day, new Date(year, month + 1, 0).getDate())); let target = build(now.getFullYear(), now.getMonth()); if (target < new Date(now.getFullYear(), now.getMonth(), now.getDate())) target = build(now.getFullYear(), now.getMonth() + 1);
+  const now = new Date(); const target = nextRenewal(profile, now); if (!target) return '—';
   const left = Math.round((target.getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) / 86_400_000); return left <= 0 ? 'D-DAY' : `D-${left}`;
 }
 

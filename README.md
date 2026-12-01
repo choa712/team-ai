@@ -456,7 +456,7 @@ The JSON, abridged:
 Claude's `7d` (overall weekly), `7d_oi` (the top model's weekly) and `5h` while
 it still exists; Codex's `primary` and `secondary`; Grok's `weekly`. `available` means enabled,
 not erroring, not cooling down, and under `switchThreshold`. `inflight` is
-`null` when the report came from `state.json`. `resetTickets` is `null` for Codex and for a Claude account never read with tickets; otherwise `{ general, fable, nextExpiry, readAt, stale }`, where `stale` means the counts are over a day old. Account addresses are masked as
+`null` when the report came from `state.json`. `resetTickets` is `null` for Codex and for a Claude account never read with tickets; otherwise `{ general, fable, nextExpiry, readAt, stale }`, where `stale` means the counts are over a day old. `renewalGuess` is the date the dashboard's `~D-N` counts to, as `YYYY-MM-DD` in this PC's local calendar, and `null` for Codex and Grok, for an account whose subscription is not in good standing, and when the profile has no creation date. Account addresses are masked as
 in captures (`--redact`); tokens and credentials are never part of the report.
 
 ### The HTTP endpoint
@@ -646,7 +646,9 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   ownership, plan, usage windows (Codex's named by
   span, `5h`, `7d`), when usage was last measured and why a read failed, reset
   tickets, error kind, cooldown and its reason, and availability, as `teamai
-  usage --json` shows them; token expiry and last sign-in times; the typed
+  usage --json` shows them; for a Claude account whose subscription is in good
+  standing, `renewalGuess`, the next renewal as a `YYYY-MM-DD` date (left out
+  when there is no guess or the value is not a real date in 2000-2099); token expiry and last sign-in times; the typed
   events not yet acknowledged; and command results. Grok accounts are not
   reported.
 - **Older relays.** With no relay running, or a relay older than `GET /usage`,
