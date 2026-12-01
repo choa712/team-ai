@@ -161,7 +161,9 @@ test('a live report carries accounts, token times and events, and never a creden
     assert.equal(usage.source, 'live');
     assert.deepEqual(Object.keys(usage.providers), ['claude', 'codex'], 'grok is not a cloud provider');
     const [alice] = usage.providers.claude!.accounts; const [bob, carol] = usage.providers.codex!.accounts;
-    assert.equal(alice!.id, cloudAccountId('claude', ALICE.id)); assert.equal(alice!.label, 'alice@example.com', 'the admin-only dashboard gets the address unmasked');
+    assert.equal(alice!.id, cloudAccountId('claude', ALICE.id)); assert.equal(alice!.label, 'alice@example.com', 'the admin-only dashboard gets a company address unmasked');
+    assert.equal(bob!.label, '•••@ex•••••.com', 'a personal account stays masked'); assert.equal(carol!.label, 'carol@example.com');
+    assert.equal(report.text.includes('bob@example.com'), false, 'the personal address never leaves');
     assert.deepEqual(Object.keys(alice!.windows as object), ['7d', '7d_oi']);
     assert.deepEqual(Object.keys(bob!.windows as object), ['5h', '7d'], 'Codex windows are named by their span');
     assert.equal(bob!.ownership, 'personal'); assert.equal(carol!.ownership, 'company');
@@ -192,9 +194,11 @@ test('with a relay older than /usage the report comes from state.json, token tim
     assert.equal(tokens[0]!.loggedInAt, ALICE.loggedInAt, 'the login time is in config.json');
     for (const secret of w.secrets) assert.equal(w.cloud.reports[0]!.text.includes(secret), false);
     assert.ok(w.relay.calls.includes('GET /usage?redact=none'));
-    // Built from the files at the same level: the address unmasked, the optional fields as config.json and state.json hold them.
-    const alice = (body.usage as { providers: Record<string, { accounts: Array<Record<string, unknown>> }> }).providers.claude!.accounts[0]!;
-    assert.equal(alice.label, ALICE.label);
+    // Built from the files at the same level: a company address unmasked, a personal one masked here, the optional fields as config.json and state.json hold them.
+    const providers = (body.usage as { providers: Record<string, { accounts: Array<Record<string, unknown>> }> }).providers;
+    const alice = providers.claude!.accounts[0]!;
+    assert.equal(alice.label, ALICE.label); assert.equal(providers.codex!.accounts[0]!.label, '•••@ex•••••.com');
+    assert.equal(w.cloud.reports[0]!.text.includes(BOB.label), false);
     assert.deepEqual([alice.priority, alice.fableOnly, alice.measuredAt, alice.resetTickets, alice.cooldownReason, alice.measureError], [null, false, null, null, null, null]);
   } finally { await done(w); }
 });
@@ -236,6 +240,36 @@ test('the report names each account by its full address; a key-shaped, over-long
   } finally { await done(w); }
 });
 
+test('a personal account stays masked: its label as the partial level masks it, and every address in its error and reasons; a company account goes unmasked', async () => {
+  const w = await world();
+  try {
+    const usage = liveUsage(w);
+    const [alice] = usage.providers.claude.accounts; const [bob, carol] = usage.providers.codex.accounts;
+    const texts = (address: string) => ({ error: `token refresh failed: ${address} refused`, cooldownReason: `quota for ${address}`, measureError: `403 for ${address} and other.person@example.org` });
+    Object.assign(bob!, { ownership: 'company', priority: 0, measuredAt: '2026-12-01T01:02:03.000Z', resetTickets: null, ...texts(BOB.label) });
+    Object.assign(carol!, texts(CAROL.label));
+    // An account config.json does not have: the relay's ownership decides. One personal, one long enough that the old masked-label rule drops it.
+    usage.providers.codex.accounts.push(
+      { ...carol!, id: 'ws-shared:user-9', label: 'erin@example.com', ownership: 'personal', ...texts('erin@example.com') },
+      { ...carol!, id: 'ws-shared:user-10', label: `${'m'.repeat(80)}@${'n'.repeat(60)}.com`, ownership: 'personal' },
+    );
+    Object.assign(alice!, texts(ALICE.label));
+    w.relay.usage = usage;
+    await reportCloud();
+    const report = w.cloud.reports.at(-1)!; const sent = sentUsage(w).providers;
+    const [a] = sent.claude!.accounts; const [b, c, e, long] = sent.codex!.accounts;
+    // Bob is personal in config.json: that wins over the relay's word, as for the ownership field itself.
+    assert.equal(b!.ownership, 'personal');
+    assert.deepEqual([b!.label, b!.error, b!.cooldownReason, b!.measureError], ['•••@ex•••••.com', 'token refresh failed: •••@ex•••••.com refused', 'quota for •••@ex•••••.com', '403 for •••@ex•••••.com and ot•••••••••n@ex•••••.org']);
+    assert.deepEqual([b!.priority, b!.measuredAt, b!.resetTickets], [0, '2026-12-01T01:02:03.000Z', null], 'the optional fields go for a personal account too');
+    assert.deepEqual([e!.ownership, e!.label, e!.error], ['personal', 'er•n@ex•••••.com', 'token refresh failed: er•n@ex•••••.com refused']);
+    assert.equal(long!.ownership, 'personal'); assert.equal('label' in long!, false, 'a masked label over 128 characters is left out, as today');
+    for (const account of [a!, c!]) assert.equal(account.ownership, 'company');
+    assert.deepEqual([a!.label, a!.error, c!.label, c!.measureError], [ALICE.label, `token refresh failed: ${ALICE.label} refused`, CAROL.label, `403 for ${CAROL.label} and other.person@example.org`]);
+    for (const address of [BOB.label, 'erin@example.com', 'm'.repeat(80)]) assert.equal(report.text.includes(address), false, 'no personal address anywhere in the body');
+  } finally { await done(w); }
+});
+
 test('priority, fable-only, reset tickets, the measuring time and the two reasons go when the relay gives them: as they are, nulled or left out', async () => {
   const w = await world();
   try {
@@ -262,7 +296,7 @@ test('priority, fable-only, reset tickets, the measuring time and the two reason
     // One field at a time on Carol: what the relay gives, and what the report carries (undefined: left out).
     const secret = w.secrets[0]!; const key = `Ab3${randomBytes(30).toString('base64url')}`;
     const cases: Array<[string, unknown, unknown]> = [
-      ['priority', 1, 1], ['priority', 9999, 9999], ['priority', 0, undefined], ['priority', 10_000, undefined], ['priority', 2.5, undefined], ['priority', '3', undefined],
+      ['priority', 0, 0], ['priority', 1, 1], ['priority', 9999, 9999], ['priority', -1, undefined], ['priority', 10_000, undefined], ['priority', 2.5, undefined], ['priority', '3', undefined],
       ['resetTickets', { general: 1000, fable: 0, nextExpiry: 'soon', readAt: '2026-12-01T00:00:00Z', stale: true, token: secret }, { general: 1000, fable: 0, nextExpiry: null, readAt: '2026-12-01T00:00:00.000Z', stale: true }],
       ['resetTickets', { general: -1, fable: 0, nextExpiry: null, readAt: null, stale: false }, undefined], ['resetTickets', { general: 1, fable: 1001, nextExpiry: null, readAt: null, stale: false }, undefined],
       ['resetTickets', { general: 1, fable: 1, nextExpiry: null, readAt: null, stale: 'no' }, undefined], ['resetTickets', 'none', undefined],

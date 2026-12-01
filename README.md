@@ -524,9 +524,12 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
 - **What a report holds.** Per Claude and Codex account: an id derived from the
   provider and TeamAI's account key (the same account on two machines gets the
   same id; two members of one Codex workspace get different ones), the account
-  address unmasked (the dashboard is for administrators only; a label shaped
-  like a key, over 254 characters or with control characters is left out),
-  on/off, priority, fable-only, ownership, plan, usage windows (Codex's named by
+  address (unmasked for a company account, since the dashboard is for
+  administrators only; an account declared personal stays masked as captures
+  mask it, and so do the addresses in its error and reasons; a label that is
+  key-shaped, has control characters, or is over 254 characters, 128 when
+  masked, is left out), on/off, priority (`0` when pinned), fable-only,
+  ownership, plan, usage windows (Codex's named by
   span, `5h`, `7d`), when usage was last measured and why a read failed, reset
   tickets, error kind, cooldown and its reason, and availability, as `teamai
   usage --json` shows them; token expiry and last sign-in times; the typed

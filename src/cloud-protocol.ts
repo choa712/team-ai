@@ -307,10 +307,21 @@ export function validDateTime(text: unknown): text is string {
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === text.slice(0, 19);
 }
 
-// A label the server takes. The dashboard is for administrators only, so the
-// account address goes as it is (choa, 2026-12-01): up to 254 characters, the
-// longest an address can be, free text, and nothing shaped like a key.
+// A company account's label the server takes. The dashboard is for
+// administrators only, so the address goes as it is (choa, 2026-12-01): up to
+// 254 characters, the longest an address can be, free text, and nothing shaped like a key.
 export function acceptableLabel(label: string): boolean { return label.length <= 254 && TEXT.test(label) && !looksLikeKey(label); }
+
+// A personal account's label stays masked: TeamAI's default partial mask
+// (redact.ts maskLabel). With an @ (full-width and small included) each side
+// must be masked; without one anything without control characters passes.
+const BULLET = '•';
+const AT = `@${String.fromCodePoint(0xff20, 0xfe6b)}`;
+const PLAIN = `[^${AT}${BULLET}]`;
+const MASKED_PART = `(?:${BULLET}{1,3}|${PLAIN}{2}${BULLET}+${PLAIN})`;
+const MASKED_DOMAIN = `(?:${PLAIN}{0,2}${BULLET}+\\.[^${AT}${BULLET}.]+|${MASKED_PART})`;
+const MASKED = new RegExp(`^(?:[^${AT}]*|${MASKED_PART}[${AT}]${MASKED_DOMAIN})$`, 'u');
+export function acceptableMaskedLabel(label: string): boolean { return label.length <= 128 && TEXT.test(label) && MASKED.test(label) && !looksLikeKey(label); }
 
 // Key-shaped strings (4.6): sk- keys, three-part JWTs, runs of more than 40 hex
 // characters, and runs of more than 40 base64 characters that mix upper case,

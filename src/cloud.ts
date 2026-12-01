@@ -18,10 +18,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
 import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
 import { withFileLock } from './process-identity.js';
-import { maskLabel } from './redact.js';
+import { maskLabel, redactor } from './redact.js';
 import { canonicalWindowName, windowNameFor } from './signals.js';
 import {
-  acceptableLabel, checkCommand, CLOUD_PROVIDERS, cloudAccountId, cloudOrigin, COLLECTOR_ID, enrollKey, enrollRequestText, enrollResponseText, eventProblem, fingerprintOf,
+  acceptableLabel, acceptableMaskedLabel, checkCommand, CLOUD_PROVIDERS, cloudAccountId, cloudOrigin, COLLECTOR_ID, enrollKey, enrollRequestText, enrollResponseText, eventProblem, fingerprintOf,
   groupedFingerprint, hmac, keyShapedStrings, looksLikeKey, newDeviceKey, parseRegistration, PLAN, requestSigningText, responseSignatureVerifies, responseSigningText,
   sameBytes, serverKeyFromSpki, sha256Hex, SHORT_CODE, signWithDeviceKey, TEXT, canonicalB64url, validDateTime,
   ANNOUNCE_PATH, ANNOUNCE_VALUE, announceRequestText, blankHostFields, classifyAnnounce, HOST_FIELDS, nextAnnounceIn, retryAfterSeconds, SERVER_KEY_FINGERPRINT, verifyApproval,
@@ -546,7 +546,8 @@ async function readRelay(config: TeamAIConfig, cursor: number, signal?: AbortSig
   const healthy = running && answered(health) && health.status === 200;
   let report: UsageReport | null = null; let signals: RelayView['signals'] = null;
   if (running) {
-    // Unmasked: the cloud dashboard is for administrators only and names each account by its address.
+    // Unmasked: the cloud dashboard is for administrators only and names each company account by its address.
+    // A personal account is masked here, in buildReport, before anything of it enters the report.
     const usage = await relayCall(config, '/usage?redact=none', { signal });
     if (answered(usage) && usage.status === 200 && usage.json?.providers && typeof usage.json.providers === 'object') report = usage.json as unknown as UsageReport;
     const events = await relayCall(config, `/events?after=${cursor}`, { signal });
@@ -638,6 +639,9 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
   // can cost a stale answer, never a wrong state.
   const seq = Math.max(Math.min(store.reportSeq, now + 60_000) + 1, now);
   const local = new Map(config.accounts.map((account) => [`${account.provider}\n${account.id}`, account]));
+  // The relay answers unmasked; an account declared personal stays masked (choa,
+  // 2026-12-01), as the partial level masks it: its label, and every address in its free texts.
+  const partial = redactor(config.accounts, 'partial');
   const providers: Record<string, unknown> = {}; const tokens: Fields[] = []; let accounts = 0;
   for (const provider of CLOUD_PROVIDERS) {
     const group = field(view.report.providers, provider);
@@ -652,24 +656,27 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
       const priority = field(account, 'priority'); const tickets = reportTickets(field(account, 'resetTickets')); const measuredAt = field(account, 'measuredAt'); const cooldownReason = field(account, 'cooldownReason'); const measureError = field(account, 'measureError');
       // GET /usage does not carry the fable-only flag: config.json's, as ownership is.
       const fableOnly = stored ? stored.fableOnly === true : field(account, 'fableOnly');
+      const personal = (stored?.ownership ?? field(account, 'ownership')) === 'personal';
+      const masked = (text: unknown): unknown => (personal && typeof text === 'string' ? partial(text) : text);
+      const shown = typeof label !== 'string' ? null : personal ? maskLabel(label, 'partial', 0) : label;
       // Picked one by one, never spread: nothing the relay adds can ride along.
-      // An optional field the relay did not give is left out; a rank outside 1-9999 (a pin is 0) too.
+      // An optional field the relay did not give is left out; a rank over 9999 too (0 is a pin).
       entries.push({
         id,
-        ...(typeof label === 'string' && acceptableLabel(label) ? { label } : {}),
+        ...(shown !== null && (personal ? acceptableMaskedLabel(shown) : acceptableLabel(shown)) ? { label: shown } : {}),
         enabled: field(account, 'enabled') === true,
-        ...(priority === null || (Number.isInteger(priority) && (priority as number) >= 1 && (priority as number) <= 9999) ? { priority } : {}),
+        ...(priority === null || (Number.isInteger(priority) && (priority as number) >= 0 && (priority as number) <= 9999) ? { priority } : {}),
         ...(typeof fableOnly === 'boolean' ? { fableOnly } : {}),
-        ownership: (stored?.ownership ?? field(account, 'ownership')) === 'personal' ? 'personal' : 'company',
+        ownership: personal ? 'personal' : 'company',
         plan: typeof plan === 'string' && PLAN.test(plan) && !looksLikeKey(plan) ? plan : null,
         windows: reportWindows(field(account, 'windows')),
         ...(measuredAt !== undefined ? { measuredAt: isoOrNull(measuredAt) } : {}),
         ...(tickets !== undefined ? { resetTickets: tickets } : {}),
-        error: cleanText(field(account, 'error'), 200),
+        error: cleanText(masked(field(account, 'error')), 200),
         errorKind: typeof errorKind === 'string' && SHORT_CODE.test(errorKind) ? errorKind : null,
-        ...(measureError !== undefined ? { measureError: cleanText(measureError, 200) } : {}),
+        ...(measureError !== undefined ? { measureError: cleanText(masked(measureError), 200) } : {}),
         cooldownUntil: isoOrNull(field(account, 'cooldownUntil')),
-        ...(cooldownReason !== undefined ? { cooldownReason: cleanText(cooldownReason, 200) } : {}),
+        ...(cooldownReason !== undefined ? { cooldownReason: cleanText(masked(cooldownReason), 200) } : {}),
         ...(Number.isInteger(inflight) && (inflight as number) >= 0 && (inflight as number) <= 100_000 ? { inflight } : {}),
         available: field(account, 'available') === true,
       });
