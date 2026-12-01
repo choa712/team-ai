@@ -128,7 +128,7 @@ teamai stop
 teamai restart
 teamai server                             # run relay in the foreground (for a supervisor)
 teamai supervise                          # run relay with authenticated health recovery
-teamai supervise --keep-relay             # same, but never stop a relay it did not start (report meanwhile)
+teamai supervise --keep-relay             # same, but wait out another supervisor and never stop a relay it did not start
 teamai tui                                # dashboard only (needs a TTY)
 teamai codex-app bind|unbind|status       # manage Codex App routing
 teamai enable  <claude|codex> <account>
@@ -162,9 +162,11 @@ On Windows, once the PC is linked (also when it already was), `setup` runs
 `TeamAI Supervise-<SID>`, one per Windows user (at the user's sign-in, limited
 rights, no stored password, no time limit, `conhost.exe --headless <node.exe>
 <checkout>\dist\src\cli.js supervise --keep-relay`, plus `--teamai-home
-<dir>` when `TEAMAI_HOME` or `XDG_CONFIG_HOME` is set in that window) and starts it now unless a supervisor runs. That cuts
-no session: `--keep-relay` never stops a relay it did not start; while one
-runs it only reports, and it supervises its own once that relay stops. It
+<dir>` when `TEAMAI_HOME` or `XDG_CONFIG_HOME` is set in that window) and starts it now, also when a supervisor already
+runs. That cuts no session: `--keep-relay` stands by while another supervisor
+runs and takes over when it ends, and never stops a relay it did not start;
+while such a relay runs it only reports, and it supervises its own once that
+relay stops. It
 prints one line and a failure does not fail `setup`. Pass `--no-autostart` when the user does not want it. Do not
 run `teamai autostart on` or `off` unprompted otherwise: it adds or removes
 something that starts at every sign-in. `teamai autostart status` is read-only.

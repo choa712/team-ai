@@ -285,6 +285,51 @@ test('supervise --keep-relay leaves a relay it did not start running, stops at o
   }
 });
 
+test('supervise --keep-relay stands by while another supervisor runs and takes over once it ends; plain supervise refuses', { timeout: 20_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'teamai-supervisor-standby-')); const log = join(home, 'pids.log'); const script = join(home, 'fake-server.mjs');
+  const config = defaultConfig(); config.proxy.controlPort = await freePort();
+  await writeFile(join(home, 'config.json'), JSON.stringify(config));
+  await writeFile(script, `
+    import { appendFileSync, readFileSync } from 'node:fs';
+    import { createServer } from 'node:http';
+    const config = JSON.parse(readFileSync(process.env.TEAMAI_HOME + '/config.json', 'utf8'));
+    appendFileSync(process.env.TEAMAI_TEST_PID_LOG, String(process.pid) + '\\n');
+    const server = createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'ok', pid: process.pid })));
+    server.listen(config.proxy.controlPort, config.proxy.host);
+    const stop = () => server.close(() => process.exit(0));
+    process.once('SIGTERM', stop); process.once('SIGINT', stop);
+  `);
+  const names = ['TEAMAI_HOME', 'TEAMAI_TEST_PID_LOG', 'TEAMAI_SUPERVISOR_INTERVAL_MS', 'TEAMAI_SUPERVISOR_STARTUP_GRACE_MS'];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, { TEAMAI_HOME: home, TEAMAI_TEST_PID_LOG: log, TEAMAI_SUPERVISOR_INTERVAL_MS: '50', TEAMAI_SUPERVISOR_STARTUP_GRACE_MS: '10000' });
+  // A supervisor started by hand in a terminal: a live process that wrote the record after it started.
+  const { spawn } = await import('node:child_process');
+  const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+  const controllers: AbortController[] = []; const runs: Promise<void>[] = []; let seen: number[] = [];
+  try {
+    await new Promise((r) => other.once('spawn', r));
+    await writeFile(paths().supervisor, JSON.stringify({ pid: other.pid, startedAt: new Date(Date.now() + 60_000).toISOString() }));
+    assert.equal(await recordedSupervisorPid(), other.pid);
+    await assert.rejects(runSupervisor(script), /TeamAI supervisor already running/);
+    const controller = new AbortController(); controllers.push(controller);
+    const supervising = runSupervisor(script, { signal: controller.signal, keepRelay: true }); runs.push(supervising);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(await recordedSupervisorPid(), other.pid, 'the other one keeps the record while this one stands by');
+    await assert.rejects(access(log), 'and no relay was started');
+    // The other one ends (its terminal closed): this one takes the record and starts its own relay.
+    other.kill('SIGKILL'); await new Promise((r) => other.once('exit', r));
+    seen = await pids(log, 1);
+    assert.equal(await recordedSupervisorPid(), process.pid);
+    controller.abort(); await supervising;
+    await assert.rejects(access(paths().supervisor));
+  } finally {
+    for (const controller of controllers) controller.abort();
+    await Promise.allSettled(runs);
+    for (const name of names) { const value = previous[name]; if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    for (const pid of [...seen, other.pid]) { try { if (pid) process.kill(pid, 'SIGKILL'); } catch { /* already stopped */ } }
+  }
+});
+
 test('a supervisor command line is recognized, other commands are not', () => {
   assert.equal(isSupervisorCommandLine('/usr/local/bin/node /Users/me/team-ai/dist/src/cli.js supervise'), true);
   assert.equal(isSupervisorCommandLine('"C:\\nodejs\\node.exe" "C:\\team-ai\\dist\\src\\cli.js" supervise'), true);

@@ -176,11 +176,11 @@ test('on starts supervise now unless one runs; a running relay is left alone, si
   let result = await autostartOn(windows(s, { supervisorPid: async () => (++looks >= 3 ? 4242 : null) }));
   assert.deepEqual(result.lines, [`${registered}. 지금 띄웠습니다 (teamai supervise pid 4242).`]);
   assert.deepEqual(s.calls.at(-1)!.args, ['/Run', '/TN', TASK]);
-  // A supervisor already runs: no second one.
+  // A supervisor already runs, perhaps one started by hand that ends with its terminal: the task is started all the same, and its copy stands by.
   s = scheduler();
   result = await autostartOn(windows(s, { supervisorPid: async () => 777 }));
-  assert.deepEqual(result.lines, [`${registered}. teamai supervise(pid 777)가 이미 돌고 있어 새로 띄우지 않았습니다.`]);
-  assert.equal(runs(s), 0);
+  assert.deepEqual(result, { ok: true, lines: [`${registered}. teamai supervise(pid 777)가 이미 돌고 있습니다. 그것이 이 작업이 띄운 것이 아니면(손으로 띄운 것 등) 작업의 supervise 가 기다리다가, 그것이 끝나면 이어서 맡습니다.`] });
+  assert.equal(runs(s), 1);
   // A relay runs without one: started all the same, and the line says that relay is left running.
   s = scheduler(); looks = 0;
   result = await autostartOn(windows(s, { relayPid: async () => 555, supervisorPid: async () => (++looks >= 2 ? 4243 : null) }));
@@ -262,7 +262,7 @@ test('setup\'s hook: Windows only, --no-autostart skips it, and a failure is one
   assert.equal(setupAutostart('win32', true), undefined);
   const s = scheduler();
   const hook = setupAutostart('win32', false, windows(s, { supervisorPid: async () => 4242 }))!;
-  assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있어 새로 띄우지 않았습니다.`);
+  assert.equal(await hook(), `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다. teamai supervise(pid 4242)가 이미 돌고 있습니다. 그것이 이 작업이 띄운 것이 아니면(손으로 띄운 것 등) 작업의 supervise 가 기다리다가, 그것이 끝나면 이어서 맡습니다.`);
   // setup was stopped (Ctrl-C): nothing is registered or started.
   const stopped = scheduler(); const controller = new AbortController(); controller.abort();
   assert.equal(await setupAutostart('win32', false, windows(stopped))!(controller.signal), '로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (멈추라고 해서 등록하지 않았습니다). 고칠 명령: teamai autostart on');

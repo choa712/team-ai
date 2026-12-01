@@ -220,21 +220,24 @@ async function runningRelay(): Promise<number | null> { const pid = await record
 
 const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가 돌고 있습니다 (pid ${pid}).` : 'teamai supervise 는 지금 돌고 있지 않습니다.');
 
-// Starts the task now unless a supervisor already runs. Starting cuts nothing:
-// the task runs `supervise --keep-relay`, which never stops a relay it did not
-// start, whatever starts one meanwhile (supervisor.ts); it reports while that relay runs.
+// Starts the task now, always: a supervisor already running may be one started
+// by hand that ends with its terminal, and the task's own copy must be there to
+// take over. Starting cuts nothing: the task runs `supervise --keep-relay`
+// (supervisor.ts), which stands by while another supervisor runs and never
+// stops a relay it did not start; the scheduler starts no second copy of the task.
 async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<AutostartResult> {
   const done = (ok: boolean, line: string): AutostartResult => ({ ok, lines: [`${registered}. ${line}`] });
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;
   const running = await supervisor();
-  if (running) return done(true, `teamai supervise(pid ${running})가 이미 돌고 있어 새로 띄우지 않았습니다.`);
-  const relay = await (options.relayPid ?? runningRelay)();
+  const relay = running ? null : await (options.relayPid ?? runningRelay)();
   const kept = relay ? ` 이미 도는 중계(pid ${relay})는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.` : '';
   const starting = changing(options, run, schtasks, ['/Run', '/TN', name]);
   if (!starting) return done(true, `${STOPPED} 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.`);
   const started = await starting;
   // Registered but not started: `on` fails (exit 1); setup, which only prints the line, does not.
   if (started.code !== 0) return done(false, `지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`);
+  // That supervisor keeps the record, so the task's copy cannot be seen from here; it waits and takes over when that one ends.
+  if (running) return done(true, `teamai supervise(pid ${running})가 이미 돌고 있습니다. 그것이 이 작업이 띄운 것이 아니면(손으로 띄운 것 등) 작업의 supervise 가 기다리다가, 그것이 끝나면 이어서 맡습니다.`);
   const waitMs = options.waitMs ?? 15_000; const pause = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // Both the pauses and the clock count: on Windows a look can itself take a second (supervisor.ts reads the start time through PowerShell).
   const deadline = Date.now() + waitMs;

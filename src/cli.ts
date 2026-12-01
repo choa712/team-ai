@@ -356,9 +356,11 @@ Usage:
   teamai accounts [claude|codex|grok]
   teamai start|restart|status|stop|supervise
   teamai supervise --keep-relay [--teamai-home DIR]
-                                       Leave a relay it did not start running
-                                       (reporting meanwhile) instead of taking
-                                       it over; supervise once that one stops.
+                                       Wait out another supervisor instead of
+                                       refusing, and leave a relay it did not
+                                       start running (reporting meanwhile)
+                                       instead of taking it over; supervise
+                                       once that one stops.
                                        --teamai-home: the data folder, as
                                        TEAMAI_HOME
   teamai codex-app bind|unbind|status

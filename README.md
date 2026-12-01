@@ -264,10 +264,11 @@ with the new paths. A `TEAMAI_HOME` or `XDG_CONFIG_HOME` set in the window
 that runs `on` would not reach the task, so the data folder it names goes with
 it (`--teamai-home`). A path with `%` or `"` in it is refused.
 
-`on` also starts the task at once, unless a supervisor already runs. That cuts
-nothing: plain `teamai supervise` takes over a relay that already runs (and
-ends its open sessions), but `--keep-relay` never stops a relay it did not
-start, at start or later (not even one that stopped answering: `teamai
+`on` also starts the task at once, even when a supervisor already runs (one
+started by hand ends with its terminal; the task's copy stands by and takes
+over then). That cuts nothing: plain `teamai supervise` takes over a relay
+that already runs (and ends its open sessions), but `--keep-relay` never stops
+a relay it did not start, at start or later (not even one that stopped answering: `teamai
 restart` replaces that one). While a relay started by `tai` or a launcher runs, it
 leaves it alone and only reports (the TeamAI Cloud loop reads that relay); once
 that relay stops, it starts and supervises its own. `teamai cloud unlink`
@@ -314,7 +315,7 @@ teamai stop                                    # stop the relay
 teamai restart                                 # stop, start, open dashboard
 teamai server                                  # run the relay in the foreground
 teamai supervise                               # run and health-supervise the relay
-teamai supervise --keep-relay                  # same, but leave a relay it did not start running until it stops
+teamai supervise --keep-relay                  # same, but wait out another supervisor and leave a relay it did not start running
 teamai tui                                     # dashboard only, no auto-start
 teamai codex-app bind                          # route Codex App through TeamAI
 teamai codex-app status
