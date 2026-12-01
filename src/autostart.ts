@@ -244,13 +244,20 @@ async function startNow(registered: string, options: AutostartOptions, run: Runn
   if (started.code !== 0) return done(false, `지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`);
   // Already a `supervise --keep-relay`: the task's own copy (the scheduler ignored the start), or one that waits out others as the task's would.
   if (running && KEEP_RELAY.test((options.commandLine ?? processCommandLine)(running) ?? '')) return done(true, `teamai supervise(pid ${running})가 이미 돌고 있습니다.`);
-  const look = running ? (options.standbyPid ?? standingByPid) : supervisor;
+  // Behind another supervisor the task's copy stands by and names itself, or has already taken the record if that one just ended.
+  const standby = options.standbyPid ?? standingByPid;
+  const look = async (): Promise<{ pid: number; waiting: boolean } | null> => {
+    const waiting = running ? await standby() : null;
+    if (waiting) return { pid: waiting, waiting: true };
+    const now = await supervisor();
+    return now && now !== running ? { pid: now, waiting: false } : null;
+  };
   const waitMs = options.waitMs ?? 15_000; const pause = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // Both the pauses and the clock count: on Windows a look can itself take a second (supervisor.ts reads the start time through PowerShell).
   const deadline = Date.now() + waitMs; const seconds = Math.round(waitMs / 1000);
   for (let waited = 0; ; waited += 500) {
-    const pid = await look();
-    if (pid) return done(true, running ? `다른 teamai supervise(pid ${running})가 돌고 있어, 작업의 supervise(pid ${pid})가 기다리다가 그것이 끝나면 이어서 맡습니다.` : `지금 띄웠습니다 (teamai supervise pid ${pid}).${kept}`);
+    const seen = await look();
+    if (seen) return done(true, seen.waiting ? `다른 teamai supervise(pid ${running})가 돌고 있어, 작업의 supervise(pid ${seen.pid})가 기다리다가 그것이 끝나면 이어서 맡습니다.` : `지금 띄웠습니다 (teamai supervise pid ${seen.pid}).${kept}`);
     if (waited >= waitMs || Date.now() >= deadline || options.signal?.aborted) {
       return done(false, running ? `다른 teamai supervise(pid ${running})가 돌고 있는데, 그것이 끝나면 이어 맡을 작업의 supervise 가 ${seconds}초 안에 보이지 않았습니다. teamai autostart status 와 teamai doctor 로 확인합니다.` : `지금 띄우라고 했지만 ${seconds}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`);
     }

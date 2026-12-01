@@ -181,6 +181,10 @@ test('on starts supervise now unless one runs; a running relay is left alone, si
   result = await autostartOn(windows(s, { supervisorPid: async () => 777, commandLine: () => '"C:\\nodejs\\node.exe" "C:\\team-ai\\dist\\src\\cli.js" supervise', standbyPid: async () => (++looks >= 2 ? 9001 : null) }));
   assert.deepEqual(result, { ok: true, lines: [`${registered}. 다른 teamai supervise(pid 777)가 돌고 있어, 작업의 supervise(pid 9001)가 기다리다가 그것이 끝나면 이어서 맡습니다.`] });
   assert.equal(runs(s), 1);
+  // That supervisor ends right after the start and the task's copy takes the record at once: started, not a failure.
+  s = scheduler(); looks = 0;
+  result = await autostartOn(windows(s, { supervisorPid: async () => (++looks >= 2 ? 9002 : 777), commandLine: () => 'node cli.js supervise' }));
+  assert.deepEqual(result, { ok: true, lines: [`${registered}. 지금 띄웠습니다 (teamai supervise pid 9002).`] });
   // Its copy never shows: `on` fails, so the gap is not hidden.
   s = scheduler();
   result = await autostartOn(windows(s, { supervisorPid: async () => 777, waitMs: 1_000 }));
