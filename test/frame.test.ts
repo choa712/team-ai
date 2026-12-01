@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import { buildFrame, claudeTier, grokPlan, refreshErrorKind, DISPLAY_ITEMS, displayOrder, resetTicketsNote, toggleShown, visibleProviders } from '../src/frame.js';
 import { defaultConfig } from '../src/storage.js';
-import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
+import type { PersistedState, StoredAccount, SubscriptionProfile, TeamAIConfig } from '../src/types.js';
 
 function account(provider: 'claude' | 'codex', label: string, priority: number | null = null): StoredAccount {
   return { id: label, provider, label, enabled: true, priority, credentialId: `cred-${label}`, createdAt: '2026-01-01T00:00:00Z' };
@@ -266,4 +266,44 @@ test('private label: the add footer says whether the next login is marked privat
   // On a 120-column terminal it is the first hint to give way, so the ones shown before it stay.
   const narrow = plain(buildFrame(config, usage({ 'c@example.com': 0.1 }), { width: 120, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true }).at(-1)!);
   assert.ok(!narrow.includes('m private')); assert.match(narrow, /d del/);
+});
+
+// The Renewal (D-N) column: what the dashboard says about the next monthly renewal, read at a
+// fixed local time (noon, so no daylight-saving edge). Dates are built from local parts, so the
+// test holds in any time zone.
+const at = (year: number, month: number, day: number): Date => new Date(year, month - 1, day, 12);
+const subscription = (created: Date | null, status: string | null = 'active'): SubscriptionProfile => ({ status, createdAt: created ? created.toISOString() : null, rateLimitTier: null, orgType: null, hasClaudeMax: true, hasClaudePro: null, fetchedAt: 0 });
+function renewalCell(now: Date, profile: SubscriptionProfile): string {
+  const config = { ...defaultConfig(), accounts: [account('claude', 'c@example.com')] };
+  const state = usage({ 'c@example.com': 0.3 }); state.accounts['cred-c@example.com']!.profile = profile;
+  mock.timers.enable({ apis: ['Date'], now });
+  try {
+    const row = buildFrame(config, state, { width: 160, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true }).map(plain).find((line) => line.includes('c@example.com'))!;
+    return /~(\S+)/.exec(row)![1]!;
+  } finally { mock.timers.reset(); }
+}
+
+test('renewal column: D-N to the next monthly renewal, the same day of the month clamped to its end', () => {
+  // Later this month, today, and already past (so next month).
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15))), 'D-14');
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 1))), 'D-DAY');
+  assert.equal(renewalCell(at(2026, 12, 20), subscription(at(2026, 10, 10))), 'D-21', 'Dec 10 has passed: Jan 10 of the next year');
+  // Created on the 31st: the day is kept where the month has it and clamped where it does not.
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 8, 31))), 'D-30');
+  assert.equal(renewalCell(at(2026, 4, 5), subscription(at(2026, 1, 31))), 'D-25', 'April has 30 days');
+  assert.equal(renewalCell(at(2027, 2, 10), subscription(at(2026, 8, 31))), 'D-18', 'February 2027 has 28 days');
+  assert.equal(renewalCell(at(2028, 2, 10), subscription(at(2026, 8, 31))), 'D-19', 'February 2028 has 29 days');
+  assert.equal(renewalCell(at(2027, 1, 31), subscription(at(2026, 8, 31))), 'D-DAY');
+  assert.equal(renewalCell(at(2027, 2, 1), subscription(at(2026, 8, 31))), 'D-27', 'Jan 31 has passed: Feb 28');
+  assert.equal(renewalCell(at(2026, 12, 31), subscription(at(2026, 8, 30))), 'D-30', 'Dec 30 has passed: Jan 30');
+});
+
+test('renewal column: no guess for an unhealthy status, a missing creation date or one that does not parse', () => {
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15), 'past_due')), '—');
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15), 'canceled')), '—');
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(null)), '—');
+  assert.equal(renewalCell(at(2026, 12, 1), { ...subscription(null), createdAt: 'not a date' }), '—');
+  // A status the profile did not report is unknown, not unhealthy: the guess stands.
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15), null)), 'D-14');
+  assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15), 'trialing')), 'D-14');
 });

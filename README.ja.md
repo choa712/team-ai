@@ -225,7 +225,7 @@ JSON（一部省略）：
 }
 ```
 
-`usage` は 0〜1 の割合です。ウィンドウ名はアップストリームが報告するままで、Claude は `7d`（全体の週次）、`7d_oi`（最上位モデルの週次）、残っている間の `5h`、Codex は `primary`・`secondary`、Grok は `weekly` です。`available` は有効・エラーなし・クールダウン中でない・`switchThreshold` 未満を意味します。`state.json` から作ったレポートでは `inflight` は `null` です。`resetTickets` は Codex アカウントと、チケットを一度も読めていない Claude アカウントでは `null`、それ以外は `{ general, fable, nextExpiry, readAt, stale }` で、`stale` はその数が 1 日以上前の値であることを示します。アカウントのアドレスはキャプチャと同じ方式で伏せられ（`--redact`）、トークンや認証情報がレポートに含まれることはありません。
+`usage` は 0〜1 の割合です。ウィンドウ名はアップストリームが報告するままで、Claude は `7d`（全体の週次）、`7d_oi`（最上位モデルの週次）、残っている間の `5h`、Codex は `primary`・`secondary`、Grok は `weekly` です。`available` は有効・エラーなし・クールダウン中でない・`switchThreshold` 未満を意味します。`state.json` から作ったレポートでは `inflight` は `null` です。`resetTickets` は Codex アカウントと、チケットを一度も読めていない Claude アカウントでは `null`、それ以外は `{ general, fable, nextExpiry, readAt, stale }` で、`stale` はその数が 1 日以上前の値であることを示します。`renewalGuess` はダッシュボードの `~D-N` が数える日付で、この PC のローカル暦の `YYYY-MM-DD` です。Codex と Grok、購読が正常でないアカウント、プロフィールに作成日がない場合は `null` です。アカウントのアドレスはキャプチャと同じ方式で伏せられ（`--redact`）、トークンや認証情報がレポートに含まれることはありません。
 
 ### HTTP エンドポイント
 
@@ -277,7 +277,7 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 ## TeamAI Cloud (`teamai cloud`)
 
-> この節はまだ翻訳されていません。英語版 README の [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) を参照してください。`teamai cloud`、`teamai ownership`、`login` と `import` の `--private`、ダッシュボードの `m` キーと `private` ラベル、`GET /usage` に加わった `ownership`・`loggedInAt`・`tokenExpiresAt` もそちらにあります。
+> この節はまだ翻訳されていません。英語版 README の [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) を参照してください。`teamai cloud`、`teamai ownership`、`login` と `import` の `--private`、ダッシュボードの `m` キーと `private` ラベル、`GET /usage` に加わった `ownership`・`loggedInAt`・`tokenExpiresAt`・`renewalGuess` もそちらにあります。
 
 ## 設定
 

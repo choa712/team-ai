@@ -225,7 +225,7 @@ JSON（节选）：
 }
 ```
 
-`usage` 是 0 到 1 之间的比例。窗口名称与上游报告的一致：Claude 为 `7d`（总体周额度）、`7d_oi`（顶级模型周额度），以及仍存在时的 `5h`；Codex 为 `primary` 和 `secondary`；Grok 为 `weekly`。`available` 表示已启用、无错误、未在冷却且低于 `switchThreshold`。报告来自 `state.json` 时 `inflight` 为 `null`。`resetTickets` 对 Codex 账号和从未读取到重置券的 Claude 账号为 `null`，否则为 `{ general, fable, nextExpiry, readAt, stale }`，其中 `stale` 表示该数量已超过一天未更新。账号地址的遮蔽方式与截图相同（`--redact`），令牌和凭据永远不会出现在报告中。
+`usage` 是 0 到 1 之间的比例。窗口名称与上游报告的一致：Claude 为 `7d`（总体周额度）、`7d_oi`（顶级模型周额度），以及仍存在时的 `5h`；Codex 为 `primary` 和 `secondary`；Grok 为 `weekly`。`available` 表示已启用、无错误、未在冷却且低于 `switchThreshold`。报告来自 `state.json` 时 `inflight` 为 `null`。`resetTickets` 对 Codex 账号和从未读取到重置券的 Claude 账号为 `null`，否则为 `{ general, fable, nextExpiry, readAt, stale }`，其中 `stale` 表示该数量已超过一天未更新。`renewalGuess` 是仪表盘中 `~D-N` 所数到的日期，按本机本地日历写成 `YYYY-MM-DD`；对 Codex 和 Grok、订阅状态不正常的账户，以及档案中没有创建日期的账户，值为 `null`。账号地址的遮蔽方式与截图相同（`--redact`），令牌和凭据永远不会出现在报告中。
 
 ### HTTP 端点
 
@@ -277,7 +277,7 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 ## TeamAI Cloud (`teamai cloud`)
 
-> 本节尚未翻译。请参阅英文 README 的 [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud)。`teamai cloud`、`teamai ownership`、`login` 与 `import` 的 `--private`、仪表盘的 `m` 键与 `private` 标签，以及 `GET /usage` 新增的 `ownership`、`loggedInAt`、`tokenExpiresAt` 字段也在那里说明。
+> 本节尚未翻译。请参阅英文 README 的 [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud)。`teamai cloud`、`teamai ownership`、`login` 与 `import` 的 `--private`、仪表盘的 `m` 键与 `private` 标签，以及 `GET /usage` 新增的 `ownership`、`loggedInAt`、`tokenExpiresAt`、`renewalGuess` 字段也在那里说明。
 
 ## 配置
 

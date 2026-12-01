@@ -24,7 +24,7 @@ import { canonicalWindowName, windowNameFor } from './signals.js';
 import {
   acceptableLabel, acceptableMaskedLabel, checkCommand, CLOUD_PROVIDERS, cloudAccountId, cloudOrigin, COLLECTOR_ID, enrollKey, enrollRequestText, enrollResponseText, eventProblem, fingerprintOf,
   groupedFingerprint, hmac, keyShapedStrings, looksLikeKey, newDeviceKey, parseRegistration, PLAN, requestSigningText, responseSignatureVerifies, responseSigningText,
-  sameBytes, serverKeyFromSpki, sha256Hex, SHORT_CODE, signWithDeviceKey, TEXT, canonicalB64url, validDateTime,
+  sameBytes, serverKeyFromSpki, sha256Hex, SHORT_CODE, signWithDeviceKey, TEXT, canonicalB64url, validDate, validDateTime,
   ANNOUNCE_PATH, ANNOUNCE_VALUE, announceRequestText, blankHostFields, classifyAnnounce, HOST_FIELDS, nextAnnounceIn, retryAfterSeconds, SERVER_KEY_FINGERPRINT, verifyApproval,
   type AnnounceHost, type AnnounceOutcome, type Approval, type CloudEvent, type CloudEventKind, type CloudProvider, type CommandReason,
 } from './cloud-protocol.js';
@@ -682,20 +682,22 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
       const stored: StoredAccount | undefined = local.get(`${provider}\n${key}`);
       const id = cloudAccountId(provider, key);
       const label = field(account, 'label'); const plan = field(account, 'plan'); const errorKind = field(account, 'errorKind'); const inflight = field(account, 'inflight');
-      const priority = field(account, 'priority'); const tickets = reportTickets(field(account, 'resetTickets')); const measuredAt = field(account, 'measuredAt'); const cooldownReason = field(account, 'cooldownReason'); const measureError = field(account, 'measureError');
+      const priority = field(account, 'priority'); const renewalGuess = field(account, 'renewalGuess'); const tickets = reportTickets(field(account, 'resetTickets')); const measuredAt = field(account, 'measuredAt'); const cooldownReason = field(account, 'cooldownReason'); const measureError = field(account, 'measureError');
       // GET /usage does not carry the fable-only flag: config.json's, as ownership is.
       const fableOnly = stored ? stored.fableOnly === true : field(account, 'fableOnly');
       const personal = (stored?.ownership ?? field(account, 'ownership')) === 'personal';
       const masked = (text: unknown): unknown => (typeof text !== 'string' ? text : personal ? partial(hideLabels(text)) : hidePersonal(text));
       const shown = typeof label !== 'string' ? null : personal ? maskLabel(label, 'partial', 0) : label;
       // Picked one by one, never spread: nothing the relay adds can ride along.
-      // An optional field the relay did not give is left out; a rank over 9999 too (0 is a pin).
+      // An optional field the relay did not give is left out; a rank over 9999 too (0 is a pin), and a
+      // renewal guess that is null or not a real date in 2000-2099.
       entries.push({
         id,
         ...(shown !== null && (personal ? acceptableMaskedLabel(shown) : acceptableLabel(shown)) ? { label: shown } : {}),
         enabled: field(account, 'enabled') === true,
         ...(priority === null || (Number.isInteger(priority) && (priority as number) >= 0 && (priority as number) <= 9999) ? { priority } : {}),
         ...(typeof fableOnly === 'boolean' ? { fableOnly } : {}),
+        ...(validDate(renewalGuess) ? { renewalGuess } : {}),
         ownership: personal ? 'personal' : 'company',
         plan: typeof plan === 'string' && PLAN.test(plan) && !looksLikeKey(plan) ? plan : null,
         windows: reportWindows(field(account, 'windows')),

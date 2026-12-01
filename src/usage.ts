@@ -6,9 +6,9 @@
 // account — so a credential can never ride along into the output.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AccountPool } from './account-pool.js';
-import { refreshErrorKind, resetTickets, resetTicketsStale } from './frame.js';
+import { nextRenewal, refreshErrorKind, resetTickets, resetTicketsStale } from './frame.js';
 import { isRedactLevel, maskLabel, redactor, type RedactLevel } from './redact.js';
-import { PROVIDER_IDS, type AccountTokenTimes, type LiveAccountStatus, type PersistedState, type ProviderId, type RefreshErrorKind, type TeamAIConfig } from './types.js';
+import { PROVIDER_IDS, type AccountTokenTimes, type LiveAccountStatus, type PersistedState, type ProviderId, type RefreshErrorKind, type SubscriptionProfile, type TeamAIConfig } from './types.js';
 
 export interface UsageWindowReport { usage: number | null; resetsAt: string | null; resetsInMs: number | null; minutes?: number | null }
 
@@ -41,6 +41,9 @@ export interface UsageAccountReport {
   ownership: 'company' | 'personal';
   // When the account was last signed in or imported; null when not recorded.
   loggedInAt: string | null;
+  // The CLI's guess of the account's next renewal, a calendar date `YYYY-MM-DD` in this PC's local
+  // time (the dashboard's Renewal D-N counts to it); null when there is no guess. Claude only.
+  renewalGuess: string | null;
   // The access token's expiry. Only a live report has it (only the relay reads
   // credentials); absent from a report built from state.json.
   tokenExpiresAt?: string | null;
@@ -62,6 +65,13 @@ export interface UsageReportOptions { source: 'live' | 'state'; level?: RedactLe
 const iso = (ms: number | null | undefined): string | null => (ms == null || !Number.isFinite(ms) ? null : new Date(ms).toISOString());
 // A stored ISO time, or null when it is missing or does not parse.
 const isoText = (text: string | undefined): string | null => (text && Number.isFinite(Date.parse(text)) ? new Date(Date.parse(text)).toISOString() : null);
+
+// The next renewal as `YYYY-MM-DD` in the PC's local calendar. Only Claude's profile carries a creation
+// date; Codex and Grok have no guess.
+function renewalGuess(provider: ProviderId, profile: SubscriptionProfile | null | undefined, now: number): string | null {
+  const target = provider === 'claude' ? nextRenewal(profile, new Date(now)) : null;
+  return target ? `${String(target.getFullYear()).padStart(4, '0')}-${String(target.getMonth() + 1).padStart(2, '0')}-${String(target.getDate()).padStart(2, '0')}` : null;
+}
 
 export function buildUsageReport(config: TeamAIConfig, state: PersistedState, options: UsageReportOptions): UsageReport {
   const now = options.now ?? Date.now(); const level = options.level ?? 'partial';
@@ -97,6 +107,7 @@ export function buildUsageReport(config: TeamAIConfig, state: PersistedState, op
       cooldownUntil: coolingDown ? iso(cooldownUntil) : null, cooldownReason: coolingDown ? status?.cooldownReason ?? null : null,
       error: error === null ? null : mask(error), errorKind: refreshErrorKind(saved), measureError: saved?.measureError ?? null, inflight: status ? status.inflight : null, available,
       ownership: account.ownership === 'personal' ? 'personal' : 'company', loggedInAt: isoText(account.loggedInAt) ?? iso(token?.legacyLoggedInAt),
+      renewalGuess: renewalGuess(account.provider, saved?.profile, now),
       ...(options.tokens ? { tokenExpiresAt: iso(token?.tokenExpiresAt) } : {}),
     });
     group.summary.accounts++; if (account.enabled) group.summary.enabled++; if (available) group.summary.available++;

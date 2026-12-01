@@ -277,7 +277,7 @@ El JSON, abreviado:
 }
 ```
 
-`usage` es una fracción entre 0 y 1. Los nombres de ventana son los que reporta upstream: en Claude `7d` (semanal general), `7d_oi` (semanal del modelo superior) y `5h` mientras exista; en Codex `primary` y `secondary`; en Grok `weekly`. `available` significa habilitada, sin error, sin cooldown y por debajo de `switchThreshold`. `inflight` es `null` cuando el informe viene de `state.json`. `resetTickets` es `null` en Codex y en una cuenta de Claude cuyos tickets nunca se han leído; si no, es `{ general, fable, nextExpiry, readAt, stale }`, donde `stale` indica que el recuento tiene más de un día. Las direcciones se enmascaran como en las capturas (`--redact`); los tokens y credenciales nunca forman parte del informe.
+`usage` es una fracción entre 0 y 1. Los nombres de ventana son los que reporta upstream: en Claude `7d` (semanal general), `7d_oi` (semanal del modelo superior) y `5h` mientras exista; en Codex `primary` y `secondary`; en Grok `weekly`. `available` significa habilitada, sin error, sin cooldown y por debajo de `switchThreshold`. `inflight` es `null` cuando el informe viene de `state.json`. `resetTickets` es `null` en Codex y en una cuenta de Claude cuyos tickets nunca se han leído; si no, es `{ general, fable, nextExpiry, readAt, stale }`, donde `stale` indica que el recuento tiene más de un día. `renewalGuess` es la fecha a la que cuenta el `~D-N` del panel, como `YYYY-MM-DD` en el calendario local de este PC; es `null` para Codex y Grok, para una cuenta cuya suscripción no está en regla y cuando el perfil no tiene fecha de creación. Las direcciones se enmascaran como en las capturas (`--redact`); los tokens y credenciales nunca forman parte del informe.
 
 ### El endpoint HTTP
 
@@ -329,7 +329,7 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 ## TeamAI Cloud (`teamai cloud`)
 
-> Esta sección aún no está traducida. Consulte [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) en el README en inglés, que también describe `teamai cloud`, `teamai ownership`, `--private` en `login` e `import`, la tecla `m` y la etiqueta `private` del panel, y los campos `ownership`, `loggedInAt` y `tokenExpiresAt` de `GET /usage`.
+> Esta sección aún no está traducida. Consulte [TeamAI Cloud](README.md#teamai-cloud-teamai-cloud) en el README en inglés, que también describe `teamai cloud`, `teamai ownership`, `--private` en `login` e `import`, la tecla `m` y la etiqueta `private` del panel, y los campos `ownership`, `loggedInAt`, `tokenExpiresAt` y `renewalGuess` de `GET /usage`.
 
 ## Configuración
 

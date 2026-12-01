@@ -9,7 +9,7 @@ import { cloudStatus, linkCloud, loadCloud, nextReportIn, reportCloud, runCloudL
 import { cloudAccountId, cloudOrigin, eventProblem, parseRegistration } from '../src/cloud-protocol.js';
 import { defaultConfig, loadConfig, paths, saveConfig, withConfigLock } from '../src/storage.js';
 import { buildUsageReport, type UsageReport } from '../src/usage.js';
-import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
+import type { PersistedState, StoredAccount, SubscriptionProfile, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, serverKeyPair, type FakeCloud, type FakeRelay } from './cloud-fake.js';
 
 const NOW = Date.now();
@@ -57,8 +57,8 @@ async function world(options: { relay?: boolean; link?: boolean } = {}): Promise
 async function done(w: World): Promise<void> { await w.relay.close(); await w.cloud.close(); }
 
 // A live /usage?redact=none answer as a current relay gives it, with fields the report must never carry.
-function liveUsage(w: World): UsageReport {
-  const report = buildUsageReport(w.config, STATE, { source: 'live', level: 'none', live: [], tokens: ACCOUNTS.map((a) => ({ credentialId: a.credentialId, tokenExpiresAt: NOW + 7_200_000, legacyLoggedInAt: null })) });
+function liveUsage(w: World, state: PersistedState = STATE, now?: number): UsageReport {
+  const report = buildUsageReport(w.config, state, { source: 'live', level: 'none', live: [], now, tokens: ACCOUNTS.map((a) => ({ credentialId: a.credentialId, tokenExpiresAt: NOW + 7_200_000, legacyLoggedInAt: null })) });
   const alice = report.providers.claude.accounts[0] as unknown as Record<string, unknown>;
   alice.accessToken = w.secrets[0]; alice.credential = { refreshToken: w.secrets[1] };
   return report;
@@ -317,6 +317,103 @@ test('priority, fable-only, reset tickets, the measuring time and the two reason
       else assert.deepEqual(account[name], carried, `${name} ${JSON.stringify(given)}`);
     }
     assert.equal(w.cloud.reports.some((r) => r.text.includes(secret) || r.text.includes(key)), false, 'nothing rides along in the tickets, nothing key-shaped in a reason');
+  } finally { await done(w); }
+});
+
+// The renewal guess (plan D-370, B-050): a calendar date the usage report carries for a Claude account
+// in good standing with a creation date. Dates are built from local parts at noon, so the tests hold
+// in any time zone.
+const at = (year: number, month: number, day: number): Date => new Date(year, month - 1, day, 12);
+const localDate = (date: Date): string => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+// The fixture state with Alice's (Claude) and Bob's (Codex) profiles as given.
+function stateWithProfiles(alice: Partial<SubscriptionProfile>, bob?: Partial<SubscriptionProfile>): PersistedState {
+  const profile = (base: SubscriptionProfile | null | undefined, given: Partial<SubscriptionProfile>): SubscriptionProfile => ({ status: 'active', createdAt: null, rateLimitTier: null, orgType: null, hasClaudeMax: null, hasClaudePro: null, fetchedAt: NOW, ...base, ...given });
+  return { ...STATE, accounts: { ...STATE.accounts, 'claude:alice': { ...STATE.accounts['claude:alice']!, profile: profile(STATE.accounts['claude:alice']!.profile, alice) }, ...(bob ? { 'codex:bob': { ...STATE.accounts['codex:bob']!, profile: profile(null, bob) } } : {}) } };
+}
+
+test('the renewal guess goes as a YYYY-MM-DD for a Claude account in good standing with a creation date, and is left out otherwise', async () => {
+  const w = await world();
+  try {
+    const guessFor = async (alice: Partial<SubscriptionProfile>, now: Date, bob?: Partial<SubscriptionProfile>) => {
+      w.relay.usage = liveUsage(w, stateWithProfiles(alice, bob), now.getTime());
+      assert.equal((await reportCloud()).outcome, 'sent');
+      const sent = sentUsage(w).providers; const claude = sent.claude!.accounts[0]!;
+      for (const account of sent.codex!.accounts) assert.equal('renewalGuess' in account, false, 'only a Claude account has a guess');
+      return 'renewalGuess' in claude ? claude.renewalGuess : undefined;
+    };
+    const created = at(2026, 10, 15).toISOString();
+    assert.equal(await guessFor({ createdAt: created }, at(2026, 12, 1)), '2026-12-15');
+    assert.equal(await guessFor({ createdAt: created }, at(2026, 12, 16)), '2027-01-15', 'the year rolls over');
+    assert.equal(await guessFor({ createdAt: at(2026, 8, 31).toISOString() }, at(2027, 2, 10)), '2027-02-28', 'created on the 31st: clamped to the end of February');
+    assert.equal(await guessFor({ createdAt: at(2026, 8, 31).toISOString() }, at(2026, 11, 5)), '2026-11-30');
+    assert.equal(await guessFor({ createdAt: created, status: 'trialing' }, at(2026, 12, 1)), '2026-12-15');
+    // No guess: an unhealthy status, no creation date, one that does not parse. A Codex account with a creation date has none either.
+    assert.equal(await guessFor({ createdAt: created, status: 'past_due' }, at(2026, 12, 1)), undefined);
+    assert.equal(await guessFor({ createdAt: null }, at(2026, 12, 1)), undefined);
+    assert.equal(await guessFor({ createdAt: 'not a date' }, at(2026, 12, 1)), undefined);
+    assert.equal(await guessFor({ createdAt: created }, at(2026, 12, 1), { createdAt: created }), '2026-12-15');
+  } finally { await done(w); }
+});
+
+test('the renewal guess is a date for a personal account too: its label stays masked and no address comes with it', async () => {
+  const w = await world();
+  try {
+    await withConfigLock(async () => { const config = await loadConfig(); config.accounts[0]!.ownership = 'personal'; await saveConfig(config); });
+    w.relay.usage = liveUsage(w, stateWithProfiles({ createdAt: at(2026, 10, 15).toISOString() }), at(2026, 12, 1).getTime());
+    await reportCloud();
+    const alice = sentUsage(w).providers.claude!.accounts[0]!;
+    assert.equal(alice.ownership, 'personal'); assert.equal(alice.label, 'al••e@ex•••••.com');
+    assert.equal(alice.renewalGuess, '2026-12-15');
+    assert.equal(w.cloud.reports.at(-1)!.text.includes(ALICE.label), false);
+  } finally { await done(w); }
+});
+
+test('with no relay running the renewal guess is built from state.json, as teamai usage does', async () => {
+  const w = await world({ relay: false });
+  try {
+    const today = new Date(); const createdToday = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12).toISOString();
+    await writeFile(join(w.dir, 'state.json'), JSON.stringify(stateWithProfiles({ createdAt: createdToday })));
+    const before = localDate(new Date()); await reportCloud(); const after = localDate(new Date());
+    assert.ok([before, after].includes(sentUsage(w).providers.claude!.accounts[0]!.renewalGuess as string), 'created today: renews today (the same day of the month)');
+  } finally { await done(w); }
+});
+
+test('a renewal guess from the relay that is not a real date in 2000-2099 is dropped, never sent', async () => {
+  const w = await world();
+  try {
+    const key = `Ab3${randomBytes(30).toString('base64url')}`;
+    const cases: Array<[unknown, string | undefined]> = [
+      ['2026-12-15', '2026-12-15'], ['2000-01-01', '2000-01-01'], ['2099-12-31', '2099-12-31'], ['2028-02-29', '2028-02-29'], ['2026-04-30', '2026-04-30'],
+      ['2026-02-29', undefined], ['2026-02-30', undefined], ['2026-04-31', undefined], ['2026-13-01', undefined], ['2026-00-10', undefined], ['2026-12-00', undefined], ['2026-12-32', undefined],
+      ['1999-12-31', undefined], ['2100-01-01', undefined], ['0000-01-01', undefined],
+      ['2026-12-15T00:00:00Z', undefined], ['2026-12-15T00:00:00.000Z', undefined], ['2026-12-15\n', undefined], [' 2026-12-15', undefined], ['2026-12-15 ', undefined],
+      ['2026/12/15', undefined], ['2026-1-5', undefined], ['26-12-15', undefined], ['20261215', undefined], ['２０２６-12-15', undefined], ['Dec 15 2026', undefined], ['', undefined],
+      [null, undefined], [20_261_215, undefined], [true, undefined], [{}, undefined], [['2026-12-15'], undefined], [{ date: '2026-12-15' }, undefined],
+      ['alice@example.com', undefined], [key, undefined],
+    ];
+    for (const [given, carried] of cases) {
+      const next = liveUsage(w); (next.providers.claude.accounts[0] as unknown as Record<string, unknown>).renewalGuess = given; w.relay.usage = next;
+      assert.equal((await reportCloud()).outcome, 'sent');
+      const account = sentUsage(w).providers.claude!.accounts[0]!;
+      if (carried === undefined) assert.equal('renewalGuess' in account, false, `${JSON.stringify(given)}: left out`);
+      else assert.equal(account.renewalGuess, carried, JSON.stringify(given));
+    }
+    assert.equal(w.cloud.reports.some((r) => r.text.includes(key)), false, 'a rejected value is not sent in some other field either');
+  } finally { await done(w); }
+});
+
+test('the report picks the renewal guess and nothing else of what the relay adds around it', async () => {
+  const w = await world();
+  try {
+    const usage = liveUsage(w, stateWithProfiles({ createdAt: at(2026, 10, 15).toISOString() }), at(2026, 12, 1).getTime());
+    const extras = { createdAt: '2026-10-15T12:00:00.000Z', profile: { createdAt: '2026-10-15T12:00:00.000Z', status: 'active' }, nextRenewal: '2026-12-15', renewalGuessSource: 'profile.createdAt-marker', renewalGuesses: ['2026-12-15'] };
+    Object.assign(usage.providers.claude.accounts[0]!, extras);
+    w.relay.usage = usage;
+    await reportCloud();
+    const alice = sentUsage(w).providers.claude!.accounts[0]!;
+    assert.equal(alice.renewalGuess, '2026-12-15');
+    for (const name of Object.keys(extras)) assert.equal(name in alice, false, `${name} stays behind`);
+    assert.equal(w.cloud.reports.at(-1)!.text.includes('profile.createdAt-marker'), false);
   } finally { await done(w); }
 });
 
