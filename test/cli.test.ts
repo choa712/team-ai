@@ -20,3 +20,16 @@ test('import --dry-run validates a codex-multi-auth file without writing TeamAI 
   assert.match(result.stdout, /Would import 1 codex account/);
   await assert.rejects(access(join(home, 'config.json')));
 });
+
+test('autostart takes on, off or status; anything else is the usage line, and nothing runs', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'teamai-cli-autostart-'));
+  const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+  const result = spawnSync(process.execPath, ['--import', 'tsx', cli, 'autostart', 'enable'], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', env: { ...process.env, TEAMAI_HOME: home } });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.trim(), 'teamai: Usage: teamai autostart on [--no-start] | off | status');
+  // supervise's --teamai-home needs a folder; without one nothing is started.
+  const bare = spawnSync(process.execPath, ['--import', 'tsx', cli, 'supervise', '--keep-relay', '--teamai-home'], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', env: { ...process.env, TEAMAI_HOME: home } });
+  assert.equal(bare.status, 1);
+  assert.equal(bare.stderr.trim(), 'teamai: Usage: teamai supervise [--keep-relay] [--teamai-home DIR]');
+  await assert.rejects(access(join(home, 'supervisor.json')));
+});

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { loadConfig, paths } from './storage.js';
+import { dirname, join } from 'node:path';
+import { atomicWrite, loadConfig, paths } from './storage.js';
 import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile } from './runtime.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { recordedCloudRunPid, runCloudLoop } from './cloud.js';
@@ -107,6 +107,11 @@ export async function recordedSupervisorPid(): Promise<number | null> {
 // `teamai cloud run`. The relay that `teamai start` runs reports nothing.
 export async function reportingPid(): Promise<number | null> { return await recordedSupervisorPid() ?? await recordedCloudRunPid(); }
 
+// What claimSupervisorRecord throws when a running supervisor holds the record: the holder comes with it, so no second look can disagree.
+export class SupervisorRunningError extends Error {
+  constructor(readonly pid: number) { super(`TeamAI supervisor already running (pid ${pid})`); }
+}
+
 // Take supervisor.json for this supervisor, or throw when another one holds it.
 // The record is created exclusively ('wx'), so two supervisors starting at once
 // cannot both see it absent and both run. A stale record (dead or foreign pid)
@@ -127,7 +132,7 @@ export async function claimSupervisorRecord(pid: number = process.pid): Promise<
     if (!record) continue;
     if (record.pid === null && Date.now() < deadline) { await wait(50); continue; }
     const holder = await recordedSupervisorPid();
-    if (holder) throw new Error(`TeamAI supervisor already running (pid ${holder})`);
+    if (holder) throw new SupervisorRunningError(holder);
     if (Date.now() > deadline + 15_000) throw new Error(`Could not take ${path}; another supervisor may be starting`);
     const reclaimed = await withFileLock(`${path}.lock`, async () => {
       const again = await readRecord();
@@ -139,14 +144,42 @@ export async function claimSupervisorRecord(pid: number = process.pid): Promise<
   }
 }
 
-async function removeOwnRecord(): Promise<void> {
-  try {
-    const value = JSON.parse(await readFile(paths().supervisor, 'utf8')) as { pid?: number };
-    if (value.pid === process.pid) await rm(paths().supervisor, { force: true });
-  } catch { /* no supervisor record */ }
+// A relay running that this supervisor did not start (alive, and proving it is
+// a TeamAI relay as takeOverServer requires), or null.
+async function otherRelay(): Promise<number | null> {
+  const pid = await recordedServerPid();
+  return pid && pid !== process.pid && alive(pid) && await ownsServerPid(pid) ? pid : null;
 }
 
-export async function runSupervisor(cliPath: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+async function removeOwnRecord(path: string = paths().supervisor): Promise<void> {
+  try {
+    const value = JSON.parse(await readFile(path, 'utf8')) as { pid?: number };
+    if (value.pid === process.pid) await rm(path, { force: true });
+  } catch { /* no record */ }
+}
+
+// A keepRelay supervisor standing by names itself here (supervisor-standby.json),
+// so `teamai autostart on` can see that the task's copy is there to take over.
+// It counts as supervisor.json does: alive, and the process that wrote it.
+const standbyPath = (): string => join(dirname(paths().supervisor), 'supervisor-standby.json');
+export async function standingByPid(): Promise<number | null> {
+  let value: { pid?: unknown; startedAt?: unknown };
+  try { value = JSON.parse(await readFile(standbyPath(), 'utf8')) as typeof value; } catch { return null; }
+  const pid = typeof value.pid === 'number' && Number.isInteger(value.pid) && value.pid > 0 ? value.pid : null;
+  if (!pid || !alive(pid)) return null;
+  if (pid === process.pid) return pid;
+  return (startedBy(pid, value.startedAt) ?? isSupervisorCommandLine(processCommandLine(pid))) ? pid : null;
+}
+
+// keepRelay (`supervise --keep-relay`, what Windows' sign-in task runs,
+// autostart.ts) never fights what it did not start. Another supervisor (one
+// started by hand, say) is waited out, not refused: this one stands by, and
+// takes over once that one ends. A relay this supervisor did not start is never
+// stopped, not at start and not later, so starting it can cut no session
+// whatever raced it (a launcher starting a relay meanwhile). While such a relay
+// runs it only reports (the cloud loop reads that relay) and looks again every
+// interval; once that relay is gone it starts and supervises its own.
+export async function runSupervisor(cliPath: string, options: { signal?: AbortSignal; keepRelay?: boolean } = {}): Promise<void> {
   const intervalMs = numberFromEnv('TEAMAI_SUPERVISOR_INTERVAL_MS', 10_000);
   const startupGraceMs = numberFromEnv('TEAMAI_SUPERVISOR_STARTUP_GRACE_MS', 10_000);
   const maxFailures = numberFromEnv('TEAMAI_SUPERVISOR_MAX_FAILURES', 3);
@@ -155,23 +188,52 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
   const stopGraceMs = numberFromEnv('TEAMAI_SUPERVISOR_STOP_GRACE_MS', 12_000);
   const initialBackoffMs = numberFromEnv('TEAMAI_SUPERVISOR_BACKOFF_MS', 1_000);
   const maxBackoffMs = numberFromEnv('TEAMAI_SUPERVISOR_MAX_BACKOFF_MS', 30_000);
-  await claimSupervisorRecord();
-  try {
-    const taken = await takeOverServer(stopGraceMs);
-    if (taken) console.error(`[TeamAI] supervisor took over from unsupervised server pid=${taken}`);
-  } catch (error) { await removeOwnRecord(); throw error; }
   let stopping = options.signal?.aborted ?? false; let child: ChildProcess | null = null; let backoffMs = initialBackoffMs;
+  // The rule for this supervisor's own waits (standing by, leaving a relay alone): the timer is a
+  // normal one, since nothing else may hold the process open while it waits (a referenced handle;
+  // an unref'd one let the process exit at once), and a stop ends the wait at once, also one that
+  // came during the await before it (then the wait does not begin).
+  let pauseTimer: NodeJS.Timeout | null = null; let pauseEnd: (() => void) | null = null;
+  const pause = (ms: number): Promise<void> => (stopping ? Promise.resolve() : new Promise((resolve) => { pauseEnd = resolve; pauseTimer = setTimeout(() => { pauseTimer = null; pauseEnd = null; resolve(); }, ms); }));
+  const endPause = (): void => { if (pauseTimer) clearTimeout(pauseTimer); pauseTimer = null; pauseEnd?.(); pauseEnd = null; };
+  let leftAlone: number | null = null; let claimed = false;
   // TeamAI Cloud reporting rides on the supervisor, which is what launchd keeps
   // alive. It idles while the device is not linked, so linking later needs no
   // restart, and asks for approval while a PC announced with `teamai setup`
-  // waits; its failures are its own and never touch the relay.
-  const cloud = new AbortController();
-  const cloudLoop = runCloudLoop({ signal: cloud.signal, idleWhenUnlinked: true }).catch((error: Error) => console.error(`[TeamAI] cloud: stopped: ${error.message}`));
-  const stop = (): void => { stopping = true; cloud.abort(); if (child) signalTerm(child); };
+  // waits; its failures are its own and never touch the relay. It starts once
+  // this supervisor holds the record: one standing by leaves reports to the other.
+  const cloud = new AbortController(); let cloudLoop: Promise<unknown> = Promise.resolve();
+  const stop = (): void => { stopping = true; endPause(); cloud.abort(); if (child) signalTerm(child); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   options.signal?.addEventListener('abort', stop, { once: true });
   try {
+    for (let waitingFor: number | null = null; !claimed;) {
+      try { await claimSupervisorRecord(); claimed = true; } catch (error) {
+        if (!options.keepRelay || stopping || !(error instanceof SupervisorRunningError)) throw error;
+        if (error.pid !== waitingFor) console.error(`[TeamAI] supervisor: supervisor pid=${error.pid} is running; standing by to take over once it stops`);
+        if (waitingFor === null) await atomicWrite(standbyPath(), { pid: process.pid, startedAt: new Date().toISOString() });
+        waitingFor = error.pid;
+        await pause(intervalMs);
+        if (stopping) return;
+      }
+    }
+    // A stop that came while the record was taken ends here, before any relay is signalled.
+    if (stopping) return;
+    if (!options.keepRelay) {
+      const taken = await takeOverServer(stopGraceMs);
+      if (taken) console.error(`[TeamAI] supervisor took over from unsupervised server pid=${taken}`);
+    }
+    cloudLoop = runCloudLoop({ signal: cloud.signal, idleWhenUnlinked: true }).catch((error: Error) => console.error(`[TeamAI] cloud: stopped: ${error.message}`));
     while (!stopping) {
+      // Looked at before every start, so a relay that won the port during a backoff is left alone too.
+      const other = options.keepRelay ? await otherRelay() : null;
+      if (other) {
+        if (other !== leftAlone) console.error(`[TeamAI] supervisor: leaving relay pid=${other} running (not started by this supervisor); reporting meanwhile, supervising once it stops`);
+        leftAlone = other; child = null;
+        await pause(intervalMs);
+        continue;
+      }
+      leftAlone = null;
       child = spawn(process.execPath, [cliPath, 'server'], { stdio: 'inherit', env: process.env });
       const ended = closed(child); const health = new HealthFailureWindow(maxFailures, startupGraceMs);
       let restartForHealth = false;
@@ -194,6 +256,7 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
     cloud.abort(); await cloudLoop;
     process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
     options.signal?.removeEventListener('abort', stop);
-    await removeOwnRecord();
+    await removeOwnRecord(standbyPath());
+    if (claimed) await removeOwnRecord();
   }
 }

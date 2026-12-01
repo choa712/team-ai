@@ -594,6 +594,54 @@ test('doctor: linked with nothing reporting is a problem, with the command that 
   } finally { await done(w); }
 });
 
+test('setup on Windows: once linked, the sign-in task line comes after the report and before whether anything goes on reporting', async () => {
+  const w = await world();
+  try {
+    const order: string[] = [];
+    const first = setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); }, autostart: async () => { order.push(`autostart after ${w.cloud.reports.length} report(s)`); return 'AUTOSTART LINE'; }, reporting: async () => { order.push('reporting'); return 4242; } });
+    assert.deepEqual(await first.run(), { ok: true, outcome: 'approved' });
+    assert.deepEqual(order, ['autostart after 1 report(s)', 'reporting']);
+    assert.deepEqual(first.lines.slice(-2), ['AUTOSTART LINE', '보고를 보내는 프로세스(pid 4242)가 돌고 있어 앞으로 1분마다 보고합니다.']);
+    // Already linked: the same.
+    const again = setupWith(w, { autostart: async () => 'AUTOSTART LINE', reporting: async () => 4242 });
+    assert.deepEqual(await again.run(), { ok: true, outcome: 'already-linked' });
+    assert.deepEqual(again.lines.slice(-2), ['AUTOSTART LINE', '보고를 보내는 프로세스(pid 4242)가 돌고 있어 앞으로 1분마다 보고합니다.']);
+    // Stopped (Ctrl-C) right after the report: nothing is registered.
+    let asked = 0; const controller = new AbortController(); const stoppedLines: string[] = [];
+    const stopped = setupWith(w, { signal: controller.signal, log: (line) => { stoppedLines.push(line); if (line.startsWith('보고를 보냈습니다')) controller.abort(); }, autostart: async () => { asked++; return 'AUTOSTART LINE'; }, reporting: async () => null });
+    assert.equal((await stopped.run()).outcome, 'already-linked');
+    assert.ok(stoppedLines.includes('보고를 보냈습니다 (계정 2개).'), stoppedLines.join('\n'));
+    assert.equal(asked, 0);
+    // A setup that ends without the link (another install line's server key) registers nothing.
+    const mismatch = setupWith(w, { serverKey: 'f'.repeat(20), autostart: async () => { asked++; return 'AUTOSTART LINE'; } });
+    assert.equal((await mismatch.run()).outcome, 'server-key-mismatch');
+    assert.equal(asked, 0);
+  } finally { await done(w); }
+});
+
+test('doctor on Windows: a linked PC without the sign-in task is a problem with the command; with it, the other lines stay as they were', async () => {
+  const w = await world();
+  try {
+    let asked = 0;
+    const lines = async (autostart: () => Promise<boolean | null>, reporting?: () => Promise<number | null>): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, autostart: () => { asked++; return autostart(); }, ...(reporting ? { reportingPid: reporting } : {}) })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    // Not linked: nothing to start at sign-in, and nothing asked.
+    assert.equal((await lines(async () => false)).some((l) => l.includes('저절로')), false);
+    assert.equal(asked, 0);
+    await linkCloud(w.cloud.registration, w.cloud.url);
+    assert.equal((await reportCloud()).outcome, 'sent');
+    const reporting = async (): Promise<number> => process.pid;
+    assert.deepEqual((await lines(async () => false, reporting)).filter((l) => l.startsWith('[문제]')), ['[문제] TeamAI Cloud: 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: teamai autostart on']);
+    // The task there (or not Windows, null): no line, and the summary is fine.
+    for (const present of [true, null]) {
+      const out = await lines(async () => present, reporting);
+      assert.equal(out.some((l) => l.startsWith('[문제]')), false, out.join('\n'));
+      assert.ok(out.some((l) => l.startsWith('[정상] TeamAI Cloud: 연결됨')), out.join('\n'));
+    }
+    // The task there but nothing reporting now: the existing line, alone.
+    assert.deepEqual((await lines(async () => true)).filter((l) => l.startsWith('[문제]')), ['[문제] TeamAI Cloud: 연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (서버가 받아들인 마지막 보고 0분 전). 고칠 명령: teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)']);
+  } finally { await done(w); }
+});
+
 test('a cloud-run record counts only for a live process that started before it was written, one record per run', { skip: process.platform === 'win32' }, async () => {
   const w = await world();
   const child = spawn('sleep', ['30'], { stdio: 'ignore' });

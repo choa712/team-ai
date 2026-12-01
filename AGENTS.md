@@ -32,6 +32,10 @@ scripts\install.cmd -Uninstall
 scripts\install.cmd -RemoveTeamClaude
 ```
 
+On Windows, run `teamai autostart off` before `scripts\install.cmd -Uninstall`:
+the uninstall removes the commands, not the Task Scheduler task `TeamAI
+Supervise-<SID>` that `teamai setup` (or `teamai autostart on`) registered.
+
 `--with-shell` writes to `~/.zshrc`. It backs the file up first and rewrites a
 marked block in place, but it is still a change to the user's shell config: do
 not pass it unless the user asked for the shell helpers. Default to `--no-shell`
@@ -124,6 +128,7 @@ teamai stop
 teamai restart
 teamai server                             # run relay in the foreground (for a supervisor)
 teamai supervise                          # run relay with authenticated health recovery
+teamai supervise --keep-relay             # same, but wait out another supervisor and never stop a relay it did not start
 teamai tui                                # dashboard only (needs a TTY)
 teamai codex-app bind|unbind|status       # manage Codex App routing
 teamai enable  <claude|codex> <account>
@@ -132,7 +137,8 @@ teamai priority <claude|codex> <account> <rank|auto>
 teamai fable-only claude <account> on|off   # Fable first; no other model while its Fable window has budget
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png; no TTY needed
 teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud is told; not a routing input
-teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX>   # announce this PC, wait up to 10 min for approval
+teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX> [--no-autostart]   # announce this PC, wait up to 10 min for approval
+teamai autostart on [--no-start]|off|status   # Windows: Task Scheduler task "TeamAI Supervise-<SID>" runs supervise at sign-in; macOS/Linux: status only, on/off print steps
 teamai doctor                             # install, updates, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
 teamai update [--check]                   # see "Update"
 teamai --version                          # <package version>+<commit>[.dirty]
@@ -148,7 +154,36 @@ doctor` (it asks the server once) or `teamai cloud status`. Once the PC is
 linked (also when it already was), `setup` sends one report and says whether
 anything goes on reporting. Only `teamai supervise` and `teamai cloud run`
 report; the relay `teamai start` runs does not. Do not start either for the
-user: `supervise` takes over a relay that already runs, which cuts its sessions.
+user: `supervise` takes over a relay that already runs, which cuts its sessions
+(`supervise --keep-relay` does not).
+
+On Windows, once the PC is linked (also when it already was), `setup` runs
+`teamai autostart on` itself: it registers the per-user Task Scheduler task
+`TeamAI Supervise-<SID>`, one per Windows user (at the user's sign-in, limited
+rights, no stored password, no time limit, `conhost.exe --headless <node.exe>
+<checkout>\dist\src\cli.js supervise --keep-relay`, plus `--teamai-home
+<dir>` when `TEAMAI_HOME` or `XDG_CONFIG_HOME` is set in that window) and starts it now, also when a supervisor already
+runs. That cuts no session: `--keep-relay` stands by while another supervisor
+runs and takes over when it ends, and never stops a relay it did not start;
+while such a relay runs it only reports, and it supervises its own once that
+relay stops. It
+prints one line and a failure does not fail `setup`. Pass `--no-autostart` when the user does not want it. Do not
+run `teamai autostart on` or `off` unprompted otherwise: it adds or removes
+something that starts at every sign-in. `teamai autostart status` is read-only.
+`teamai doctor` reports a linked Windows PC without the task, or with it
+switched off in Task Scheduler, as a problem (`teamai autostart on`); it only
+asks (`schtasks /Query`). A `setup` stopped with Ctrl-C calls no schtasks
+`/Create` or `/Run` after the stop; one stopped while `/Create` itself runs
+keeps that task (`teamai autostart off` removes it) and starts nothing. `teamai cloud
+unlink` leaves the task, since supervise also runs the relay; `teamai update`
+needs no new task, since it moves the checkout in place.
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `지금 띄우라고 했지만 15초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다` | The task started but supervise did not name itself in time, or exited (another supervisor, a broken path) | Run `teamai autostart status` and `teamai doctor`; if the paths moved, `teamai autostart on` again. |
+| `작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다` | Policy forbids the user's own tasks, or Task Scheduler is off | Hand the line to the user; an administrator may need to allow it. Do not register it as another user or elevated. |
+| `작업 스케줄러에 "TeamAI Supervise" 가 있는지 묻지 못했습니다` | schtasks could not list tasks (service stopped, policy) | Hand the line to the user; `off` deleted nothing. |
+| `경로에 % 나 " 가 있어 로그인 작업에 넣지 않았습니다` | The checkout or node.exe path holds `%` (the scheduler expands it) or `"` | Install into a folder without those characters, then `teamai autostart on`. |
 
 `teamai cloud link` needs a one-time enrollment string an administrator issues
 on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
@@ -226,6 +261,7 @@ before speculating; a port conflict is the common cause.
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
 | `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |
+| `src/autostart.ts` | `teamai autostart`: Windows' sign-in task for `teamai supervise` (schtasks with a UTF-16 XML file, argument arrays), the launchd item read on macOS, setup's hook and doctor's question |
 | `src/update.ts` | `teamai update`: the install's checkout, the `choa712/team-ai` remote, fast-forward, the install script; doctor's update line (`git ls-remote`) |
 | `src/version.ts` | The build's version: package version + commit from `dist/build-info.json`, read once per process |
 | `scripts/stamp-build.mjs` | Run by `npm run build`: writes `dist/build-info.json` (commit, dirty), cleared first so a failed build has none |
