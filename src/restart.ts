@@ -28,7 +28,7 @@
 //
 // Nothing here reads credentials.json; the relay is asked through its control
 // port with the client token, as `teamai usage` asks it.
-import { autostartOn, autostartPresent, KEEP_RELAY, LAUNCHD_LABEL, runProgram, type AutostartResult, type Runner } from './autostart.js';
+import { autostartPresent, autostartRun, KEEP_RELAY, LAUNCHD_LABEL, runProgram, type AutostartResult, type Runner } from './autostart.js';
 import { processAlive, processCommandLine } from './process-identity.js';
 import { recordedServerPid, runningRelayBuild } from './runtime.js';
 import { loadConfig } from './storage.js';
@@ -48,11 +48,12 @@ const named = (running: RunningBuild): string => running.version ?? '빌드를 �
 // unsupported (a relay from before the endpoint answers 404), or unknown (no usable answer).
 export type IdleStop = { kind: 'stopped' } | { kind: 'busy'; inflight: number } | { kind: 'refreshing' } | { kind: 'unsupported' } | { kind: 'unknown' };
 // withSupervisor: the relay ends with the exit code that makes the supervisor that started it end too.
-export async function stopRelayIfIdle(withSupervisor = false, timeoutMs = 3_000): Promise<IdleStop> {
+// pid: the relay that was looked at. Another one answering by now (it was replaced meanwhile) changes nothing and reads as unknown.
+export async function stopRelayIfIdle(pid: number, withSupervisor = false, timeoutMs = 3_000): Promise<IdleStop> {
   try {
     const config = await loadConfig();
     const port = config.proxy.controlPort ?? config.proxy.claudePort + 100;
-    const response = await fetch(`http://${config.proxy.host}:${port}/stop-if-idle${withSupervisor ? '?supervisor=exit' : ''}`, { method: 'POST', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetch(`http://${config.proxy.host}:${port}/stop-if-idle?pid=${pid}${withSupervisor ? '&supervisor=exit' : ''}`, { method: 'POST', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
     if (response.status === 404) return { kind: 'unsupported' };
     if (response.status !== 200) return { kind: 'unknown' };
     const value = await response.json() as { stopped?: unknown; inflight?: unknown; refreshing?: unknown } | null;
@@ -84,7 +85,7 @@ export interface RestartOptions {
   builds?: () => Promise<Running>;
   // The relay server.json names and that is alive, answering or not (runtime.ts recordedServerPid).
   relayPid?: () => Promise<number | null>;
-  stopIfIdle?: (withSupervisor: boolean) => Promise<IdleStop>;
+  stopIfIdle?: (pid: number, withSupervisor: boolean) => Promise<IdleStop>;
   commandLine?: (pid: number) => string | null;
   taskPresent?: () => Promise<boolean | null>;
   startTask?: () => Promise<AutostartResult>;
@@ -148,7 +149,7 @@ export async function restartStale(options: RestartOptions): Promise<string[]> {
   if (supervisorStale && supervisor.version === null) return [`${what}가 옛 빌드로 돕니다. 이 teamai supervise 는 스스로 다시 시작하는 기능보다 오래된 빌드라 건드리지 않았습니다. ${once}`];
   if (!relay) return [];
 
-  const asked = await (options.stopIfIdle ?? stopRelayIfIdle)(supervisorStale);
+  const asked = await (options.stopIfIdle ?? stopRelayIfIdle)(relay.pid, supervisorStale);
   if (asked.kind === 'busy') return [`${what}가 옛 빌드로 돌지만, 처리 중인 요청이 ${asked.inflight}개라 다시 시작하지 않았습니다. 끝난 뒤 ${AGAIN} 를 다시 실행하세요`];
   if (asked.kind === 'refreshing') return [`${what}가 옛 빌드로 돌지만, 중계가 계정 토큰을 갱신하는 중이라 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
   if (asked.kind === 'unknown') return [`${what}가 옛 빌드로 돌지만, 중계가 처리 중인 요청이 없는지 답하지 않아 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
@@ -166,7 +167,7 @@ export async function restartStale(options: RestartOptions): Promise<string[]> {
     } else {
       await sleep(1_000);
       let started: AutostartResult;
-      try { started = await (options.startTask ?? (() => autostartOn({ start: true })))(); } catch (error) { return [`옛 teamai supervise 는 끝났지만 로그인 작업을 다시 띄우지 못했습니다 (${(error as Error).message}). 고칠 명령: teamai autostart on`]; }
+      try { started = await (options.startTask ?? (() => autostartRun()))(); } catch (error) { return [`옛 teamai supervise 는 끝났지만 로그인 작업을 다시 띄우지 못했습니다 (${(error as Error).message}). 고칠 명령: teamai autostart on`]; }
       if (!started.ok) return [...started.lines, '고칠 명령: teamai autostart on'];
     }
   }

@@ -313,6 +313,14 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   return startNow(registered, options, run, schtasks, name);
 }
 
+// Starts this user's existing task now, without registering it again (restart.ts after an update): the task as it
+// is, whatever the user changed in it, and nothing a policy that forbids registering could refuse.
+export async function autostartRun(options: AutostartOptions = {}): Promise<AutostartResult> {
+  if ((options.platform ?? process.platform) !== 'win32') return { ok: false, lines: ['teamai autostart 의 로그인 작업은 Windows 에만 있습니다.'] };
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  return startNow(`작업 스케줄러의 "${TASK_LABEL}" 를 다시 띄웁니다`, options, run, system32(env, 'schtasks.exe'), taskName(await userSid(run, env)));
+}
+
 export async function autostartOff(options: AutostartOptions = {}): Promise<AutostartResult> {
   const platform = options.platform ?? process.platform; const run = options.run ?? runProgram;
   if (platform === 'darwin') {

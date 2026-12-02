@@ -134,15 +134,15 @@ A running relay, and `teamai supervise`, keep the code they started with, so
 build in its control port's `/health` and every supervisor in
 `supervisor.json`; one that names none is older than this check and counts as
 an old build. `update` restarts them only while the relay relays no request,
-and the relay itself decides that: `POST /stop-if-idle` on the control port
-(client token) counts every response it has not closed yet (body upload, retry
+and the relay itself decides that: `POST /stop-if-idle?pid=<relay pid>` on the control
+port (client token) counts every response it has not closed yet (body upload, retry
 waits and a slow client's read included) and every token refresh under way, and when that is 0 it stops in the same
 step, as it does on SIGTERM: it drains, waits for token refreshes under way
 and saves. A request that arrives after that answer gets a retryable 503
 (`x-teamai-503-reason: relay_restarting`). `update` signals no process:
 
 - a supervise on the old build ends through its relay. Asked with
-  `?supervisor=exit`, the idle relay exits with code 75, and the supervise
+  `&supervisor=exit`, the idle relay exits with code 75, and the supervise
   that started it ends instead of starting the next relay, so no request can
   land in between. launchd then starts macOS' login item again (`update` runs
   `launchctl kickstart` without `-k` in case it did not); on Windows `update`

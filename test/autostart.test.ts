@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { autostartOff, autostartOn, autostartPresent, autostartStatus, quoteArgument, setupAutostart, TASK_LABEL, taskName, type AutostartOptions, type RunResult, type Runner } from '../src/autostart.js';
+import { autostartOff, autostartOn, autostartPresent, autostartRun, autostartStatus, quoteArgument, setupAutostart, TASK_LABEL, taskName, type AutostartOptions, type RunResult, type Runner } from '../src/autostart.js';
 
 const SID = 'S-1-5-21-1111111111-2222222222-3333333333-1001';
 const TASK = `TeamAI Supervise-${SID}`;
@@ -318,4 +318,13 @@ test('macOS and Linux: status reads what exists, on and off only print the steps
   assert.equal((await autostartStatus(linux)).lines[0], '이 OS 에서는 teamai 가 로그인 항목을 만들지 않습니다. 로그인할 때 teamai supervise 를 띄우려면 데스크톱 환경의 자동 시작에 직접 넣습니다.');
   assert.equal((await autostartOn(linux)).ok, false);
   assert.deepEqual(await autostartOff(linux), { ok: true, lines: ['teamai 가 만든 로그인 항목이 없습니다. 지울 것이 없습니다.'] });
+});
+
+test('run: the existing task is started as it is, never registered again', async () => {
+  const s = scheduler(); let looks = 0;
+  const result = await autostartRun(windows(s, { supervisorPid: async () => (++looks >= 2 ? 4243 : null), relayPid: async () => null }));
+  assert.deepEqual(result, { ok: true, lines: [`작업 스케줄러의 "${TASK_LABEL}" 를 다시 띄웁니다. 지금 띄웠습니다 (teamai supervise pid 4243).`] });
+  assert.ok(s.calls.some((c) => c.args[0] === '/Run'));
+  assert.ok(!s.calls.some((c) => c.args[0] === '/Create'), 'a task the user changed, or a policy against registering, is left alone');
+  assert.equal((await autostartRun({ platform: 'darwin' })).ok, false);
 });

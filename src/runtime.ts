@@ -256,6 +256,8 @@ export async function runServer(): Promise<void> {
     // supervisor that started this relay to end too rather than start the next one (supervisor.ts).
     if (req.method === 'POST' && url.pathname === '/stop-if-idle') {
       const stop = stopIdle; const code = url.searchParams.get('supervisor') === 'exit' ? SUPERVISOR_EXIT_CODE : 0;
+      // The caller names the relay it looked at; a relay that replaced it meanwhile is not the one it meant.
+      if (url.searchParams.get('pid') !== String(process.pid)) { res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ stopped: false, pid: process.pid })); return; }
       const answer = stopIfIdle(pools, stop ? () => stop(code) : null);
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       answer.then?.();

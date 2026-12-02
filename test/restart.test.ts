@@ -25,7 +25,7 @@ function pc(before: Running, after: Running = before) {
     installed: NEW, changed: true, uid: 501, waitMs: 1_000,
     builds: () => Promise.resolve(restarted ? after : before),
     relayPid: () => Promise.resolve(before.relay?.pid ?? null),
-    stopIfIdle: (withSupervisor) => { asked.push(withSupervisor); if (before.relay) dead.add(before.relay.pid); if (withSupervisor && before.supervisor) dead.add(before.supervisor.pid); restarted = true; return Promise.resolve({ kind: 'stopped' }); },
+    stopIfIdle: (pid, withSupervisor) => { assert.equal(pid, before.relay?.pid); asked.push(withSupervisor); if (before.relay) dead.add(before.relay.pid); if (withSupervisor && before.supervisor) dead.add(before.supervisor.pid); restarted = true; return Promise.resolve({ kind: 'stopped' }); },
     sleep: () => Promise.resolve(),
     alive: (pid) => !dead.has(pid),
     run: (file, args) => {
@@ -204,14 +204,15 @@ test('asking a relay to stop if idle: stopped, busy, too old to ask, or no usabl
   try {
     const config = defaultConfig(); config.proxy.controlPort = address.port;
     await writeFile(join(process.env.TEAMAI_HOME, 'config.json'), JSON.stringify(config));
-    assert.deepEqual(await stopRelayIfIdle(), { kind: 'unsupported' }, 'a relay from before the endpoint answers 404');
-    assert.equal(seen, `POST /stop-if-idle Bearer ${config.proxy.clientToken}`);
-    await stopRelayIfIdle(true); assert.equal(seen, `POST /stop-if-idle?supervisor=exit Bearer ${config.proxy.clientToken}`);
-    answer = { status: 200, body: JSON.stringify({ stopped: true, inflight: 0 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'stopped' });
-    answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 4 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'busy', inflight: 4 });
-    answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 0, refreshing: 1 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'refreshing' });
-    answer = { status: 503, body: JSON.stringify({ stopped: false, starting: true }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'unknown' });
-    answer = { status: 200, body: 'not json' }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'unknown' });
+    assert.deepEqual(await stopRelayIfIdle(7), { kind: 'unsupported' }, 'a relay from before the endpoint answers 404');
+    assert.equal(seen, `POST /stop-if-idle?pid=7 Bearer ${config.proxy.clientToken}`);
+    await stopRelayIfIdle(7, true); assert.equal(seen, `POST /stop-if-idle?pid=7&supervisor=exit Bearer ${config.proxy.clientToken}`);
+    answer = { status: 409, body: JSON.stringify({ stopped: false, pid: 8 }) }; assert.deepEqual(await stopRelayIfIdle(7), { kind: 'unknown' }, 'another relay answers by now: nothing was stopped');
+    answer = { status: 200, body: JSON.stringify({ stopped: true, inflight: 0 }) }; assert.deepEqual(await stopRelayIfIdle(7), { kind: 'stopped' });
+    answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 4 }) }; assert.deepEqual(await stopRelayIfIdle(7), { kind: 'busy', inflight: 4 });
+    answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 0, refreshing: 1 }) }; assert.deepEqual(await stopRelayIfIdle(7), { kind: 'refreshing' });
+    answer = { status: 503, body: JSON.stringify({ stopped: false, starting: true }) }; assert.deepEqual(await stopRelayIfIdle(7), { kind: 'unknown' });
+    answer = { status: 200, body: 'not json' }; assert.deepEqual(await stopRelayIfIdle(7), { kind: 'unknown' });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (previous === undefined) delete process.env.TEAMAI_HOME; else process.env.TEAMAI_HOME = previous;
