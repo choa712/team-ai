@@ -72,7 +72,8 @@ function byHandOnce(platform: NodeJS.Platform, uid: number | undefined): string 
   const byHand = '아니면 teamai supervise 를 띄운 터미널에서 멈춘(Ctrl-C) 뒤 다시 실행';
   const item = platform === 'darwin' ? `로그인 항목이면 launchctl kickstart -k gui/${uid ?? '$(id -u)'}/${LAUNCHD_LABEL}, ${byHand}`
     : platform === 'win32' ? `로그인 작업이면 teamai stop 을 실행한 뒤 로그아웃했다가 다시 로그인, ${byHand}` : `${byHand.replace(/^아니면 /, '')}`;
-  return `열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (${item}). 그 뒤로는 teamai update 가 다시 시작합니다`;
+  // Only a login item or the sign-in task is restarted by later updates; a supervise run by hand never is.
+  return `열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (${item}). 로그인 항목과 로그인 작업은 그 뒤로 teamai update 가 다시 시작합니다`;
 }
 // Doctor's lines: a problem for each of the two that runs another build than the one installed.
 export function staleLines(running: Running, installed: string, platform: NodeJS.Platform = process.platform, uid: number | undefined = process.getuid?.()): Array<{ text: string; fix: string }> {
