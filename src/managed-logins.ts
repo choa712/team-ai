@@ -138,8 +138,12 @@ async function putLogin(config: TeamAIConfig, login: ServerLogin, placed: Awaite
 // next start deletes the token it left.
 export async function dropManaged(config: TeamAIConfig, account: StoredAccount, signal?: AbortSignal): Promise<boolean> {
   const answer = await cloudInternals.relayPost(config, '/managed', { action: 'drop', credentialId: account.credentialId }, signal);
-  if (cloudInternals.answered(answer)) return answer.status === 200;
-  return answer.down ? forgetManagedAccount(account.credentialId) : false;
+  if (cloudInternals.answered(answer) && answer.status === 200) return true;
+  // A relay that is not running, or did not confirm: the account leaves config.json here, and a relay
+  // that is running is asked to take that in; the token goes at its next start if not before.
+  const forgotten = await forgetManagedAccount(account.credentialId);
+  if (cloudInternals.answered(answer) || !answer.down) await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal });
+  return forgotten || !(await loadConfig()).accounts.some((a) => a.credentialId === account.credentialId);
 }
 
 export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number }
@@ -249,11 +253,16 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
 
   return withFileLock(cloudInternals.lockPath(), async () => {
     // 1. The relay stops renewing it, lands any renewal under way and saves, before the token is read.
+    // Held by an earlier upload whose result was not known: a refusal of this one does not show the
+    // earlier one never reached the server, so the hold stays whatever this one gets.
+    const heldBefore = account.managed?.uploading === true;
     await markUploading(account.credentialId, true);
-    let handed = false; let held = false;
+    let handed = false; let held = heldBefore;
     try {
+      // The relay must say it stopped renewing (a 200), or not be running at all: one that does not
+      // answer in time may still be renewing, and the token on disk would then be the one it replaces.
       const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', timeoutMs: 30_000, signal: deps.signal });
-      if (cloudInternals.answered(sync) && sync.status !== 200) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈추지 못했습니다. teamai doctor 로 중계를 확인한 뒤 다시 실행합니다.');
+      if (cloudInternals.answered(sync) ? sync.status !== 200 : !sync.down) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈췄는지 확인하지 못했습니다. 아무것도 보내지 않았습니다. teamai doctor 로 중계를 확인한 뒤 다시 실행합니다.');
       const refreshToken = (await loadCredentials())[account.credentialId]?.refreshToken;
       if (!refreshToken) throw new Error('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
       // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.

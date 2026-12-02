@@ -859,11 +859,14 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     const seqKey = `${command.provider}:${command.accountId}`;
     if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }
     // login.drop (4.18.6): forget a server-managed account's token here and now. The relay alone writes
-    // credentials.json, so it does the forgetting; with no relay running the account is taken off the
-    // fleet in config.json, and its token goes at the relay's next start (managedLogins prunes it).
+    // credentials.json, so it does the forgetting; with no relay running, or one that does not confirm,
+    // the account is taken off config.json, and its token goes at the relay's next start. Dropping is
+    // done before the number is saved: a stop in between replays this command, and dropping twice is
+    // the same as once (nothing a newer command did can be undone by it).
     if (command.kind === 'login.drop') {
-      store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
-      const done = account.managed ? await dropManaged(config, account, signal) : true;
+      let done = false;
+      try { done = account.managed ? await dropManaged(config, account, signal) : true; } catch { done = false; }
+      if (done) { store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store); }
       record({ ...base, result: done ? 'done' : 'failed', reason: done ? null : 'local_error' });
       outcome.executed++;
       return;

@@ -256,6 +256,20 @@ test('login.drop forgets a server-managed account at once; with no relay running
     w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'claude', accountId: cloudAccountId('claude', DAVE.id), expiresAt: inSeconds(300) })];
     await reportCloud();
     assert.deepEqual((await loadCredentials())[DAVE.credentialId], w.held[DAVE.credentialId]);
+    // With the relay stopped: off config.json now, the token at the relay's next start.
+    const second = login('codex', 'ws-two:user-8');
+    w.cloud.loginList = [second];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.ok(await account('codex:ws-two:user-8'));
+    await w.relay.close();
+    w.cloud.loginList = [];
+    w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: second.providerAccountId, expiresAt: inSeconds(300) })];
+    await reportCloud();
+    assert.equal(await account('codex:ws-two:user-8'), undefined);
+    assert.equal((await loadCloud())!.commands.at(-1)!.result, 'done');
+    assert.equal(await pruneManagedLeftovers(), 1);
+    assert.equal((await loadCredentials())['codex:ws-two:user-8'], undefined);
   } finally { await done(w); }
   // No relay: the collector takes the account off config.json without reading credentials.json; the relay's start deletes the token.
   const dir = await mkdtemp(join(tmpdir(), 'teamai-logins-')); process.env.TEAMAI_HOME = dir;
@@ -311,6 +325,11 @@ test('an upload the server refuses leaves the account renewing here as before, w
       assert.deepEqual((await loadCredentials())[CAROL.credentialId], w.held[CAROL.credentialId]);
     }
     const asked = w.cloud.loginRequests.length;
+    // A relay that does not confirm it stopped renewing: nothing is read or sent, nothing is held.
+    w.relay.sync = 'reset';
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE }), /아무것도 보내지 않았습니다/);
+    assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+    w.relay.sync = 'ok';
     await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => 'tlu_short' }), /모양이 맞지 않습니다/);
     await assert.rejects(uploadLogin('nobody@example.com', { readCode: async () => CODE }), /계정이 이 PC 에 없습니다/);
     assert.equal(w.cloud.loginRequests.length, asked, 'nothing is sent for a bad code or an unknown account');
@@ -335,6 +354,10 @@ test('an upload whose result is not known holds the account: no renewal here unt
       assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true }, 'held: the relay does not renew it');
       assert.deepEqual((await loadCredentials())[CAROL.credentialId], w.held[CAROL.credentialId]);
     }
+    // A later upload the server refuses does not release it: the earlier one may still have landed.
+    w.cloud.loginAnswers.push(() => ({ status: 403, body: { error: 'invalid_code' } }));
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), /새 코드를 받습니다/);
+    assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true });
     // A sign-in to it again releases it: that login is this PC's own.
     const { upsertAccount } = await import('../src/storage.js');
     await upsertAccount('codex', CAROL.label, { ...w.held[CAROL.credentialId]!, accessToken: 'access-relogged', refreshToken: 'refresh-relogged', userId: 'user-2' });
