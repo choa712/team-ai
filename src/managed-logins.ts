@@ -279,6 +279,10 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
       // answer in time may still be renewing, and the token on disk would then be the one it replaces.
       const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', timeoutMs: 30_000, signal: deps.signal });
       if (cloudInternals.answered(sync) ? sync.status !== 200 : !sync.down) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈췄는지 확인하지 못했습니다. 아무것도 보내지 않았습니다. teamai doctor 로 중계를 확인한 뒤 다시 실행합니다.');
+      // The relay must name this account as being handed over: one older than server-managed logins
+      // answers the sync too, but goes on renewing the account.
+      const named = cloudInternals.answered(sync) && Array.isArray(sync.json?.accounts) && (sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; managed?: unknown }>).some((a) => a.provider === account.provider && a.id === account.id && a.managed === 'uploading');
+      if (cloudInternals.answered(sync) && !named) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈추지 않았습니다(서버 관리 로그인 전의 판일 수 있습니다). 아무것도 보내지 않았습니다. teamai restart 로 중계를 새 판으로 띄운 뒤 다시 실행합니다.');
       const refreshToken = (await loadCredentials())[account.credentialId]?.refreshToken;
       if (!refreshToken) throw new Error('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
       // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.

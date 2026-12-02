@@ -375,7 +375,9 @@ export function stopIfIdle(pools: Array<Pick<AccountPool, 'openResponses' | 'sto
 // read config.json before a /sync applied a block would otherwise apply its older
 // read afterwards and turn the account back on.
 let poolUpdate: Promise<unknown> = Promise.resolve();
-type PoolSync = { added: number; removed: number; accounts: Array<{ provider: ProviderId; id: string; enabled: boolean }> };
+// `managed` says the relay took an account as server-managed or as being handed over: a relay older
+// than server-managed logins leaves it out, and `teamai cloud upload` refuses to go on without it.
+type PoolSync = { added: number; removed: number; accounts: Array<{ provider: ProviderId; id: string; enabled: boolean; managed?: 'uploading' | 'server' }> };
 export function syncPools(pools: AccountPool[]): Promise<PoolSync> { return poolTurn(() => applyFiles(pools)); }
 function poolTurn<T>(fn: () => Promise<T>): Promise<T> {
   const turn = poolUpdate.then(fn);
@@ -399,7 +401,7 @@ function landManaged(pools: AccountPool[], req: import('node:http').IncomingMess
 async function applyFiles(pools: AccountPool[]): Promise<PoolSync> {
   const [latestConfig, latestCredentials] = await Promise.all([loadConfig(), loadCredentials()]);
   const changes = pools.map((p) => p.sync(latestConfig.accounts, latestCredentials)).reduce((a, b) => ({ added: a.added + b.added, removed: a.removed + b.removed }), { added: 0, removed: 0 });
-  return { ...changes, accounts: pools.flatMap((p) => p.accounts.map((a) => ({ provider: p.provider.id, id: a.id, enabled: a.enabled }))) };
+  return { ...changes, accounts: pools.flatMap((p) => p.accounts.map((a) => ({ provider: p.provider.id, id: a.id, enabled: a.enabled, ...(a.managed ? { managed: a.managed.uploading ? 'uploading' as const : 'server' as const } : {}) }))) };
 }
 
 // Remove server.json only while it still names this process. A restart lets the

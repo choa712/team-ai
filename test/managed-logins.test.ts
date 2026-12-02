@@ -348,6 +348,10 @@ test('an upload the server refuses leaves the account renewing here as before, w
     w.relay.sync = 'reset';
     await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE }), /아무것도 보내지 않았습니다/);
     assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+    // A relay older than server-managed logins answers the sync but would go on renewing: nothing is sent.
+    w.relay.sync = 'old';
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE }), /새 판으로 띄운 뒤/);
+    assert.equal((await account(CAROL.credentialId))!.managed, undefined);
     w.relay.sync = 'ok';
     await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => 'tlu_short' }), /모양이 맞지 않습니다/);
     await assert.rejects(uploadLogin('nobody@example.com', { readCode: async () => CODE }), /계정이 이 PC 에 없습니다/);

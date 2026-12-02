@@ -243,7 +243,7 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // 'reset' drops the connection, as a relay that is there but does not answer.
 // `onSync` runs when /sync arrives, before it answers: what is on disk while a command is being carried out.
 // `managed` set answers POST /managed with that status instead of the relay's own handler.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; managed?: number; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 'old' | 404; managed?: number; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
   const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
@@ -266,8 +266,9 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
       await relay.onSync?.();
       if (relay.sync === 404) return json(404, {});
       if (relay.sync === 'reset') { req.socket.destroy(); return; }
-      const config = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { accounts: Array<{ provider: string; id: string; enabled: boolean }> };
-      return json(200, { added: 0, removed: 0, accounts: config.accounts.map((a) => ({ provider: a.provider, id: a.id, enabled: relay.sync === 'stale' ? true : a.enabled })) });
+      const config = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { accounts: Array<{ provider: string; id: string; enabled: boolean; managed?: { uploading?: boolean } }> };
+      // 'old' answers as a relay older than server-managed logins: no `managed` on any account.
+      return json(200, { added: 0, removed: 0, accounts: config.accounts.map((a) => ({ provider: a.provider, id: a.id, enabled: relay.sync === 'stale' ? true : a.enabled, ...(a.managed && relay.sync !== 'old' ? { managed: a.managed.uploading ? 'uploading' : 'server' } : {}) })) });
     }
     if (url.pathname === '/probe') return json(200, { targets: 0, measured: 0 });
     json(404, {});
