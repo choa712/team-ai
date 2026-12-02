@@ -133,17 +133,26 @@ A running relay, and `teamai supervise`, keep the code they started with, so
 `update` then looks at what still runs the old build. Every relay names its
 build in its control port's `/health` and every supervisor in
 `supervisor.json`; one that names none is older than this check and counts as
-an old build. `update` restarts them only while the relay handles no request
-(the sum of `inflight` in `GET /usage` is 0), since a restart cuts the
-requests in flight:
+an old build. `update` restarts them only while the relay relays no request,
+and the relay itself decides that: `POST /stop-if-idle` on the control port
+(client token) counts every request it has admitted and not finished, body
+upload and retry waits included, and when that is 0 it stops in the same
+step, draining and saving its tokens as it does on SIGTERM. A request that
+arrives after that answer gets a retryable 503 (`x-teamai-503-reason:
+relay_restarting`).
 
-- a supervise that macOS' login item runs is restarted with `launchctl
-  kickstart -k gui/$(id -u)/com.teamai.proxy`; one that Windows' sign-in task
-  runs is ended with its relay and the task is started again;
+- a supervise that macOS' login item runs is asked to stop (SIGTERM) and
+  launchd starts it again; one that Windows' sign-in task runs is ended and
+  the task is started again;
 - a supervise started by hand in a terminal is never signalled: the line says
   to stop it there and run `teamai supervise` again;
 - a relay alone is restarted only under a supervise, which starts the next
-  one. A relay a launcher started is only named (`teamai restart`).
+  one. A relay a launcher started is only named (`teamai restart`);
+- a relay that is recorded but does not answer may be in the middle of a long
+  turn: nothing around it is restarted;
+- a relay older than `/stop-if-idle` cannot be asked, so it is not restarted
+  either. The line says how to restart it once by hand when no session is
+  open (a login item: `launchctl kickstart -k gui/$(id -u)/com.teamai.proxy`).
 
 With requests in flight nothing is restarted and it prints `처리 중인 요청이
 N개라 다시 시작하지 않았습니다. 끝난 뒤 teamai update 를 다시 실행하세요`: a

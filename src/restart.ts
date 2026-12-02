@@ -6,12 +6,18 @@
 // is older than this file and counts as an old build. Doctor says so
 // (staleLines), and update restarts what it safely can (restartStale):
 //
-//   - only when the relay is handling no request (the sum of `inflight` in GET
-//     /usage is 0, and the relay answered at all);
+//   - only when the relay is relaying no request. The relay itself decides
+//     that (POST /stop-if-idle, runtime.ts): it counts every request it has
+//     admitted and not finished, stops in the same step, and refuses what
+//     arrives afterwards as retryable. Its stop is the one SIGTERM starts, so
+//     it drains and saves its tokens on Windows too, where a signal would end
+//     it at once. A relay older than that endpoint cannot be asked and is not
+//     restarted: the line says how to do it once by hand;
+//   - never on a guess: a relay that is recorded but does not answer may be
+//     in the middle of a long turn, so nothing is restarted around it;
 //   - a supervisor only when something will start it again by itself: macOS'
-//     login item com.teamai.proxy (launchctl kickstart -k, the README's way),
-//     or Windows' sign-in task (autostart.ts: the old copy is ended, the task
-//     is started again). One started by hand in a terminal is never signalled;
+//     login item com.teamai.proxy, or Windows' sign-in task (autostart.ts).
+//     One started by hand in a terminal is never signalled;
 //   - a relay alone only under a supervisor, which starts the next one. A relay
 //     a launcher started has nothing to bring it back, so it is only named.
 //
@@ -19,10 +25,9 @@
 // port with the client token, as `teamai usage` asks it.
 import { autostartOn, autostartPresent, KEEP_RELAY, LAUNCHD_LABEL, runProgram, type AutostartResult, type Runner } from './autostart.js';
 import { processAlive, processCommandLine } from './process-identity.js';
-import { runningRelayBuild } from './runtime.js';
+import { recordedServerPid, runningRelayBuild } from './runtime.js';
 import { loadConfig } from './storage.js';
 import { recordedSupervisorBuild } from './supervisor.js';
-import type { UsageReport } from './usage.js';
 
 export interface RunningBuild { pid: number; version: string | null }
 export interface Running { supervisor: RunningBuild | null; relay: RunningBuild | null }
@@ -34,27 +39,29 @@ export async function runningBuilds(): Promise<Running> {
 export const isStale = (running: RunningBuild | null, installed: string): running is RunningBuild => running !== null && running.version !== installed;
 const named = (running: RunningBuild): string => running.version ?? '빌드를 알 수 없는 옛 빌드';
 
-// The requests the relay is handling now, or null when it did not say (an older relay without /usage, a busy one).
-export async function inflightNow(timeoutMs = 3_000): Promise<number | null> {
+// What the relay answered to "stop if you are relaying nothing": stopping now, busy with n requests,
+// unsupported (a relay from before the endpoint answers 404), or unknown (no usable answer).
+export type IdleStop = { kind: 'stopped' } | { kind: 'busy'; inflight: number } | { kind: 'unsupported' } | { kind: 'unknown' };
+export async function stopRelayIfIdle(timeoutMs = 3_000): Promise<IdleStop> {
   try {
     const config = await loadConfig();
     const port = config.proxy.controlPort ?? config.proxy.claudePort + 100;
-    const response = await fetch(`http://${config.proxy.host}:${port}/usage?redact=full`, { headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) return null;
-    const report = await response.json() as Partial<UsageReport> | null;
-    if (report?.source !== 'live' || !report.providers || typeof report.providers !== 'object') return null;
-    let sum = 0;
-    for (const provider of Object.values(report.providers)) for (const account of provider?.accounts ?? []) sum += typeof account.inflight === 'number' && account.inflight > 0 ? account.inflight : 0;
-    return sum;
-  } catch { return null; }
+    const response = await fetch(`http://${config.proxy.host}:${port}/stop-if-idle`, { method: 'POST', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status === 404) return { kind: 'unsupported' };
+    if (response.status !== 200) return { kind: 'unknown' };
+    const value = await response.json() as { stopped?: unknown; inflight?: unknown } | null;
+    if (value?.stopped === true) return { kind: 'stopped' };
+    return value?.stopped === false && typeof value.inflight === 'number' && value.inflight > 0 ? { kind: 'busy', inflight: value.inflight } : { kind: 'unknown' };
+  } catch { return { kind: 'unknown' }; }
 }
 
+const UPDATE_FIX = 'teamai update (처리 중인 요청이 없으면 다시 시작합니다)';
 // Doctor's lines: a problem for each of the two that runs another build than the one installed.
 export function staleLines(running: Running, installed: string): Array<{ text: string; fix: string }> {
   const lines: Array<{ text: string; fix: string }> = [];
   const { supervisor, relay } = running;
-  if (isStale(supervisor, installed)) lines.push({ text: `teamai supervise(pid ${supervisor.pid})가 설치된 빌드(${installed})가 아닌 ${named(supervisor)}로 돕니다. 새 빌드의 TeamAI Cloud 동작(승인 확인, 보고)이 돌지 않습니다`, fix: 'teamai update (처리 중인 요청이 없으면 다시 시작합니다)' });
-  if (isStale(relay, installed)) lines.push({ text: `중계(pid ${relay.pid})가 설치된 빌드(${installed})가 아닌 ${named(relay)}로 돕니다`, fix: supervisor ? 'teamai update (처리 중인 요청이 없으면 다시 시작합니다)' : 'teamai restart (열린 세션이 없을 때)' });
+  if (isStale(supervisor, installed)) lines.push({ text: `teamai supervise(pid ${supervisor.pid})가 설치된 빌드(${installed})가 아닌 ${named(supervisor)}로 돕니다. 새 빌드의 TeamAI Cloud 동작(승인 확인, 보고)이 돌지 않습니다`, fix: UPDATE_FIX });
+  if (isStale(relay, installed)) lines.push({ text: `중계(pid ${relay.pid})가 설치된 빌드(${installed})가 아닌 ${named(relay)}로 돕니다`, fix: supervisor ? UPDATE_FIX : 'teamai restart (열린 세션이 없을 때)' });
   return lines;
 }
 
@@ -67,7 +74,9 @@ export interface RestartOptions {
   run?: Runner;
   uid?: number;
   builds?: () => Promise<Running>;
-  inflight?: () => Promise<number | null>;
+  // The relay server.json names and that is alive, answering or not (runtime.ts recordedServerPid).
+  relayPid?: () => Promise<number | null>;
+  stopIfIdle?: () => Promise<IdleStop>;
   commandLine?: (pid: number) => string | null;
   taskPresent?: () => Promise<boolean | null>;
   startTask?: () => Promise<AutostartResult>;
@@ -105,10 +114,13 @@ export async function restartStale(options: RestartOptions): Promise<string[]> {
   const builds = options.builds ?? runningBuilds; const alive = options.alive ?? processAlive;
   const kill = options.kill ?? ((pid: number, signal?: NodeJS.Signals) => { process.kill(pid, signal); });
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const waitMs = options.waitMs ?? 30_000;
+  const waitMs = options.waitMs ?? 45_000;
   const before = await builds(); const { supervisor, relay } = before;
-  if (!supervisor && !relay) return options.changed ? ['중계는 꺼져 있습니다. 다음에 켜면 새 빌드로 돕니다'] : [];
+  const recorded = relay ? relay.pid : await (options.relayPid ?? recordedServerPid)();
+  if (!supervisor && !recorded) return options.changed ? ['중계는 꺼져 있습니다. 다음에 켜면 새 빌드로 돕니다'] : [];
   const supervisorStale = isStale(supervisor, installed); const relayStale = isStale(relay, installed);
+  // A relay that is there but did not answer: its build and its requests are both unknown, so nothing around it is restarted.
+  if (recorded && !relay) return supervisorStale || options.changed ? [`중계(pid ${recorded})가 응답하지 않아 옛 빌드인지, 처리 중인 요청이 있는지 확인하지 못했습니다. 아무것도 다시 시작하지 않았습니다. teamai doctor 로 확인합니다`] : [];
   if (!supervisorStale && !relayStale) return options.changed ? [`실행 중인 ${supervisor ? 'teamai supervise 와 ' : ''}중계도 이 빌드(${installed})입니다`] : [];
 
   // A relay nothing supervises: nothing would start the next one, and the sessions open on it would find no relay.
@@ -119,34 +131,39 @@ export async function restartStale(options: RestartOptions): Promise<string[]> {
   if (supervisorStale && !manager) {
     return [`teamai supervise(pid ${supervisor.pid})는 ${named(supervisor)}로 돕니다. 로그인 항목이나 로그인 작업이 띄운 것이 아니라(직접 띄운 것이라) 건드리지 않았습니다. 띄운 터미널에서 멈춘 뒤 teamai supervise 를 다시 실행합니다 (열린 세션이 없을 때)`];
   }
+  const uid = options.uid ?? process.getuid?.(); const target = `gui/${uid}/${LAUNCHD_LABEL}`;
+  const what = supervisorStale ? 'teamai supervise 와 중계' : '중계';
 
   if (relay) {
-    const busy = await (options.inflight ?? inflightNow)();
-    const what = supervisorStale ? 'teamai supervise 와 중계' : '중계';
-    if (busy === null) return [`${what}가 옛 빌드로 돌지만, 중계가 처리 중인 요청 수를 답하지 않아 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
-    if (busy > 0) return [`${what}가 옛 빌드로 돌지만, 처리 중인 요청이 ${busy}개라 다시 시작하지 않았습니다. 끝난 뒤 ${AGAIN} 를 다시 실행하세요`];
+    const asked = await (options.stopIfIdle ?? stopRelayIfIdle)();
+    if (asked.kind === 'busy') return [`${what}가 옛 빌드로 돌지만, 처리 중인 요청이 ${asked.inflight}개라 다시 시작하지 않았습니다. 끝난 뒤 ${AGAIN} 를 다시 실행하세요`];
+    if (asked.kind === 'unknown') return [`${what}가 옛 빌드로 돌지만, 중계가 처리 중인 요청이 없는지 답하지 않아 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
+    if (asked.kind === 'unsupported') {
+      const byHand = manager === 'launchd' ? `launchctl kickstart -k ${target}` : manager === 'task' ? 'teamai stop 을 실행한 뒤 로그아웃했다가 다시 로그인합니다' : 'teamai restart';
+      return [`${what}가 옛 빌드로 돕니다. 이 중계는 처리 중인 요청이 없는지 답하는 기능보다 오래된 빌드라 다시 시작하지 않았습니다. 열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다: ${byHand}`];
+    }
   }
+  // From here the relay, if there was one, has agreed it is idle and is stopping on its own: draining, then saving.
 
   const gone = async (pid: number, ms: number): Promise<boolean> => { for (let waited = 0; waited < ms && alive(pid); waited += 100) await sleep(100); return !alive(pid); };
-  // The relay is asked to stop the way `teamai stop` asks (it drains and saves); the supervisor that is running starts the next one.
-  const stopRelay = async (): Promise<void> => { if (!relay || !alive(relay.pid)) return; try { kill(relay.pid, 'SIGTERM'); } catch { return; } await gone(relay.pid, 20_000); };
-
-  if (!supervisorStale) await stopRelay();
-  else if (manager === 'launchd') {
-    const uid = options.uid ?? process.getuid?.();
-    const target = `gui/${uid}/${LAUNCHD_LABEL}`;
-    const kicked = await run('/bin/launchctl', ['kickstart', '-k', target]);
-    if (kicked.code !== 0) return [`teamai supervise(pid ${supervisor.pid})를 다시 시작하지 못했습니다 (launchctl kickstart 종료 코드 ${kicked.code}). 직접 실행합니다: launchctl kickstart -k ${target}`];
-  } else {
-    // Windows: ending a process is immediate, so the old supervisor goes first (it would start a relay again), then its relay, then the task starts its copy.
+  if (supervisorStale && manager === 'launchd') {
+    // Asked to stop as launchd would ask: it waits for its relay's save, then exits. launchd starts the login item
+    // again by itself (KeepAlive); the kickstart without -k only starts it when it is not running by then.
+    try { kill(supervisor.pid, 'SIGTERM'); } catch { /* gone just now */ }
+    if (!await gone(supervisor.pid, 30_000)) return [`teamai supervise(pid ${supervisor.pid})가 30초 안에 끝나지 않아 다시 시작하지 못했습니다. teamai doctor 로 확인합니다`];
+    try { await run('/bin/launchctl', ['kickstart', target]); } catch { /* the look below says whether it is up */ }
+  } else if (supervisorStale) {
+    // Windows: the old supervisor is ended before it can start a relay again (ending is immediate there, and it
+    // holds nothing to save); its relay finishes its own stop; then the task starts its copy.
     try { kill(supervisor.pid); } catch { /* gone just now */ }
     if (!await gone(supervisor.pid, 5_000)) return [`teamai supervise(pid ${supervisor.pid})가 끝나지 않아 다시 시작하지 못했습니다. teamai doctor 로 확인합니다`];
-    await stopRelay();
+    if (relay && !await gone(relay.pid, 30_000)) return [`중계(pid ${relay.pid})가 30초 안에 끝나지 않아 로그인 작업을 다시 띄우지 않았습니다. teamai doctor 로 확인합니다`];
     await sleep(1_000);
     let started: AutostartResult;
     try { started = await (options.startTask ?? (() => autostartOn({ start: true })))(); } catch (error) { return [`옛 teamai supervise 는 끝냈지만 로그인 작업을 다시 띄우지 못했습니다 (${(error as Error).message}). 고칠 명령: teamai autostart on`]; }
     if (!started.ok) return [...started.lines, '고칠 명령: teamai autostart on'];
   }
+  // A current supervisor needs nothing more: it starts the next relay once this one has exited.
 
   // Done when a supervisor other than the old one (or the same one, when only the relay was old) and its relay both name the installed build.
   for (let waited = 0; ; waited += 500) {

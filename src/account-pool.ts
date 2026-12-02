@@ -146,6 +146,9 @@ export class AccountPool {
   // (the main port and its legacy aliases). Admission control reads it before
   // buffering a body, so a flood of local clients cannot pin unbounded memory.
   inFlightProxied = 0;
+  // Set once the relay has agreed to stop while idle (POST /stop-if-idle): a request that arrives after that
+  // answer is refused as retryable rather than started and cut by the shutdown.
+  stopping = false;
 
   // A per-account concurrency cap of 0 means unlimited.
   private atConcurrencyCap(account: RuntimeAccount): boolean {

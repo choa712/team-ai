@@ -48,6 +48,7 @@ export function createProxy(pool: AccountPool, clientToken: string, onChange: (e
       // so a flood of local clients could otherwise pin one 32 MB buffer each.
       // The counter lives on the pool so the main port and its legacy aliases
       // share one budget. Drain the request first or the socket leaks.
+      if (pool.stopping) { req.resume(); return json(res, 503, { error: `${pool.provider.label} relay is restarting` }, { 'retry-after': '2', 'x-teamai-503-reason': 'relay_restarting' }); }
       if (capacity && pool.inFlightProxied >= capacity()) {
         req.resume();
         return json(res, 429, { error: `${pool.provider.label} relay is at capacity` }, { 'retry-after': '5', 'x-teamai-429-reason': 'concurrency_saturated' });

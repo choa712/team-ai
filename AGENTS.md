@@ -82,12 +82,13 @@ teamai --version          # the running build: <package version>+<commit>[.dirty
 `choa712/team-ai`, moves fast-forward only (never reset, rebase or force),
 then runs `./scripts/install.sh --no-shell` (Windows: what
 `scripts\install.cmd` runs). Then it restarts a relay and a `teamai
-supervise` that still run the old build, only while the relay handles no
-request (`inflight` 0 in `GET /usage`) and, for a supervise, only one that
-macOS' login item or Windows' sign-in task starts again; one started by hand
-is left and named. With requests in flight it restarts nothing and says to
-run `teamai update` again later: do that, do not signal the processes
-yourself. `teamai doctor` reports a relay or supervise on another build than
+supervise` that still run the old build, only when the relay itself says it
+relays no request (`POST /stop-if-idle` on the control port, which stops it in
+the same step) and, for a supervise, only one that macOS' login item or
+Windows' sign-in task starts again; one started by hand is left and named.
+With requests in flight, a relay that does not answer, or a relay older than
+that endpoint, it restarts nothing and prints what to run: do that with the
+user, do not signal the processes yourself. `teamai doctor` reports a relay or supervise on another build than
 the installed one as `[문제] 중계: …`. On a branch it fast-forwards that branch, so do not run it in a checkout
 the user develops in. An install older than this command is updated once by
 hand: `git pull --ff-only`, then the install script.
@@ -267,7 +268,7 @@ before speculating; a port conflict is the common cause.
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
 | `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |
 | `src/autostart.ts` | `teamai autostart`: Windows' sign-in task for `teamai supervise` (schtasks with a UTF-16 XML file, argument arrays), the launchd item read on macOS, setup's hook and doctor's question |
-| `src/restart.ts` | What still runs the old build after an update: the builds a relay (`/health`) and a supervisor (`supervisor.json`) name, doctor's lines, and the restart `teamai update` does when no request is in flight |
+| `src/restart.ts` | What still runs the old build after an update: the builds a relay (`/health`) and a supervisor (`supervisor.json`) name, doctor's lines, and the restart `teamai update` does when the relay says it is idle (`POST /stop-if-idle`) |
 | `src/update.ts` | `teamai update`: the install's checkout, the `choa712/team-ai` remote, fast-forward, the install script; doctor's update line (`git ls-remote`) |
 | `src/version.ts` | The build's version: package version + commit from `dist/build-info.json`, read once per process |
 | `scripts/stamp-build.mjs` | Run by `npm run build`: writes `dist/build-info.json` (commit, dirty), cleared first so a failed build has none |

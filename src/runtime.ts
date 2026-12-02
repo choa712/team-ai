@@ -206,6 +206,8 @@ export async function runServer(): Promise<void> {
   // Local control channel: the TUI runs in a separate process, so a fleet-wide
   // quota re-measure (R) has to reach the pools living here. Bound to the proxy
   // host and gated by the same client token as the proxies.
+  // The shutdown below, once it exists: POST /stop-if-idle runs it. Null while the relay is still starting.
+  let stopIdle: (() => void) | null = null;
   const control = createServer(async (req, res) => {
     const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || '';
     if (!secureEqual(token, config.proxy.clientToken)) { res.writeHead(401).end('{}'); return; }
@@ -240,6 +242,17 @@ export async function runServer(): Promise<void> {
       if (result.added || result.removed) persist(`Fleet updated: ${result.added} added, ${result.removed} removed`, true);
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(result));
+      return;
+    }
+    // Stop, but only when no request is being relayed (`teamai update` restarting a relay on an old build,
+    // restart.ts). The count is every request the proxies have admitted and not finished, body upload and
+    // retry waits included, not the per-account figure /usage shows. The look and the stop are one
+    // synchronous step: nothing can be admitted between them, and a request that arrives after the answer
+    // gets a retryable 503 instead of being cut. The stop is the SIGTERM one: it drains and saves the tokens.
+    if (req.method === 'POST' && url.pathname === '/stop-if-idle') {
+      const answer = stopIfIdle(pools, stopIdle);
+      res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
+      answer.then?.();
       return;
     }
     if (!req.url?.startsWith('/probe')) { res.writeHead(404).end('{}'); return; }
@@ -284,7 +297,22 @@ export async function runServer(): Promise<void> {
     const finalSave = async (): Promise<void> => { for (let attempt = 0; attempt < 3 && !await persistNow(); attempt++); };
     await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(0);
   };
-  process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+  // Run once, whoever asks first: a signal, or /stop-if-idle followed by the supervisor's own SIGTERM.
+  let stopped: Promise<void> | null = null;
+  const stopOnce = (): void => { stopped ??= shutdown(); };
+  stopIdle = stopOnce;
+  process.on('SIGINT', stopOnce); process.on('SIGTERM', stopOnce);
+}
+
+// POST /stop-if-idle, as one synchronous step: the count of requests admitted and not finished, and when it
+// is 0, the mark that makes the proxies refuse what arrives next. `then` starts the stop once the answer is written.
+// A relay still starting (no stop to run yet) answers 503 and changes nothing.
+export function stopIfIdle(pools: Array<Pick<AccountPool, 'inFlightProxied' | 'stopping'>>, stop: (() => void) | null): { status: number; body: Record<string, unknown>; then?: () => void } {
+  if (!stop) return { status: 503, body: { stopped: false, starting: true } };
+  const inflight = pools.reduce((sum, pool) => sum + pool.inFlightProxied, 0);
+  if (inflight > 0) return { status: 200, body: { stopped: false, inflight, pid: process.pid } };
+  for (const pool of pools) pool.stopping = true;
+  return { status: 200, body: { stopped: true, inflight: 0, pid: process.pid }, then: stop };
 }
 
 // POST /sync: take config.json and credentials.json into the pools without
