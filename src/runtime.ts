@@ -206,8 +206,8 @@ export async function runServer(): Promise<void> {
   // Local control channel: the TUI runs in a separate process, so a fleet-wide
   // quota re-measure (R) has to reach the pools living here. Bound to the proxy
   // host and gated by the same client token as the proxies.
-  // The shutdown below, once it exists: POST /stop-if-idle runs it. Null while the relay is still starting.
-  let stopIdle: (() => void) | null = null;
+  // The shutdown below, once it exists: POST /stop-if-idle runs it, with the exit code to end on. Null while the relay is still starting.
+  let stopIdle: ((code: number) => void) | null = null;
   const control = createServer(async (req, res) => {
     const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || '';
     if (!secureEqual(token, config.proxy.clientToken)) { res.writeHead(401).end('{}'); return; }
@@ -248,9 +248,12 @@ export async function runServer(): Promise<void> {
     // restart.ts). The count is every request the proxies have admitted and not finished, body upload and
     // retry waits included, not the per-account figure /usage shows. The look and the stop are one
     // synchronous step: nothing can be admitted between them, and a request that arrives after the answer
-    // gets a retryable 503 instead of being cut. The stop is the SIGTERM one: it drains and saves the tokens.
+    // gets a retryable 503 instead of being cut. The stop is the SIGTERM one: it drains, waits for token
+    // refreshes under way and saves. ?supervisor=exit ends on SUPERVISOR_EXIT_CODE, which tells the
+    // supervisor that started this relay to end too rather than start the next one (supervisor.ts).
     if (req.method === 'POST' && url.pathname === '/stop-if-idle') {
-      const answer = stopIfIdle(pools, stopIdle);
+      const stop = stopIdle; const code = url.searchParams.get('supervisor') === 'exit' ? SUPERVISOR_EXIT_CODE : 0;
+      const answer = stopIfIdle(pools, stop ? () => stop(code) : null);
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       answer.then?.();
       return;
@@ -285,7 +288,9 @@ export async function runServer(): Promise<void> {
   // will not start a replacement until this process exits. Give drains a
   // moment, then cut what is left: the cut client retries, the rest reconnect
   // to the new process seconds later.
-  const shutdown = async (): Promise<void> => {
+  const shutdown = async (code = 0): Promise<void> => {
+    // From here nothing new starts: the proxies refuse what arrives (retryable) and the refresh sweep takes no further account.
+    pools.forEach((pool) => { pool.stopping = true; });
     clearInterval(profileTimer); clearInterval(lapsedTimer); if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     const drained = Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await Promise.race([drained, new Promise<void>((resolve) => setTimeout(resolve, DRAIN_MS).unref())]);
@@ -293,16 +298,22 @@ export async function runServer(): Promise<void> {
     // The last save carries tokens refreshed in memory, which upstream will not
     // honour twice — so a re-login landing mid-save gets a few more tries here
     // rather than the deferred retry a running server would make.
-    await drained; await bounded(saving, SHUTDOWN_SAVE_MS);
+    // A refresh still under way holds a token upstream has already rotated: it lands in memory before the last save reads it.
+    await drained; await bounded(Promise.all(pools.map((pool) => pool.settleRefreshes())), SHUTDOWN_SAVE_MS); await bounded(saving, SHUTDOWN_SAVE_MS);
     const finalSave = async (): Promise<void> => { for (let attempt = 0; attempt < 3 && !await persistNow(); attempt++); };
-    await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(0);
+    await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(code);
   };
   // Run once, whoever asks first: a signal, or /stop-if-idle followed by the supervisor's own SIGTERM.
   let stopped: Promise<void> | null = null;
-  const stopOnce = (): void => { stopped ??= shutdown(); };
+  const stopOnce = (code = 0): void => { stopped ??= shutdown(code); };
   stopIdle = stopOnce;
-  process.on('SIGINT', stopOnce); process.on('SIGTERM', stopOnce);
+  process.on('SIGINT', () => stopOnce()); process.on('SIGTERM', () => stopOnce());
 }
+
+// The exit code of a relay that stopped because `teamai update` asked it to and wants its supervisor gone
+// with it (EX_TEMPFAIL: nothing failed, come back later). A supervisor that sees it ends instead of starting
+// the next relay, so whatever starts supervisors (launchd, Windows' sign-in task) starts the new build.
+export const SUPERVISOR_EXIT_CODE = 75;
 
 // POST /stop-if-idle, as one synchronous step: the count of requests admitted and not finished, and when it
 // is 0, the mark that makes the proxies refuse what arrives next. `then` starts the stop once the answer is written.

@@ -86,9 +86,11 @@ supervise` that still run the old build, only when the relay itself says it
 relays no request (`POST /stop-if-idle` on the control port, which stops it in
 the same step) and, for a supervise, only one that macOS' login item or
 Windows' sign-in task starts again; one started by hand is left and named.
-With requests in flight, a relay that does not answer, or a relay older than
-that endpoint, it restarts nothing and prints what to run: do that with the
-user, do not signal the processes yourself. `teamai doctor` reports a relay or supervise on another build than
+It signals no process: an old supervise ends because its idle relay exits
+with code 75 (`?supervisor=exit`). With requests in flight, a relay that does
+not answer, or a relay or supervise older than this handshake, it restarts
+nothing and prints what to run: do that with the user, do not signal the
+processes yourself. `teamai doctor` reports a relay or supervise on another build than
 the installed one as `[문제] 중계: …`. On a branch it fast-forwards that branch, so do not run it in a checkout
 the user develops in. An install older than this command is updated once by
 hand: `git pull --ff-only`, then the install script.

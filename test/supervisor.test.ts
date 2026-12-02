@@ -488,3 +488,29 @@ test('a stale record judged by two supervisors at once is taken over by exactly 
     assert.equal(JSON.parse(await readFile(join(home, 'supervisor.json'), 'utf8')).pid, process.pid);
   });
 });
+
+test('a relay that exits with the supervisor exit code ends its supervisor instead of being started again', { timeout: 10_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'teamai-supervisor-exit-')); const log = join(home, 'pids.log'); const script = join(home, 'leaving-server.mjs');
+  const config = defaultConfig(); config.proxy.controlPort = await freePort();
+  await writeFile(join(home, 'config.json'), JSON.stringify(config));
+  // A relay that was asked to stop while idle for an update: it ends on the code that says "and my supervisor too".
+  await writeFile(script, `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(process.env.TEAMAI_TEST_PID_LOG, String(process.pid) + '\\n');
+    setTimeout(() => process.exit(75), 100);
+  `);
+  const names = ['TEAMAI_HOME', 'TEAMAI_TEST_PID_LOG', 'TEAMAI_SUPERVISOR_INTERVAL_MS', 'TEAMAI_SUPERVISOR_BACKOFF_MS', 'TEAMAI_SUPERVISOR_MAX_BACKOFF_MS'];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, { TEAMAI_HOME: home, TEAMAI_TEST_PID_LOG: log, TEAMAI_SUPERVISOR_INTERVAL_MS: '50', TEAMAI_SUPERVISOR_BACKOFF_MS: '50', TEAMAI_SUPERVISOR_MAX_BACKOFF_MS: '100' });
+  const controller = new AbortController();
+  try {
+    // Ends by itself: no abort is needed, and no second relay was started meanwhile.
+    await runSupervisor(script, { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1);
+    await assert.rejects(access(paths().supervisor), 'its record is gone, so the next supervisor can take it');
+  } finally {
+    controller.abort();
+    for (const name of names) { const value = previous[name]; if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
+});

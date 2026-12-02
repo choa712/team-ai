@@ -147,7 +147,8 @@ export class AccountPool {
   // buffering a body, so a flood of local clients cannot pin unbounded memory.
   inFlightProxied = 0;
   // Set once the relay has agreed to stop while idle (POST /stop-if-idle): a request that arrives after that
-  // answer is refused as retryable rather than started and cut by the shutdown.
+  // answer is refused as retryable rather than started and cut by the shutdown. Any shutdown sets it: the
+  // refresh sweep starts no further account once it is set.
   stopping = false;
 
   // A per-account concurrency cap of 0 means unlimited.
@@ -462,6 +463,12 @@ export class AccountPool {
     return promise;
   }
 
+  // Every token refresh under way, waited out: a renewed token exists only in memory until it is saved, and
+  // the refresh token it replaced is already spent. The shutdown calls this before its last save.
+  async settleRefreshes(): Promise<void> {
+    while (this.refreshes.size) await Promise.allSettled([...this.refreshes.values()]);
+  }
+
   // Keep idle accounts' refresh-token chains rotating. Ordinary traffic sticks
   // to a few accounts and warm-up deliberately never refreshes, so an account
   // no one has used can sit until its access token lapses — and once the
@@ -486,6 +493,7 @@ export class AccountPool {
         : (a.error !== null && a.errorKind !== 'blocked') || a.credential.expiresAt === null || a.credential.expiresAt < now + 5 * 60_000));
       const sweep: RefreshSweep = { healed: 0, failed: 0, unreachable: 0, outcomes: [] };
       for (const account of due) {
+        if (this.stopping) break;
         const started = account.credential;
         // Force when the account errored or its expiry is unknown: refresh()'s
         // own gate skips a token that still looks valid, but an errored account

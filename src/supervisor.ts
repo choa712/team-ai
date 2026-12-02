@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWrite, loadConfig, paths } from './storage.js';
-import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile } from './runtime.js';
+import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile, SUPERVISOR_EXIT_CODE } from './runtime.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { recordedCloudRunPid, runCloudLoop } from './cloud.js';
 import { packageVersion, SERVER_VERSION } from './version.js';
@@ -264,6 +264,10 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
         console.error(`[TeamAI] supervisor restarting unhealthy server pid=${child.pid ?? 'unknown'}`);
         await terminate(child, stopGraceMs);
       } else await ended;
+      // The relay was asked to stop while idle by `teamai update` and to take its supervisor with it
+      // (runtime.ts /stop-if-idle?supervisor=exit): this supervisor runs a build older than the one on disk.
+      // It ends here, before any next relay, and what started it (launchd, the sign-in task) starts the new build.
+      if (!stopping && child.exitCode === SUPERVISOR_EXIT_CODE) { console.error('[TeamAI] supervisor: the relay stopped for an update and asked this supervisor to end; ending so the new build is started'); break; }
       if (!stopping) { await wait(backoffMs); backoffMs = Math.min(backoffMs * 2, maxBackoffMs); }
     }
   } finally {

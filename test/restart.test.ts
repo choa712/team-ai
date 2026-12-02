@@ -17,26 +17,24 @@ import { packageVersion } from '../src/version.js';
 const NEW = '0.1.0+bbbbbbb'; const OLD = '0.1.0+aaaaaaa';
 const ok = (out = ''): RunResult => ({ code: 0, out, err: '' });
 
-// A PC as the restart sees it: what runs, what launchctl answers, what was signalled. `after` is what runs once something was restarted.
+// A PC as the restart sees it: what runs, what launchctl answers, what the relay was asked. `after` is what runs once the relay has stopped.
+// The relay agrees it is idle and stops by itself; asked to take its supervisor along, that one ends too. Nothing is ever signalled.
 function pc(before: Running, after: Running = before) {
-  const calls: string[] = []; const killed: Array<[number, string]> = []; const dead = new Set<number>(); let restarted = false; const asked = { count: 0 };
+  const calls: string[] = []; const dead = new Set<number>(); let restarted = false; const asked: boolean[] = [];
   const options: RestartOptions = {
     installed: NEW, changed: true, uid: 501, waitMs: 1_000,
     builds: () => Promise.resolve(restarted ? after : before),
     relayPid: () => Promise.resolve(before.relay?.pid ?? null),
-    // The relay agrees it is idle and stops by itself.
-    stopIfIdle: () => { asked.count++; if (before.relay) dead.add(before.relay.pid); restarted = true; return Promise.resolve({ kind: 'stopped' }); },
+    stopIfIdle: (withSupervisor) => { asked.push(withSupervisor); if (before.relay) dead.add(before.relay.pid); if (withSupervisor && before.supervisor) dead.add(before.supervisor.pid); restarted = true; return Promise.resolve({ kind: 'stopped' }); },
     sleep: () => Promise.resolve(),
     alive: (pid) => !dead.has(pid),
-    kill: (pid, signal) => { killed.push([pid, signal ?? 'default']); dead.add(pid); restarted = true; },
     run: (file, args) => {
       calls.push([file, ...args].join(' '));
       if (args[0] === 'print') return Promise.resolve(ok(`gui/501/com.teamai.proxy = {\n\tstate = running\n\tpid = ${before.supervisor?.pid ?? 0}\n}\n`));
-      if (args[0] === 'kickstart') restarted = true;
       return Promise.resolve(ok());
     },
   };
-  return { options, calls, killed, asked };
+  return { options, calls, asked };
 }
 
 test('a build is stale when it names another one or none', () => {
@@ -57,21 +55,20 @@ test('doctor lines: one problem for each of supervise and relay on another build
   assert.equal(alone[0]!.fix, 'teamai restart (열린 세션이 없을 때)');
 });
 
-test('nothing running, or everything on the installed build: nothing is signalled', async () => {
+test('nothing running, or everything on the installed build: nothing is asked', async () => {
   const none = pc({ supervisor: null, relay: null });
   assert.deepEqual(await restartStale({ ...none.options, platform: 'darwin' }), ['중계는 꺼져 있습니다. 다음에 켜면 새 빌드로 돕니다']);
   assert.deepEqual(await restartStale({ ...none.options, platform: 'darwin', changed: false }), []);
   const same = pc({ supervisor: { pid: 10, version: NEW }, relay: { pid: 11, version: NEW } });
   assert.deepEqual(await restartStale({ ...same.options, platform: 'darwin', changed: false }), []);
-  assert.deepEqual(same.calls, []); assert.deepEqual(same.killed, []);
+  assert.deepEqual(same.calls, []); assert.deepEqual(same.asked, []);
 });
 
-test('macOS: the relay stops itself when idle, the supervise of the login item is asked to stop and started again', async () => {
-  const mac = pc({ supervisor: { pid: 10, version: null }, relay: { pid: 11, version: null } }, { supervisor: { pid: 20, version: NEW }, relay: { pid: 21, version: NEW } });
+test('macOS: the idle relay stops and takes the supervise of the login item with it; launchd starts the new build', async () => {
+  const mac = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, { supervisor: { pid: 20, version: NEW }, relay: { pid: 21, version: NEW } });
   const lines = await restartStale({ ...mac.options, platform: 'darwin' });
-  assert.equal(mac.asked.count, 1);
-  assert.deepEqual(mac.killed, [[10, 'SIGTERM']], 'the supervisor is asked to stop; the relay is never signalled from here');
-  assert.deepEqual(mac.calls, ['/bin/launchctl print gui/501/com.teamai.proxy', '/bin/launchctl kickstart gui/501/com.teamai.proxy'], 'no -k: nothing is killed by launchd');
+  assert.deepEqual(mac.asked, [true], 'one question to the relay, asking it to take its supervisor along');
+  assert.deepEqual(mac.calls, ['/bin/launchctl print gui/501/com.teamai.proxy', '/bin/launchctl kickstart gui/501/com.teamai.proxy'], 'no -k: launchd kills nothing');
   assert.deepEqual(lines, ['teamai supervise 와 중계를 새 빌드로 다시 시작했습니다 (supervise pid 10 → 20, 중계 pid 21, TeamAI 0.1.0+bbbbbbb)']);
 });
 
@@ -82,60 +79,75 @@ test('a busy relay, one that does not say, or one too old to ask: nothing is res
   assert.match(unknown[0]!, /처리 중인 요청이 없는지 답하지 않아 다시 시작하지 않았습니다/);
   const old = await restartStale({ ...mac.options, platform: 'darwin', stopIfIdle: () => Promise.resolve({ kind: 'unsupported' }) });
   assert.match(old[0]!, /오래된 빌드라 다시 시작하지 않았습니다\. 열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다: launchctl kickstart -k gui\/501\/com\.teamai\.proxy$/);
-  assert.ok(!mac.calls.some((call) => call.includes('kickstart'))); assert.deepEqual(mac.killed, []);
+  assert.ok(!mac.calls.some((call) => call.includes('kickstart')));
 });
 
-test('a relay that is recorded but does not answer: nothing around it is restarted', async () => {
+test('a supervise from before the handshake is not asked: its relay would be started again under it', async () => {
+  const mac = pc({ supervisor: { pid: 10, version: null }, relay: { pid: 11, version: null } });
+  const lines = await restartStale({ ...mac.options, platform: 'darwin' });
+  assert.deepEqual(lines, ['teamai supervise 와 중계가 옛 빌드로 돕니다. 이 teamai supervise 는 스스로 다시 시작하는 기능보다 오래된 빌드라 건드리지 않았습니다. 열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다: launchctl kickstart -k gui/501/com.teamai.proxy']);
+  assert.deepEqual(mac.asked, [], 'the relay is not stopped either'); assert.ok(!mac.calls.some((call) => call.includes('kickstart')));
+});
+
+test('a relay that is recorded but does not answer, or no relay under an old supervise: nothing is restarted', async () => {
   const silent = pc({ supervisor: { pid: 10, version: OLD }, relay: null });
   const lines = await restartStale({ ...silent.options, platform: 'darwin', relayPid: () => Promise.resolve(11) });
   assert.deepEqual(lines, ['중계(pid 11)가 응답하지 않아 옛 빌드인지, 처리 중인 요청이 있는지 확인하지 못했습니다. 아무것도 다시 시작하지 않았습니다. teamai doctor 로 확인합니다']);
-  assert.deepEqual(silent.killed, []); assert.deepEqual(silent.calls, []); assert.equal(silent.asked.count, 0);
+  assert.deepEqual(silent.calls, []); assert.deepEqual(silent.asked, []);
+  const bare = pc({ supervisor: { pid: 10, version: OLD }, relay: null });
+  assert.match((await restartStale({ ...bare.options, platform: 'darwin' }))[0]!, /그 아래 중계가 떠 있지 않아 다시 시작하지 않았습니다/);
+  assert.deepEqual(bare.asked, []);
 });
 
-test('a supervise started by hand is never signalled', async () => {
+test('a supervise started by hand is left as it is', async () => {
   // launchd's job is another process (or there is none): this supervisor has nothing to start it again.
   const hand = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
   const lines = await restartStale({ ...hand.options, platform: 'darwin', run: (file, args) => { hand.calls.push([file, ...args].join(' ')); return Promise.resolve(args[0] === 'print' ? ok('\tpid = 999\n') : ok()); } });
   assert.match(lines[0]!, /teamai supervise\(pid 10\)는 0\.1\.0\+aaaaaaa로 돕니다\. 로그인 항목이나 로그인 작업이 띄운 것이 아니라\(직접 띄운 것이라\) 건드리지 않았습니다/);
-  assert.ok(!hand.calls.some((call) => call.includes('kickstart'))); assert.deepEqual(hand.killed, []);
-  const linux = pc({ supervisor: { pid: 10, version: OLD }, relay: null });
+  assert.ok(!hand.calls.some((call) => call.includes('kickstart'))); assert.deepEqual(hand.asked, []);
+  const linux = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
   assert.match((await restartStale({ ...linux.options, platform: 'linux' }))[0]!, /건드리지 않았습니다/);
-  const windows = pc({ supervisor: { pid: 10, version: OLD }, relay: null });
+  const windows = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
   assert.match((await restartStale({ ...windows.options, platform: 'win32', commandLine: () => 'node C:\\t\\dist\\src\\cli.js supervise', taskPresent: () => Promise.resolve(true) }))[0]!, /건드리지 않았습니다/);
-  assert.deepEqual(windows.killed, []);
+  assert.deepEqual(windows.asked, []);
 });
 
 test('a relay nothing supervises is only named', async () => {
   const lone = pc({ supervisor: null, relay: { pid: 11, version: OLD } });
   const lines = await restartStale({ ...lone.options, platform: 'darwin' });
   assert.match(lines[0]!, /중계\(pid 11\)는 0\.1\.0\+aaaaaaa로 돕니다\. teamai supervise 가 맡은 중계가 아니라 다시 시작하지 않았습니다.*teamai restart/);
-  assert.deepEqual(lone.killed, []); assert.deepEqual(lone.calls, []);
+  assert.deepEqual(lone.asked, []); assert.deepEqual(lone.calls, []);
 });
 
-test('only the relay is old under a current supervise: the relay stops itself and the supervise starts the next', async () => {
+test('only the relay is old under a current supervise: the relay stops alone and the supervise starts the next', async () => {
   const mac = pc({ supervisor: { pid: 10, version: NEW }, relay: { pid: 11, version: OLD } }, { supervisor: { pid: 10, version: NEW }, relay: { pid: 21, version: NEW } });
   const lines = await restartStale({ ...mac.options, platform: 'darwin' });
-  assert.equal(mac.asked.count, 1); assert.deepEqual(mac.killed, []); assert.deepEqual(mac.calls, []);
+  assert.deepEqual(mac.asked, [false], 'the supervisor stays'); assert.deepEqual(mac.calls, []);
   assert.deepEqual(lines, ['중계를 새 빌드로 다시 시작했습니다 (pid 11 → 21, TeamAI 0.1.0+bbbbbbb)']);
 });
 
-test('Windows: the sign-in task copy is ended with its relay and the task started again', async () => {
+test('Windows: the sign-in task copy ends with its idle relay and the task is started again', async () => {
   const win = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, { supervisor: { pid: 20, version: NEW }, relay: { pid: 21, version: NEW } });
   let started = 0;
   const startTask = (): Promise<AutostartResult> => { started++; return Promise.resolve({ ok: true, lines: ['등록했습니다. 지금 띄웠습니다 (teamai supervise pid 20).'] }); };
   const lines = await restartStale({ ...win.options, platform: 'win32', commandLine: () => 'C:\\node.exe "C:\\t\\dist\\src\\cli.js" supervise --keep-relay', taskPresent: () => Promise.resolve(true), startTask });
-  assert.deepEqual(win.killed, [[10, 'default']], 'only the supervisor is ended; the relay stops by its own save path');
-  assert.equal(win.asked.count, 1);
-  assert.equal(started, 1);
+  assert.deepEqual(win.asked, [true]); assert.equal(started, 1);
   assert.deepEqual(lines, ['teamai supervise 와 중계를 새 빌드로 다시 시작했습니다 (supervise pid 10 → 20, 중계 pid 21, TeamAI 0.1.0+bbbbbbb)']);
   // The task switched off or missing: this supervise would not come back, so it is left.
-  const off = pc({ supervisor: { pid: 10, version: OLD }, relay: null });
+  const off = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
   assert.match((await restartStale({ ...off.options, platform: 'win32', commandLine: () => 'node cli.js supervise --keep-relay', taskPresent: () => Promise.resolve(false) }))[0]!, /건드리지 않았습니다/);
-  assert.deepEqual(off.killed, []);
+  assert.deepEqual(off.asked, []);
+});
+
+test('a supervise that stays after its relay stopped (it did not start that relay) is reported, not signalled', async () => {
+  const stays = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
+  const lines = await restartStale({ ...stays.options, platform: 'darwin', stopIfIdle: () => Promise.resolve({ kind: 'stopped' }) });
+  assert.match(lines[0]!, /중계는 멈췄지만 teamai supervise\(pid 10\)가 끝나지 않았습니다/);
+  assert.ok(!stays.calls.some((call) => call.includes('kickstart')));
 });
 
 test('a restart that does not show the new build in time says so', async () => {
-  const mac = pc({ supervisor: { pid: 10, version: OLD }, relay: null }, { supervisor: { pid: 10, version: OLD }, relay: null });
+  const mac = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, { supervisor: null, relay: null });
   const lines = await restartStale({ ...mac.options, platform: 'darwin' });
   assert.deepEqual(lines, ['다시 시작하라고 했지만 1초 안에 새 빌드(0.1.0+bbbbbbb)로 도는 teamai supervise를 확인하지 못했습니다. teamai doctor 로 확인합니다']);
 });
@@ -190,6 +202,7 @@ test('asking a relay to stop if idle: stopped, busy, too old to ask, or no usabl
     await writeFile(join(process.env.TEAMAI_HOME, 'config.json'), JSON.stringify(config));
     assert.deepEqual(await stopRelayIfIdle(), { kind: 'unsupported' }, 'a relay from before the endpoint answers 404');
     assert.equal(seen, `POST /stop-if-idle Bearer ${config.proxy.clientToken}`);
+    await stopRelayIfIdle(true); assert.equal(seen, `POST /stop-if-idle?supervisor=exit Bearer ${config.proxy.clientToken}`);
     answer = { status: 200, body: JSON.stringify({ stopped: true, inflight: 0 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'stopped' });
     answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 4 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'busy', inflight: 4 });
     answer = { status: 503, body: JSON.stringify({ stopped: false, starting: true }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'unknown' });

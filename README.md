@@ -137,15 +137,21 @@ an old build. `update` restarts them only while the relay relays no request,
 and the relay itself decides that: `POST /stop-if-idle` on the control port
 (client token) counts every request it has admitted and not finished, body
 upload and retry waits included, and when that is 0 it stops in the same
-step, draining and saving its tokens as it does on SIGTERM. A request that
-arrives after that answer gets a retryable 503 (`x-teamai-503-reason:
-relay_restarting`).
+step, as it does on SIGTERM: it drains, waits for token refreshes under way
+and saves. A request that arrives after that answer gets a retryable 503
+(`x-teamai-503-reason: relay_restarting`). `update` signals no process:
 
-- a supervise that macOS' login item runs is asked to stop (SIGTERM) and
-  launchd starts it again; one that Windows' sign-in task runs is ended and
-  the task is started again;
-- a supervise started by hand in a terminal is never signalled: the line says
+- a supervise on the old build ends through its relay. Asked with
+  `?supervisor=exit`, the idle relay exits with code 75, and the supervise
+  that started it ends instead of starting the next relay, so no request can
+  land in between. launchd then starts macOS' login item again (`update` runs
+  `launchctl kickstart` without `-k` in case it did not); on Windows `update`
+  starts the sign-in task again;
+- a supervise started by hand in a terminal is left as it is: the line says
   to stop it there and run `teamai supervise` again;
+- a supervise older than this handshake (it recorded no build) cannot end
+  that way, so it and its relay are left running and the line says how to
+  restart them once by hand;
 - a relay alone is restarted only under a supervise, which starts the next
   one. A relay a launcher started is only named (`teamai restart`);
 - a relay that is recorded but does not answer may be in the middle of a long
