@@ -288,10 +288,17 @@ test('teamai cloud upload: the code comes from the prompt, the refresh token goe
   try {
     const serverId = randomUUID();
     const served = login('codex', CAROL.id, { serverId, version: 1 });
-    w.cloud.loginAnswers.push((request) => (request.kind === 'upload' ? { status: 200, body: { accountId: serverId, version: 1 } } : undefined));
-    w.cloud.loginList = [served];
     const logs: string[] = [];
-    assert.equal(await uploadLogin('carol@example.com', { readCode: async () => ` ${CODE}\n`, log: (line) => logs.push(line) }), CAROL.label);
+    // A report goes out while the code is being typed: what it saved is not undone by the upload.
+    let reported = { seq: 0, at: '' };
+    const readCode = async (): Promise<string> => {
+      await reportCloud(); const after = (await loadCloud())!; reported = { seq: after.reportSeq, at: after.lastSent! };
+      w.cloud.loginList = [served];
+      w.cloud.loginAnswers.push((request) => (request.kind === 'upload' ? { status: 200, body: { accountId: serverId, version: 1 } } : undefined));
+      return ` ${CODE}\n`;
+    };
+    assert.equal(await uploadLogin('carol@example.com', { readCode, log: (line) => logs.push(line) }), CAROL.label);
+    assert.deepEqual([(await loadCloud())!.reportSeq >= reported.seq, (await loadCloud())!.lastSent], [true, reported.at]);
     const upload = w.cloud.loginRequests.find((r) => r.kind === 'upload')!;
     assert.deepEqual(upload.body, { code: CODE, refreshToken: w.held[CAROL.credentialId]!.refreshToken }, 'no access token goes');
     // The relay stopped renewing it before the token was read, then took the server's token.
@@ -430,6 +437,10 @@ test('a running relay that does not confirm a drop leaves it to be tried again; 
     await reportCloud();
     assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false, 'not recorded: tried again at the next send');
     assert.equal(await account('codex:ws-new:user-7'), undefined, 'off config.json already, so no relay start loads it');
+    // Sent again while the relay still does not answer its sync: still not done.
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false);
     w.relay.managed = undefined; w.relay.sync = 'ok';
     w.cloud.commands = [drop];
     await reportCloud();

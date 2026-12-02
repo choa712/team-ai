@@ -141,12 +141,18 @@ export async function dropManaged(config: TeamAIConfig, account: StoredAccount, 
   if (cloudInternals.answered(answer) && answer.status === 200) return true;
   // The relay did not confirm: the account leaves config.json here, so no relay start loads it again.
   await forgetManagedAccount(account.credentialId);
-  if (!cloudInternals.answered(answer) && answer.down) return true;
-  // A relay that is running counts as done only when its sync shows it no longer routes to the account
-  // (gone, or switched off while a request under way finishes); otherwise it is tried again.
+  return !(await relayRoutes(config, account.provider as CloudProvider, cloudIdOf(account), signal));
+}
+
+// Whether a relay still routes requests to the account with this cloud id: false when no relay runs,
+// or its sync shows the account gone or switched off (a request under way finishing); true when it
+// still serves it or did not answer, so a drop is tried again.
+export async function relayRoutes(config: TeamAIConfig, provider: CloudProvider, cloudId: string, signal?: AbortSignal): Promise<boolean> {
   const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal });
-  const accounts = cloudInternals.answered(sync) && sync.status === 200 && Array.isArray(sync.json?.accounts) ? sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; enabled?: unknown }> : null;
-  return accounts !== null && !accounts.some((a) => a.provider === account.provider && a.id === account.id && a.enabled !== false);
+  if (!cloudInternals.answered(sync)) return !sync.down;
+  if (sync.status !== 200 || !Array.isArray(sync.json?.accounts)) return true;
+  return (sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; enabled?: unknown }>).some((a) => a.provider === provider && typeof a.id === 'string' && a.enabled !== false
+    && (cloudAccountId(provider, a.id) === cloudId || a.id === `cloud:${cloudId}`));
 }
 
 export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number }
@@ -243,8 +249,8 @@ const findBySelector = (config: TeamAIConfig, selector: string): StoredAccount[]
 
 export async function uploadLogin(selector: string, deps: UploadDeps = {}): Promise<string> {
   const log = deps.log ?? ((line: string) => console.error(line));
-  const store = await loadCloud();
-  if (!store?.collectorId || !store.serverPublicKey) throw new Error('이 PC 는 TeamAI Cloud 에 연결되지 않았습니다. 관리자가 준 설치 한 줄(teamai setup)을 먼저 실행합니다.');
+  const linked = await loadCloud();
+  if (!linked?.collectorId || !linked.serverPublicKey) throw new Error('이 PC 는 TeamAI Cloud 에 연결되지 않았습니다. 관리자가 준 설치 한 줄(teamai setup)을 먼저 실행합니다.');
   const config = await loadConfig();
   const found = findBySelector(config, selector);
   if (found.length !== 1) throw new Error(found.length ? `"${selector}" 와 맞는 계정이 여럿입니다. teamai accounts 가 보이는 id 로 지정합니다.` : `"${selector}" 계정이 이 PC 에 없습니다. teamai accounts 로 이름을 확인합니다.`);
@@ -255,6 +261,9 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
   if (!UPLOAD_CODE.test(code)) throw new Error('올리기 코드 모양이 맞지 않습니다. 관리자 화면에 보이는 tlu_ 로 시작하는 코드를 그대로 넣습니다.');
 
   return withFileLock(cloudInternals.lockPath(), async () => {
+    // The store as it is now: a report may have saved numbers and results while the code was typed.
+    const store = await loadCloud();
+    if (!store?.collectorId || !store.serverPublicKey) throw new Error('이 PC 는 TeamAI Cloud 에 연결되지 않았습니다. 관리자가 준 설치 한 줄(teamai setup)을 먼저 실행합니다.');
     // 1. The relay stops renewing it, lands any renewal under way and saves, before the token is read.
     // Held by an earlier upload whose result was not known: a refusal of this one does not show the
     // earlier one never reached the server, so the hold stays whatever this one gets.

@@ -32,7 +32,7 @@ import { describeHost, readHostIdentity } from './host-identity.js';
 import type { ProviderId, Signal, StoredAccount, TeamAIConfig } from './types.js';
 // The collector's version for enrollment, announcements and reports: the package's and the build's commit (version.ts).
 import { packageVersion } from './version.js';
-import { cloudIdOf, dropManaged, pollLogins } from './managed-logins.js';
+import { cloudIdOf, dropManaged, pollLogins, relayRoutes } from './managed-logins.js';
 
 export interface CommandResult { id: string; result: 'done' | 'rejected' | 'failed'; reason: CommandReason | null }
 // A command as `teamai cloud status` shows it: what came, to which account, and what the device did.
@@ -854,9 +854,13 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     const account = findAccount(config, command.provider, command.accountId);
     const label = account ? maskLabel(account.label, 'partial', 0) : undefined;
     const base = { id: command.id, kind: command.kind, provider: command.provider, ...(label ? { account: label } : {}) };
-    // A drop for an account this PC does not hold (never had it, or an earlier try already took it off
-    // config.json) has nothing left to do.
-    if (!account) { record({ ...base, ...(command.kind === 'login.drop' ? { result: 'done', reason: null } : { result: 'rejected', reason: 'unknown_account' }) }); return; }
+    // A drop for an account config.json no longer names (never held, or an earlier try took it off) is
+    // done once no running relay still routes to it; until then it is tried again at the next send.
+    if (!account && command.kind === 'login.drop') {
+      if (!(await relayRoutes(config, command.provider, command.accountId, signal))) record({ ...base, result: 'done', reason: null });
+      return;
+    }
+    if (!account) { record({ ...base, result: 'rejected', reason: 'unknown_account' }); return; }
     if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); return; }
     const seqKey = `${command.provider}:${command.accountId}`;
     if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }

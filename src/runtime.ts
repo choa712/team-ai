@@ -251,8 +251,8 @@ export async function runServer(): Promise<void> {
     // A server-managed company account's token (4.18.8): the collector hands each access token the
     // server gives this PC to the relay, which alone writes credentials.json, or tells it to forget one.
     if (req.method === 'POST' && url.pathname === '/managed') {
-      const answer = await serveManaged(req, (credentialId, change) => { for (const pool of pools) pool.takeManaged(credentialId, change); }).catch((error: Error) => ({ status: 500, body: { error: 'failed' }, note: `POST /managed failed: ${error.message}` }));
-      if (answer.status === 200) { await syncPools(pools); await persistNow(); persist(answer.note, true); }
+      const answer = await landManaged(pools, req).catch((error: Error) => ({ status: 500, body: { error: 'failed' }, note: `POST /managed failed: ${error.message}` }));
+      if (answer.status === 200) { await persistNow(); persist(answer.note, true); }
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       return;
     }
@@ -367,10 +367,19 @@ export function stopIfIdle(pools: Array<Pick<AccountPool, 'openResponses' | 'sto
 // read afterwards and turn the account back on.
 let poolUpdate: Promise<unknown> = Promise.resolve();
 type PoolSync = { added: number; removed: number; accounts: Array<{ provider: ProviderId; id: string; enabled: boolean }> };
-export function syncPools(pools: AccountPool[]): Promise<PoolSync> {
-  const turn = poolUpdate.then(() => applyFiles(pools));
+export function syncPools(pools: AccountPool[]): Promise<PoolSync> { return poolTurn(() => applyFiles(pools)); }
+function poolTurn<T>(fn: () => Promise<T>): Promise<T> {
+  const turn = poolUpdate.then(fn);
   poolUpdate = turn.catch(() => undefined);
   return turn;
+}
+// POST /managed in one turn: memory, files, then the pools take the files, with no other update between.
+function landManaged(pools: AccountPool[], req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; note: string }> {
+  return poolTurn(async () => {
+    const answer = await serveManaged(req, (credentialId, change) => { for (const pool of pools) pool.takeManaged(credentialId, change); });
+    if (answer.status === 200) await applyFiles(pools);
+    return answer;
+  });
 }
 
 async function applyFiles(pools: AccountPool[]): Promise<PoolSync> {
