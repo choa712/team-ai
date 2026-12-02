@@ -94,13 +94,20 @@ async function checkLogins(config: TeamAIConfig): Promise<DoctorLine[]> {
     const kind = refreshErrorKind(state.accounts[account.credentialId]);
     // Masked as captures and `teamai usage` mask it; the address itself is never printed.
     const who = `${account.provider} ${maskLabel(account.label, 'partial', index)}`;
+    // A server-managed company account (4.18.8): TeamAI Cloud renews it, so no re-login is ever asked of
+    // this PC. A token that ran out or was refused waits for the server's next one.
+    if (account.managed && !account.managed.uploading) {
+      if (kind) lines.push({ level: 'problem', area: '로그인', text: `${who} 은 서버 관리 계정인데 쓸 토큰이 없습니다 (서버 응답 없음이나 만료)`, fix: 'teamai supervise 가 돌면 1분 안에 서버에서 다시 받습니다. 계속되면 관리자에게 알립니다', fixLabel: '할 일' });
+      return;
+    }
     if (kind === 'unreachable') lines.push({ level: 'info', area: '로그인', text: `${who} 은 토큰 서버에 닿지 못해 다시 시도하는 중입니다`, fix: '네트워크가 돌아오면 저절로 풀립니다', fixLabel: '할 일' });
     else if (kind) lines.push({ level: 'problem', area: '로그인', text: `${who} 은 다시 로그인해야 합니다`, fix: `teamai login ${account.provider}` });
   });
   const by = (provider: string): number => config.accounts.filter((a) => a.provider === provider).length;
   const off = config.accounts.filter((a) => !a.enabled).length;
   const counts = ['claude', 'codex', 'grok'].filter((p) => by(p)).map((p) => `${p} ${by(p)}`).join(', ');
-  if (!lines.some((l) => l.level === 'problem')) lines.unshift({ level: 'ok', area: '로그인', text: `계정 ${config.accounts.length}개 (${counts})${off ? `, 꺼 둔 계정 ${off}개` : ''}` });
+  const managed = config.accounts.filter((a) => a.managed && !a.managed.uploading).length;
+  if (!lines.some((l) => l.level === 'problem')) lines.unshift({ level: 'ok', area: '로그인', text: `계정 ${config.accounts.length}개 (${counts})${managed ? `, 서버 관리 ${managed}개` : ''}${off ? `, 꺼 둔 계정 ${off}개` : ''}` });
   return lines;
 }
 

@@ -56,8 +56,15 @@ export function sha256Hex(bytes: string | Buffer): string { return createHash('s
 export function enrollKey(codeId: string, secret: string): Buffer { return createHash('sha256').update(`teamai-cloud-enroll-key-v1\n${codeId}\n${secret}`, 'utf8').digest(); }
 export function enrollRequestText(origin: string, codeId: string, publicKey: string, timestamp: number, collectorVersion: string): string { return ['teamai-cloud-enroll-v1', origin, codeId, publicKey, String(timestamp), collectorVersion].join('\n'); }
 export function enrollResponseText(origin: string, collectorId: string, machineName: string, serverPublicKey: string, requestBodySha256: string): string { return ['teamai-cloud-enroll-response-v1', origin, collectorId, machineName, serverPublicKey, requestBodySha256].join('\n'); }
-export function requestSigningText(origin: string, collectorId: string, timestamp: number, bodySha256: string): string { return ['teamai-cloud-request-v1', origin, 'POST', `/api/v1/collectors/${collectorId}/reports`, collectorId, String(timestamp), bodySha256].join('\n'); }
+export function requestSigningText(origin: string, collectorId: string, timestamp: number, bodySha256: string): string { return requestSigningTextAt(origin, `/api/v1/collectors/${collectorId}/reports`, collectorId, timestamp, bodySha256); }
+// The same text for any signed device POST: the path is the only line that changes (4.3; the login
+// paths of 4.18.5 and 4.18.7 are signed this way).
+export function requestSigningTextAt(origin: string, path: string, collectorId: string, timestamp: number, bodySha256: string): string { return ['teamai-cloud-request-v1', origin, 'POST', path, collectorId, String(timestamp), bodySha256].join('\n'); }
 export function responseSigningText(origin: string, collectorId: string, seq: number, requestBodySha256: string, status: number, responseBodySha256: string): string { return ['teamai-cloud-response-v1', origin, collectorId, String(seq), requestBodySha256, String(status), responseBodySha256].join('\n'); }
+// The server's answer on a login path (logins/upload, logins/access): the request carries no number,
+// so the answer is bound to the path and the request's own timestamp and body instead. Signed on 200,
+// 403 and 409; an answer without it, or with one that does not verify, is thrown away.
+export function loginResponseSigningText(origin: string, collectorId: string, path: string, timestamp: number, requestBodySha256: string, status: number, responseBodySha256: string): string { return ['teamai-cloud-login-response-v1', origin, collectorId, path, String(timestamp), requestBodySha256, String(status), responseBodySha256].join('\n'); }
 // Format version 2: the provider on its own line, so a signature names one account (D-334).
 export function commandSigningTextV2(origin: string, collectorId: string, id: string, cmdSeq: number, kind: string, provider: string, accountId: string, expiresAt: string): string { return ['teamai-cloud-command-v2', origin, collectorId, id, String(cmdSeq), kind, provider, accountId, expiresAt].join('\n'); }
 // The cleanup command has no account, number or provider: the version 1 lines with "" and "0" (5.2).
@@ -396,7 +403,7 @@ const UNLINK_FIELDS = ['expiresAt', 'id', 'kid', 'kind', 'sig'];
 const EXPIRES = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
 
 export type ParsedCommand =
-  | { kind: 'account.disable' | 'account.enable'; id: string; cmdSeq: number; provider: CloudProvider; accountId: string; expiresAt: string }
+  | { kind: 'account.disable' | 'account.enable' | 'login.drop'; id: string; cmdSeq: number; provider: CloudProvider; accountId: string; expiresAt: string }
   | { kind: 'collector.unlink'; id: string; expiresAt: string };
 
 export interface CommandContext { origin: string; collectorId: string; serverKey: KeyObject; serverFingerprint: string; now: number }
@@ -419,7 +426,9 @@ export function checkCommand(raw: unknown, context: CommandContext): { command: 
     if (value.kid !== context.serverFingerprint || !es256Verifies(context.serverKey, unlinkCommandSigningText(context.origin, context.collectorId, id, value.expiresAt), value.sig)) return { id, reason: 'bad_signature' };
     return { command: { kind: 'collector.unlink', id, expiresAt: value.expiresAt }, expired: !(Date.parse(value.expiresAt) > context.now) };
   }
-  if (value.kind !== 'account.disable' && value.kind !== 'account.enable') return { id, reason: 'unknown_kind' };
+  // login.drop (4.18.6): forget a server-managed account's access token. It carries no token, only the
+  // account, and is signed and numbered like the account commands.
+  if (value.kind !== 'account.disable' && value.kind !== 'account.enable' && value.kind !== 'login.drop') return { id, reason: 'unknown_kind' };
   const { cmdSeq, provider, accountId, expiresAt } = value;
   if (!exactKeys(value, ACCOUNT_FIELDS) || !Number.isSafeInteger(cmdSeq) || (cmdSeq as number) < 1 || !CLOUD_PROVIDERS.includes(provider as CloudProvider) || typeof accountId !== 'string' || !UUID.test(accountId) || typeof expiresAt !== 'string' || !EXPIRES.test(expiresAt)) return { id, reason: 'invalid' };
   const text = commandSigningTextV2(context.origin, context.collectorId, id, cmdSeq as number, value.kind, provider as string, accountId, expiresAt);

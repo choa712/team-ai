@@ -47,6 +47,9 @@ export interface UsageAccountReport {
   // The access token's expiry. Only a live report has it (only the relay reads
   // credentials); absent from a report built from state.json.
   tokenExpiresAt?: string | null;
+  // TeamAI Cloud renews this company account; this PC holds only the access token it hands out
+  // (bs-teamai-cloud security design 4.18.8). Absent for every other account.
+  managed?: true;
 }
 
 export interface UsageProviderReport {
@@ -109,6 +112,7 @@ export function buildUsageReport(config: TeamAIConfig, state: PersistedState, op
       ownership: account.ownership === 'personal' ? 'personal' : 'company', loggedInAt: isoText(account.loggedInAt) ?? iso(token?.legacyLoggedInAt),
       renewalGuess: renewalGuess(account.provider, saved?.profile, now),
       ...(options.tokens ? { tokenExpiresAt: iso(token?.tokenExpiresAt) } : {}),
+      ...(account.managed && !account.managed.uploading ? { managed: true as const } : {}),
     });
     group.summary.accounts++; if (account.enabled) group.summary.enabled++; if (available) group.summary.available++;
   });
@@ -128,7 +132,7 @@ export function formatUsageTable(report: UsageReport): string {
     lines.push('', `${id}: ${group.summary.available}/${group.summary.enabled} available${group.summary.nextResetAt ? `, next reset ${AccountPool.formatDuration(Date.parse(group.summary.nextResetAt) - Date.parse(report.generatedAt))}` : ''}`);
     for (const account of group.accounts) {
       const windows = Object.entries(account.windows).map(([name, w]) => `${name} ${percent(w.usage)}${w.resetsInMs != null ? ` (${AccountPool.formatDuration(w.resetsInMs)})` : ''}`).join('  ');
-      const flags = [!account.enabled ? 'off' : '', account.cooldownUntil ? `cooldown${account.cooldownReason ? `:${account.cooldownReason}` : ''}` : '', account.error ? (account.errorKind === 'unreachable' ? 'retrying' : account.errorKind === 'blocked' ? 'blocked' : 'error') : '', account.measureError ? `read failed:${account.measureError}` : '', account.inflight ? `${account.inflight} in flight` : ''].filter(Boolean).join(', ');
+      const flags = [account.managed ? 'server-managed' : '', !account.enabled ? 'off' : '', account.cooldownUntil ? `cooldown${account.cooldownReason ? `:${account.cooldownReason}` : ''}` : '', account.error ? (account.errorKind === 'unreachable' ? 'retrying' : account.errorKind === 'blocked' ? 'blocked' : 'error') : '', account.measureError ? `read failed:${account.measureError}` : '', account.inflight ? `${account.inflight} in flight` : ''].filter(Boolean).join(', ');
       const tickets = resetTickets(account.resetTickets);
       lines.push(`  ${account.available ? '●' : '○'} ${account.label}  ${windows || 'unmeasured'}${tickets ? `  resets ${tickets}${account.resetTickets?.stale ? ' (stale)' : ''}` : ''}${flags ? `  [${flags}]` : ''}`);
     }

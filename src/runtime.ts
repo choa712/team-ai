@@ -6,7 +6,7 @@ import { AccountPool } from './account-pool.js';
 import { createProxy, secureEqual } from './proxy.js';
 import { createServer } from 'node:http';
 import { providers } from './providers.js';
-import { appendLog, defaultConfig, loadConfig, loadCredentials, loadState, paths, providerPort, readCredentialsText, saveCredentialsIfUnchanged, saveState } from './storage.js';
+import { appendLog, defaultConfig, dropManagedAccount, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, saveCredentialsIfUnchanged, saveState } from './storage.js';
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
@@ -53,9 +53,13 @@ export function legacyPorts(config: TeamAIConfig, id: ProviderId): number[] {
 }
 
 export async function runServer(): Promise<void> {
+  // A server-managed account forgotten while no relay ran left its access token behind (4.18.8).
+  await pruneManagedLeftovers().catch(() => 0);
   const config = await loadConfig(); const credentials = await loadCredentials(); const state = await loadState();
   const pools = PROVIDER_IDS.map((id) => new AccountPool(providers[id], config.accounts, credentials, state, config.switchThreshold, config.maxConcurrentPerAccount, config.fableReserveThreshold ?? 0.8));
-  if (pools.every((p) => p.accounts.length === 0)) throw new Error('No accounts configured');
+  // A PC linked to TeamAI Cloud starts with none: its company accounts arrive from the server through
+  // this relay (POST /managed), so a member who signed in to nothing still gets them.
+  if (pools.every((p) => p.accounts.length === 0) && !(await cloudLinked())) throw new Error('No accounts configured');
   let saveTimer: NodeJS.Timeout | null = null; let saving = Promise.resolve(); const events = [...(state.events || [])].slice(-200); const notices = [...(state.notices || [])].slice(-NOTICE_LIMIT);
   // Typed account events for TeamAI Cloud, saved with the state; recording one
   // schedules a save (persist is declared below and only called once requests flow).
@@ -231,6 +235,14 @@ export async function runServer(): Promise<void> {
       });
       return;
     }
+    // A server-managed company account's token (4.18.8): the collector hands each access token the
+    // server gives this PC to the relay, which alone writes credentials.json, or tells it to forget one.
+    if (req.method === 'POST' && url.pathname === '/managed') {
+      const answer = await serveManaged(req);
+      if (answer.status === 200) { await syncPools(pools); await persistNow(); persist(answer.note, true); }
+      res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
+      return;
+    }
     // Typed account events for the TeamAI Cloud collector, after its cursor (signals.ts).
     if (req.method === 'GET' && url.pathname === '/events') { serveSignals(url, res, signals); return; }
     // Re-read the fleet from config.json without measuring anything: the cloud
@@ -240,6 +252,10 @@ export async function runServer(): Promise<void> {
     if (req.method === 'POST' && url.pathname === '/sync') {
       const result = await syncPools(pools);
       if (result.added || result.removed) persist(`Fleet updated: ${result.added} added, ${result.removed} removed`, true);
+      // An account handed over to TeamAI Cloud (`teamai cloud upload`) stops renewing at this sync; a
+      // renewal already under way lands first and is on disk before the answer, so the refresh token
+      // the upload reads next is the last one this relay will ever hold (4.18.7, 4.18.8).
+      if (await Promise.all(pools.map((p) => p.settleManagedRefreshes())).then((held) => held.some(Boolean))) await persistNow();
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(result));
       return;
@@ -431,4 +447,39 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
   try { const value = JSON.parse(await readFile(paths().server, 'utf8')) as { pid?: unknown; startedAt?: unknown }; if (value.pid === pid) recordedAt = value.startedAt; } catch { /* no record */ }
   const started = startedBy(pid, recordedAt);
   return started ?? isServerCommandLine(processCommandLine(pid));
+}
+
+// POST /managed: { action: 'put', provider, accountKey, label, version, serverId, cloudId, expiresAt,
+// credential } or { action: 'drop', credentialId }. The values are checked here, not trusted: the body
+// comes from the collector, which got them from a signed server answer, but a shape is cheap to check.
+async function serveManaged(req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; note: string }> {
+  const parts: Buffer[] = []; let size = 0;
+  for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
+  let value: Record<string, unknown>;
+  try { value = JSON.parse(Buffer.concat(parts).toString('utf8')) as Record<string, unknown>; } catch { return { status: 400, body: { error: 'bad_request' }, note: '' }; }
+  const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max;
+  const uuid = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
+  const bad = { status: 400, body: { error: 'bad_request' }, note: '' };
+  if (value.action === 'drop') {
+    if (!text(value.credentialId, 300)) return bad;
+    const dropped = await dropManagedAccount(value.credentialId);
+    return { status: 200, body: { dropped }, note: dropped ? 'A server-managed account was dropped (TeamAI Cloud)' : '' };
+  }
+  const credential = value.credential as Record<string, unknown> | undefined;
+  if (value.action !== 'put' || !(PROVIDER_IDS as readonly unknown[]).includes(value.provider) || !text(value.accountKey, 300) || typeof value.label !== 'string' || value.label.length > 300
+    || !Number.isSafeInteger(value.version) || (value.version as number) < 1 || !uuid(value.serverId) || !uuid(value.cloudId) || !text(value.expiresAt, 40)
+    || !credential || !text(credential.accessToken, 16_384) || typeof credential.accountId !== 'string' || credential.accountId.length > 200
+    || !Number.isSafeInteger(credential.expiresAt)) return bad;
+  // An account first met as a server login has no provider id this PC could read (accountId ''): the
+  // one it holds, if it held the account already, stays.
+  const stored: OAuthCredential = { accessToken: credential.accessToken as string, refreshToken: null, expiresAt: credential.expiresAt as number, accountId: credential.accountId,
+    ...(text(credential.organizationId, 200) ? { organizationId: credential.organizationId } : {}), ...(text(credential.userId, 200) ? { userId: credential.userId } : {}) };
+  const account = await putManagedAccount(value.provider as ProviderId, value.accountKey, value.label, stored, { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId, expiresAt: value.expiresAt });
+  return { status: 200, body: { credentialId: account.credentialId }, note: 'A server-managed account got a new token (TeamAI Cloud)' };
+}
+
+// Whether this PC is linked to TeamAI Cloud (teamai-cloud.json names a collector). Read here, not
+// through cloud.ts, which the relay does not load.
+async function cloudLinked(): Promise<boolean> {
+  try { return typeof (JSON.parse(await readFile(paths().cloud, 'utf8')) as { collectorId?: unknown }).collectorId === 'string'; } catch { return false; }
 }

@@ -17,6 +17,7 @@ import { isRedactLevel } from './redact.js';
 import { autostartOff, autostartOn, autostartStatus, setupAutostart } from './autostart.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
 import { cloudStatus, linkCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
+import { uploadLogin } from './managed-logins.js';
 import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
 import { ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
 import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
@@ -97,8 +98,10 @@ async function selectProvider(promptLabel: string): Promise<ProviderId> {
 async function accounts(filter?: ProviderId): Promise<void> {
   const config = await loadConfig(); const state = await loadState();
   const list = config.accounts.filter((x) => !filter || x.provider === filter);
-  list.forEach((a, i) => { const s = state.accounts[a.credentialId]; const usage = s?.usage == null ? 'unknown' : `${Math.round(s.usage * 100)}%`; console.log(`${String(i + 1).padStart(2)}. ${a.provider.padEnd(7)} ${a.enabled ? 'on ' : 'off'} ${usage.padStart(7)} ${a.priority === null ? 'auto' : `#${a.priority}`} ${a.label}${a.fableOnly ? ' (fable only)' : ''}${a.ownership === 'personal' ? ' (personal)' : ''}${resetTicketsNote(s?.resetCredits)}${errorNote(s)}`); });
+  list.forEach((a, i) => { const s = state.accounts[a.credentialId]; const usage = s?.usage == null ? 'unknown' : `${Math.round(s.usage * 100)}%`; console.log(`${String(i + 1).padStart(2)}. ${a.provider.padEnd(7)} ${a.enabled ? 'on ' : 'off'} ${usage.padStart(7)} ${a.priority === null ? 'auto' : `#${a.priority}`} ${a.label}${a.fableOnly ? ' (fable only)' : ''}${a.ownership === 'personal' ? ' (personal)' : ''}${a.managed && !a.managed.uploading ? ' (server-managed)' : ''}${resetTicketsNote(s?.resetCredits)}${a.managed ? managedNote(s) : errorNote(s)}`); });
 }
+// A server-managed account never needs a re-login here: its token comes from TeamAI Cloud (4.18.8).
+function managedNote(saved: Parameters<typeof refreshErrorKind>[0]): string { return refreshErrorKind(saved) ? '  [waiting for TeamAI Cloud: token expired or refused]' : ''; }
 function errorNote(saved: Parameters<typeof refreshErrorKind>[0]): string { const kind = refreshErrorKind(saved); return kind === 'unreachable' ? '  [retrying: token server unreachable]' : kind ? '  [error: re-login needed]' : ''; }
 async function toggle(enabled: boolean): Promise<void> { const id = provider(args[0]); const name = args.slice(1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); found.enabled = enabled; await saveConfig(config); return found; }); console.log(`${enabled ? 'Enabled' : 'Disabled'} ${account.label}`); }
 async function fableOnly(): Promise<void> { const id = provider(args[0]); if (id !== 'claude') throw new Error('fable-only applies to Claude accounts only'); const mode = args.at(-1); const name = args.slice(1, -1).join(' '); if (mode !== 'on' && mode !== 'off') throw new Error('Use on or off'); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); found.fableOnly = mode === 'on' || undefined; await saveConfig(config); return found; }); console.log(`Fable only ${mode}: ${account.label} (a running relay picks it up on R in the dashboard or teamai restart)`); }
@@ -121,6 +124,15 @@ async function cloud(action?: string): Promise<void> {
   }
   if (action === 'status') { console.log(await cloudStatus()); return; }
   if (action === 'unlink') { console.log(await unlinkCloud()); return; }
+  // Hand a company account this PC is signed in to over to TeamAI Cloud, which renews it from now on
+  // (security design 4.18.7). The one-time code from the dashboard is read from stdin, never argv.
+  if (action === 'upload') {
+    const name = args.slice(1).join(' ');
+    if (!name || name.startsWith('--')) throw new Error('사용법: teamai cloud upload <계정>. 계정은 teamai accounts 가 보이는 이름이나 id 이고, 올리기 코드는 이어서 묻습니다.');
+    const label = await uploadLogin(name);
+    console.log(`Uploaded ${label}: TeamAI Cloud renews it now; this PC uses the access tokens the server hands out.`);
+    return;
+  }
   if (action === 'run') {
     const controller = new AbortController(); const stop = (): void => controller.abort();
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
@@ -129,7 +141,7 @@ async function cloud(action?: string): Promise<void> {
     try { await runCloudLoop({ signal: controller.signal, log: (line) => console.log(`${new Date().toISOString()} ${line}`) }); } finally { await release(); }
     return;
   }
-  throw new Error('Usage: teamai cloud link <enrollment string> --url <server> | push | status | unlink | run');
+  throw new Error('Usage: teamai cloud link <enrollment string> --url <server> | push | status | unlink | run | upload <account>');
 }
 
 // `teamai setup --url <server> --server-key <fingerprint> --announce <value>`:
@@ -397,6 +409,7 @@ Usage:
   teamai --version                     This build: package version + commit
   teamai cloud link <enrollment string> --url <server>
   teamai cloud push|status|unlink|run  Report this device's accounts to TeamAI
+  teamai cloud upload <account>        Hand a company account over to TeamAI Cloud (asks for the dashboard's one-time code)
                                        Cloud (no token is ever sent)
   teamai capture [--redact partial|full|none] [--out DIR]
                                        Save the dashboard as .txt and .png,

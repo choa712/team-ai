@@ -32,6 +32,7 @@ import { describeHost, readHostIdentity } from './host-identity.js';
 import type { ProviderId, Signal, StoredAccount, TeamAIConfig } from './types.js';
 // The collector's version for enrollment, announcements and reports: the package's and the build's commit (version.ts).
 import { packageVersion } from './version.js';
+import { cloudIdOf, dropManaged, pollLogins } from './managed-logins.js';
 
 export interface CommandResult { id: string; result: 'done' | 'rejected' | 'failed'; reason: CommandReason | null }
 // A command as `teamai cloud status` shows it: what came, to which account, and what the device did.
@@ -86,6 +87,9 @@ export interface CloudStore {
   staleSeqs?: number;
   // When the server first answered that this device is unlinked (an unsigned 410).
   gone?: string;
+  // The last ask for the company accounts the server renews for this PC (logins/access), and how many
+  // server-managed accounts it left here.
+  logins?: { at: string; outcome: string; status?: number; held?: number };
   dropped?: number;
   // Waiting for an administrator to approve this PC (`teamai setup`, 4.10).
   // Deleted, with the announce value, the moment a signed approval is taken.
@@ -554,6 +558,14 @@ async function relayCall(config: TeamAIConfig, path: string, init: { method?: st
   } catch (error) { return { down: refusedConnection(error) }; }
 }
 
+// A JSON POST to the control port, for the server-managed logins the relay alone writes (4.18.8).
+async function relayPost(config: TeamAIConfig, path: string, body: unknown, signal?: AbortSignal): Promise<RelayAnswer> {
+  try {
+    const response = await fetch(`${controlBase(config)}${path}`, { method: 'POST', headers: { authorization: `Bearer ${config.proxy.clientToken}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: deadline(10_000, signal) });
+    return { status: response.status, json: parseJson(await readCapped(response, 1024 * 1024)) };
+  } catch (error) { return { down: refusedConnection(error) }; }
+}
+
 async function readRelay(config: TeamAIConfig, cursor: number, signal?: AbortSignal): Promise<RelayView> {
   const health = await relayCall(config, '/health', { timeoutMs: 2_000, signal });
   const running = answered(health) && (health.status === 200 || health.status === 503) && health.json?.status !== undefined;
@@ -590,8 +602,10 @@ const SIGNAL_KINDS = new Set<CloudEventKind>(['refresh.refused', 'refresh.recove
 
 // Take the relay's new typed events into the outbox, numbered here (plan 13
 // rule 4). An event the server would refuse is set aside instead of queued.
-function ingest(store: CloudStore, view: RelayView, now: number): void {
+function ingest(store: CloudStore, view: RelayView, now: number, config?: TeamAIConfig): void {
   if (!view.signals) return;
+  // A server-managed account goes under the id the server gave it (managed-logins.ts cloudIdOf).
+  const idFor = (provider: CloudProvider, key: string): string => { const stored = config?.accounts.find((a) => a.provider === provider && a.id === key); return stored ? cloudIdOf(stored) : cloudAccountId(provider, key); };
   // A log that restarted from 1 (state.json removed) is read from its start.
   let cursor = view.signals.next < store.eventCursor ? 0 : store.eventCursor;
   const refused: CloudEvent[] = [];
@@ -603,7 +617,7 @@ function ingest(store: CloudStore, view: RelayView, now: number): void {
     // A time that does not parse is set aside below (eventProblem), never thrown on: that would stop every cycle.
     const at = typeof signal.at === 'string' ? signal.at : Number.isFinite(new Date(Number(signal.at)).getTime()) ? iso(Number(signal.at)) : 'invalid';
     const detail = signal.detail && typeof signal.detail === 'object' && Object.keys(signal.detail).length ? { ...signal.detail } : undefined;
-    const event: CloudEvent = { seq: nextEventSeq(store, now), at, kind: signal.kind, provider: signal.provider as CloudProvider, accountId: cloudAccountId(signal.provider as CloudProvider, signal.account), ...(detail ? { detail } : {}) };
+    const event: CloudEvent = { seq: nextEventSeq(store, now), at, kind: signal.kind, provider: signal.provider as CloudProvider, accountId: idFor(signal.provider as CloudProvider, signal.account), ...(detail ? { detail } : {}) };
     if (eventProblem(event)) refused.push(event); else store.events.push(event);
   }
   store.eventCursor = cursor;
@@ -680,7 +694,7 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
     for (const account of (field(group, 'accounts') as unknown[]).slice(0, MAX_ACCOUNTS_PER_PROVIDER)) {
       const key = field(account, 'id'); if (typeof key !== 'string') continue;
       const stored: StoredAccount | undefined = local.get(`${provider}\n${key}`);
-      const id = cloudAccountId(provider, key);
+      const id = stored ? cloudIdOf(stored) : cloudAccountId(provider, key);
       const label = field(account, 'label'); const plan = field(account, 'plan'); const errorKind = field(account, 'errorKind'); const inflight = field(account, 'inflight');
       const priority = field(account, 'priority'); const renewalGuess = field(account, 'renewalGuess'); const tickets = reportTickets(field(account, 'resetTickets')); const measuredAt = field(account, 'measuredAt'); const cooldownReason = field(account, 'cooldownReason'); const measureError = field(account, 'measureError');
       // GET /usage does not carry the fable-only flag: config.json's, as ownership is.
@@ -731,7 +745,7 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
 // ---------------------------------------------------------------------------
 // Commands (5.3)
 
-const findAccount = (config: TeamAIConfig, provider: CloudProvider, cloudId: string): StoredAccount | undefined => config.accounts.find((a) => a.provider === provider && cloudAccountId(provider, a.id) === cloudId);
+const findAccount = (config: TeamAIConfig, provider: CloudProvider, cloudId: string): StoredAccount | undefined => config.accounts.find((a) => a.provider === provider && cloudIdOf(a) === cloudId);
 
 // Make the running relay take the change now. POST /sync re-reads config.json
 // and answers with what the pools hold, which is checked. A relay older than
@@ -844,12 +858,22 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); return; }
     const seqKey = `${command.provider}:${command.accountId}`;
     if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }
+    // login.drop (4.18.6): forget a server-managed account's token here and now. The relay alone writes
+    // credentials.json, so it does the forgetting; with no relay running the account is taken off the
+    // fleet in config.json, and its token goes at the relay's next start (managedLogins prunes it).
+    if (command.kind === 'login.drop') {
+      store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
+      const done = account.managed ? await dropManaged(config, account, signal) : true;
+      record({ ...base, result: done ? 'done' : 'failed', reason: done ? null : 'local_error' });
+      outcome.executed++;
+      return;
+    }
     // The number is on disk before anything is done or answered, so a late older command cannot undo this one (5.3 step 6).
     // The command is saved with it as under way, so a stop in between goes on at the next report instead of losing it.
     store.cmdSeqs[seqKey] = command.cmdSeq;
     // A newer command for the account ends an older one still under way for it.
     for (const older of (store.running ?? []).filter((e) => e.provider === command.provider && e.accountId === command.accountId)) settleRunning(store, older, 'rejected', 'stale');
-    const entry: RunningCommand = { id: command.id, kind: command.kind, provider: command.provider, accountId: command.accountId, localId: account.id, ...(label ? { account: label } : {}), expiresAt: command.expiresAt };
+    const entry: RunningCommand = { id: command.id, kind: command.kind as RunningCommand['kind'], provider: command.provider, accountId: command.accountId, localId: account.id, ...(label ? { account: label } : {}), expiresAt: command.expiresAt };
     store.running = [...(store.running ?? []), entry];
     await saveCloud(store);
     await advance(store, entry, signal);
@@ -914,7 +938,7 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     await advanceRunning(store, options.signal);
     const config = await loadConfig(); const now = Date.now();
     const view = await readRelay(config, store.eventCursor, options.signal);
-    ingest(store, view, now);
+    ingest(store, view, now, config);
     const built = buildReport(store, view, config, await packageVersion(), now);
     // A new number for every send, resends included (plan 13 rule 2), on disk before it goes out.
     store.reportSeq = built.seq; await saveCloud(store);
@@ -954,6 +978,11 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     if (answer.seqAccepted === false) { store.staleSeqs = (store.staleSeqs ?? 0) + 1; return finish('stale-seq', 200); }
     const commands = await runCommands(store, Array.isArray(answer.commands) ? answer.commands : [], now, options.signal);
     summary.executed = commands.executed;
+    // The company accounts the server renews for this PC (4.18.8): asked for every 5 minutes, and
+    // sooner for a token about to expire or refused upstream. A failure here never fails the report.
+    if (!commands.unlinkId) {
+      try { await pollLogins(store, view, { signal: options.signal }); } catch { /* asked again with the next report */ }
+    }
     if (commands.unlinkId) {
       // The result goes out in one more signed report, then the key is deleted whatever comes back, and reporting stops (4.7).
       try {
@@ -993,6 +1022,7 @@ export async function cloudStatus(): Promise<string> {
     `  waiting        ${store.events.length} event(s), ${store.results.length} command result(s)`,
     `  set aside      ${store.quarantined} event(s)${store.quarantined ? ' (the server would refuse them; kept here, counted in the reports)' : ''}`];
   if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
+  if (store.logins) lines.push(`  company logins ${store.logins.held ?? 0} held from the server, last asked ${store.logins.at}  ${store.logins.outcome}${store.logins.status && store.logins.status !== 200 ? ` (HTTP ${store.logins.status})` : ''}`);
   if (store.identity?.last) lines.push(`  identity       announced ${store.identity.last.at}  ${store.identity.last.outcome}${store.identity.last.status ? ` (HTTP ${store.identity.last.status})` : ''}`);
   if (store.staleSeqs) lines.push(`  warning        the server took ${store.staleSeqs} report(s) as old. If this keeps happening, the device key may be in use elsewhere.`);
   if (store.gone) lines.push(`  the server says this device is unlinked (since ${store.gone}). Run "teamai cloud unlink" to delete its key here.`);
@@ -1123,3 +1153,8 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
     await pause(Math.max(250, Math.min(TICK_MS, nextAt - Date.now())));
   }
 }
+
+// What managed-logins.ts shares with the report (4.18): the signed POST, the store and its lock, the
+// relay's control port. Not part of the command line's surface.
+export const cloudInternals = { post, parseJson, lockPath, LOCK_WAIT_MS, saveCloud, relayCall, relayPost, answered, readRelay };
+export type { RelayView };
