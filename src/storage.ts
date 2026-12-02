@@ -176,6 +176,9 @@ async function upsertLocked(provider: ProviderId, label: string, credential: OAu
   // A sign-in or import now: the cloud reads it to see a re-login clear a refused refresh.
   account.loggedInAt = new Date().toISOString();
   if (options.personal) account.ownership = 'personal';
+  // A sign-in releases an account held by an upload whose result was not known: renewing it here is
+  // this sign-in's own login, not the refresh token the server may hold.
+  if (account.managed?.uploading) delete account.managed;
   if (!existing) config.accounts.push(account);
   credentials[credentialId] = credential;
   await saveCredentials(credentials);

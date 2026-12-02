@@ -203,6 +203,9 @@ export interface RefreshSweep {
 
 export interface RuntimeAccount extends StoredAccount {
   credential: OAuthCredential;
+  // Taken off config.json while a request was under way: kept until that request ends, never picked
+  // again, and its credential is not written back to credentials.json.
+  draining?: boolean;
   usage: number | null;
   resetsAt: number | null;
   cooldownUntil: number | null;

@@ -688,7 +688,7 @@ export class AccountPool {
       if (live) {
         // Config fields may have been edited (label, enabled, priority); runtime
         // fields and the possibly-refreshed credential stay as they are.
-        next.push(Object.assign(live, { id: account.id, label: account.label, enabled: account.enabled, priority: account.priority, fableOnly: account.fableOnly, managed: account.managed }));
+        next.push(Object.assign(live, { id: account.id, label: account.label, enabled: account.enabled, priority: account.priority, fableOnly: account.fableOnly, managed: account.managed, draining: false }));
         // A server-managed account takes the token on disk whenever it differs: the collector writes
         // each one the server hands out, and an account just handed over must drop the refresh
         // token it held, so it can never renew it again.
@@ -705,7 +705,9 @@ export class AccountPool {
       }
     }
     const dropped = this.accounts.filter((a) => !keep.has(a.credentialId));
-    for (const account of dropped.filter((a) => a.inflight > 0)) next.push(account);
+    // One still serving a request stays until it ends, switched off so nothing new picks it, and marked
+    // so a save does not write its credential back (a removed or dropped login must not come back).
+    for (const account of dropped.filter((a) => a.inflight > 0)) next.push(Object.assign(account, { enabled: false, draining: true }));
     const removed = dropped.length - dropped.filter((a) => a.inflight > 0).length;
     this.accounts.length = 0; this.accounts.push(...next);
     for (const [session, id] of this.affinity) if (!this.accounts.some((a) => a.id === id)) this.affinity.delete(session);

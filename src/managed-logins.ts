@@ -77,21 +77,25 @@ export interface ServerLogin {
   accessToken: string; expiresAt: number; expiresIso: string; version: number;
 }
 
-// The signed 200 of logins/access. An entry that is not well formed is left out; a list that is not a
-// list makes the whole answer null, so nothing is taken away on a malformed answer.
+// The signed 200 of logins/access. The list is the whole truth, so it is taken whole or not at all:
+// one entry that is not well formed, a drop list that is not one, or more entries than any PC holds,
+// and the answer is null and nothing held changes.
+const MAX_LOGINS = 500;
 export function parseLogins(answer: Record<string, unknown> | null): { logins: ServerLogin[]; drop: Set<string> } | null {
-  if (!answer || !Array.isArray(answer.logins)) return null;
+  if (!answer || !Array.isArray(answer.logins) || answer.logins.length > MAX_LOGINS) return null;
+  if (answer.drop !== undefined && (!Array.isArray(answer.drop) || answer.drop.length > MAX_LOGINS || !answer.drop.every((id) => typeof id === 'string' && UUID.test(id)))) return null;
   const logins: ServerLogin[] = [];
-  for (const item of answer.logins.slice(0, 200)) {
+  for (const item of answer.logins) {
     const v = item as Record<string, unknown> | null;
-    if (!v || typeof v.accountId !== 'string' || !UUID.test(v.accountId) || !CLOUD_PROVIDERS.includes(v.provider as CloudProvider)) continue;
-    if (typeof v.providerAccountId !== 'string' || !UUID.test(v.providerAccountId) || typeof v.accessToken !== 'string' || !v.accessToken || v.accessToken.length > 16_384) continue;
+    if (!v || typeof v !== 'object' || typeof v.accountId !== 'string' || !UUID.test(v.accountId) || !CLOUD_PROVIDERS.includes(v.provider as CloudProvider)) return null;
+    if (typeof v.providerAccountId !== 'string' || !UUID.test(v.providerAccountId) || typeof v.accessToken !== 'string' || !v.accessToken || v.accessToken.length > 16_384) return null;
     const expiresAt = typeof v.expiresAt === 'string' ? Date.parse(v.expiresAt) : NaN;
-    if (!Number.isFinite(expiresAt) || !Number.isSafeInteger(v.version) || (v.version as number) < 1) continue;
+    if (!Number.isFinite(expiresAt) || !Number.isSafeInteger(v.version) || (v.version as number) < 1) return null;
+    if (v.name !== null && v.name !== undefined && typeof v.name !== 'string') return null;
     const name = typeof v.name === 'string' && v.name.length > 0 && v.name.length <= 300 ? v.name : null;
     logins.push({ serverId: v.accountId.toLowerCase(), provider: v.provider as CloudProvider, cloudId: v.providerAccountId.toLowerCase(), name, accessToken: v.accessToken, expiresAt, expiresIso: v.expiresAt as string, version: v.version as number });
   }
-  const drop = new Set((Array.isArray(answer.drop) ? answer.drop : []).filter((id): id is string => typeof id === 'string' && UUID.test(id)).map((id) => id.toLowerCase()));
+  const drop = new Set(((answer.drop ?? []) as string[]).map((id) => id.toLowerCase()));
   return { logins, drop };
 }
 
@@ -176,8 +180,9 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: { 
   const staleIds = new Set(stale.map((s) => s.accountId));
   for (const login of list.logins) {
     if (list.drop.has(login.serverId)) continue;
+    // An account still marked as being uploaded is one whose upload result was not known (the upload
+    // itself holds the cloud lock): listed, the server has it, and it turns server-managed here.
     const local = config.accounts.find((a) => matches(a, login));
-    if (local?.managed?.uploading) continue;
     // Nothing new: the same version and expiry, and not refused.
     if (local?.managed && local.managed.serverId === login.serverId && local.managed.version === login.version && local.managed.expiresAt === login.expiresIso && !staleIds.has(login.serverId)) continue;
     if (await putLogin(config, login, await placeLogin(local, login), options.signal)) outcome.received++; else outcome.failed++;
@@ -212,14 +217,16 @@ const REASONS: Record<string, string> = {
   refresh_refused: '공급사가 이 로그인을 거절했습니다. teamai login 으로 이 계정에 다시 로그인한 뒤 새 코드로 올립니다.',
   account_mismatch: '이 로그인은 코드를 받은 계정이 아닙니다. 코드를 받은 계정을 골라 다시 올립니다.' + KEEPS,
 };
-export function uploadRefusal(status: number, answer: Record<string, unknown> | null, verified: boolean): string {
-  const reason = verified && typeof answer?.error === 'string' ? answer.error : null;
+// Answers that come before the server uses the token: the signature, the device, the rate, the
+// server not taking logins now, or a request it could not read.
+const NOT_USED = [400, 401, 404, 410, 413, 415, 429, 503];
+// The reason for a refusal: a signed 403 or 409, or one of NOT_USED.
+export function uploadRefusal(status: number, answer: Record<string, unknown> | null): string {
+  const reason = typeof answer?.error === 'string' ? answer.error : null;
   if ((status === 403 || status === 409) && reason && REASONS[reason]) return REASONS[reason]!;
-  if (status === 200 || status === 403 || status === 409) return `서버 응답의 서명을 확인하지 못해 버렸습니다 (HTTP ${status}). 관리자 화면에서 이 계정이 올라갔는지 확인합니다.`;
   if (status === 401) return '서버가 이 PC 의 서명을 받지 않았습니다. teamai cloud status 로 연결을 확인합니다.' + KEEPS;
   if (status === 410) return '이 PC 는 TeamAI Cloud 에서 해제됐습니다. 관리자에게 다시 연결을 요청합니다.' + KEEPS;
   if (status === 429) return '요청이 많아 잠시 막혔습니다. 1분 뒤 다시 실행합니다.' + KEEPS;
-  if (status === 502) return '서버가 공급사에 닿지 못해 로그인을 확인하지 못했습니다. 잠시 뒤 새 코드로 다시 올립니다.';
   if (status === 503) return 'TeamAI Cloud 가 지금 로그인을 받을 수 없습니다. 잠시 뒤 다시 실행합니다.' + KEEPS;
   return `서버가 로그인을 받지 않았습니다 (HTTP ${status}).` + KEEPS;
 }
@@ -243,7 +250,7 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
   return withFileLock(cloudInternals.lockPath(), async () => {
     // 1. The relay stops renewing it, lands any renewal under way and saves, before the token is read.
     await markUploading(account.credentialId, true);
-    let handed = false;
+    let handed = false; let held = false;
     try {
       const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', timeoutMs: 30_000, signal: deps.signal });
       if (cloudInternals.answered(sync) && sync.status !== 200) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈추지 못했습니다. teamai doctor 로 중계를 확인한 뒤 다시 실행합니다.');
@@ -251,10 +258,17 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
       if (!refreshToken) throw new Error('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
       // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.
       const reply = await signedPost(store, LOGIN_PATHS.upload(store.collectorId!), { code, refreshToken }, deps.signal);
-      if (!reply) throw new Error('TeamAI Cloud 에 닿지 못했습니다. 잠시 뒤 다시 실행합니다.' + KEEPS);
-      const serverId = typeof reply.answer?.accountId === 'string' && UUID.test(reply.answer.accountId) ? reply.answer.accountId.toLowerCase() : null;
-      const version = reply.answer?.version;
-      if (reply.status !== 200 || !reply.verified || !serverId || !Number.isSafeInteger(version) || (version as number) < 1) throw new Error(uploadRefusal(reply.status, reply.answer, reply.verified));
+      const serverId = typeof reply?.answer?.accountId === 'string' && UUID.test(reply.answer.accountId) ? reply.answer.accountId.toLowerCase() : null;
+      const version = reply?.answer?.version;
+      if (!reply || reply.status !== 200 || !reply.verified || !serverId || !Number.isSafeInteger(version) || (version as number) < 1) {
+        // Turned away before the token was used, or a reason the server signed: renewing here goes on.
+        if (reply && (NOT_USED.includes(reply.status) || (reply.verified && (reply.status === 403 || reply.status === 409)))) throw new Error(uploadRefusal(reply.status, reply.answer));
+        // Anything else may have reached the server, which renews the token at once: renewing the spent
+        // one here as well could sign the server's out. The account stays held (no renewal here) until
+        // the server's list names it, a new upload succeeds, or it is signed in to again.
+        held = true;
+        throw new Error(`올리기 결과를 확인하지 못했습니다${reply ? ` (HTTP ${reply.status}${reply.verified ? '' : ', 서명 없음'})` : ' (서버 응답 없음)'}. 서버가 받았을 수 있어 이 PC 는 이 계정의 갱신을 멈춰 둡니다. 관리자 화면에서 이 계정이 올라갔는지 확인합니다. 올라갔으면 teamai supervise 가 도는 동안 서버 관리 계정으로 바뀝니다. 올라가지 않았으면 새 코드로 다시 올리거나 teamai login 으로 다시 로그인합니다.`);
+      }
       // 3. The server renewed the refresh token once, so the one here is spent: off this PC, which
       // takes access tokens from the server from now on, starting with the one asked for right away.
       await finishUpload(account.credentialId, { version: version as number, serverId, cloudId: cloudIdOf(account) }); handed = true;
@@ -267,7 +281,7 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
           : '올렸습니다. 이 PC 에는 이 계정이 배정되지 않아 이 PC 의 목록에서 뺐습니다. 관리자 화면에서 이 PC 에 배정하면 자동으로 들어옵니다.');
       return account.label;
     } finally {
-      if (!handed) { await markUploading(account.credentialId, false); await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal }); }
+      if (!handed && !held) { await markUploading(account.credentialId, false); await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal }); }
     }
   }, cloudInternals.LOCK_WAIT_MS);
 }

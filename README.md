@@ -608,10 +608,12 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   one a signed `login.drop` command names. The relay never renews such an
   account: it uses the access token until it expires or is refused, then rests
   the account until the server's next one arrives. With no answer, an unsigned
-  one or a refusal, nothing held changes. A PC linked to TeamAI Cloud starts its
-  relay with no account at all, so a member who signed in to nothing still gets
-  them; a relay start also deletes the access token of an account forgotten
-  while no relay ran. `teamai accounts`, `teamai usage` and the dashboard mark
+  one or a refusal, nothing held changes, and so with a list that has a single
+  entry not well formed. A PC linked to TeamAI Cloud starts its relay with no
+  account at all and listens for Claude and Codex from the start, so a member
+  who signed in to nothing still gets them; a relay start also deletes the
+  access token of an account forgotten while no relay ran. An account taken
+  off while a request is under way finishes that request and takes no new one. `teamai accounts`, `teamai usage` and the dashboard mark
   these accounts `server-managed`, `teamai doctor` counts them and names one
   that has no usable token, and `teamai cloud status` shows the last ask.
 - **Handing an account over (`teamai cloud upload <account>`).** An
@@ -623,11 +625,18 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   refresh token go in one signed request (no access token). The server renews
   the token once and checks the account, so the token left here is spent: on a
   signed `200` the refresh token is deleted here and the account turns
-  server-managed, and the PC asks for its token at once. Any other answer
-  leaves the account renewing here as before and prints the reason in Korean
-  (wrong or used code, another PC's code, not this PC's owner, not a company
-  account, the provider refused the login, another account, the server busy).
-  An agent cannot make a code; run it only when the user asks.
+  server-managed, and the PC asks for its token at once. A refusal that comes
+  before the server uses the token (a signed `403` or `409`, or `400`, `401`,
+  `404`, `410`, `429`, `503`) leaves the account renewing here as before and
+  prints the reason in Korean (wrong or used code, another PC's code, not this
+  PC's owner, not a company account, the provider refused the login, another
+  account, the server busy). Any other outcome (no answer, an unsigned `200`,
+  a `502`) may mean the server already renewed the token, and renewing the spent
+  one here too could sign the server's out, so the account is held: this PC
+  stops renewing it until the server's list names it (it then turns
+  server-managed), a new upload succeeds, or it is signed in to again.
+  `teamai doctor` names a held account. An agent cannot make a code; run it
+  only when the user asks.
 
 - **Team PCs announce themselves (`teamai setup`).** A team member does not
   enroll with a code. An administrator shares one install line from the

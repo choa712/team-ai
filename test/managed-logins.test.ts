@@ -199,6 +199,9 @@ test('no answer, an unsigned answer or a refusal changes nothing held: the token
       { status: 200, body: { logins: [], drop: [] }, signature: 'other-key' as const },
       { status: 200, body: { logins: [], drop: [] }, signature: 'wrong-status' as const },
       { status: 200, body: { drop: [entry.accountId] } },
+      // One entry not well formed refuses the whole list: the account it names is not dropped for it.
+      { status: 200, body: { logins: [{ ...entry, version: 0 }], drop: [] } },
+      { status: 200, body: { logins: [entry], drop: 'all' } },
     ]) {
       w.cloud.loginAnswers.push(() => answer);
       await lastAskedAgo(5 * 60_000 + 1_000);
@@ -206,7 +209,7 @@ test('no answer, an unsigned answer or a refusal changes nothing held: the token
       outcomes.push(`${(await loadCloud())!.logins!.outcome}`);
       await unchanged();
     }
-    assert.deepEqual(outcomes, ['refused', 'unverified', 'unverified', 'unverified', 'malformed']);
+    assert.deepEqual(outcomes, ['refused', 'unverified', 'unverified', 'unverified', 'malformed', 'malformed', 'malformed']);
     // The server not answering at all.
     const store = (await loadCloud())!; store.origin = 'http://127.0.0.1:9';
     const view = await cloudInternals.readRelay(await loadConfig(), 0);
@@ -298,9 +301,8 @@ test('an upload the server refuses leaves the account renewing here as before, w
     const cases: Array<[{ status: number; body: unknown; signature?: 'none' }, RegExp]> = [
       [{ status: 403, body: { error: 'invalid_code' } }, /새 코드를 받습니다/],
       [{ status: 409, body: { error: 'account_mismatch' } }, /코드를 받은 계정이 아닙니다/],
-      [{ status: 409, body: { error: 'account_mismatch' }, signature: 'none' }, /서명을 확인하지 못해/],
-      [{ status: 200, body: { accountId: randomUUID(), version: 1 }, signature: 'none' }, /서명을 확인하지 못해/],
       [{ status: 503, body: { error: 'unavailable' } }, /지금 로그인을 받을 수 없습니다/],
+      [{ status: 429, body: { error: 'rate_limited' } }, /1분 뒤/],
     ];
     for (const [answer, reason] of cases) {
       w.cloud.loginAnswers.push(() => answer);
@@ -314,10 +316,62 @@ test('an upload the server refuses leaves the account renewing here as before, w
     assert.equal(w.cloud.loginRequests.length, asked, 'nothing is sent for a bad code or an unknown account');
     assert.equal(w.cloud.loginRequests.some((r) => r.kind === 'access'), false);
     for (const [status, error, reason] of [[403, 'not_issuer_machine', /이 PC 에서 쓰도록/], [403, 'forbidden', /소유자인 관리자만/], [403, 'not_company', /회사 계정으로 등록되지/], [409, 'refresh_refused', /다시 로그인한 뒤/],
-      [401, null, /서명을 받지 않았습니다/], [410, null, /해제됐습니다/], [429, null, /1분 뒤/], [502, null, /공급사에 닿지 못해/]] as const) {
-      assert.match(uploadRefusal(status, error ? { error } : null, true), reason);
+      [401, null, /서명을 받지 않았습니다/], [410, null, /해제됐습니다/], [429, null, /1분 뒤/]] as const) {
+      assert.match(uploadRefusal(status, error ? { error } : null), reason);
     }
   } finally { await done(w); }
+});
+
+test('an upload whose result is not known holds the account: no renewal here until the list names it or it is signed in to again', async () => {
+  const w = await world();
+  try {
+    for (const answer of [
+      { status: 200, body: { accountId: randomUUID(), version: 1 }, signature: 'none' as const },
+      { status: 409, body: { error: 'refresh_refused' }, signature: 'none' as const },
+      { status: 502, body: { error: 'refresh_failed' } },
+    ]) {
+      w.cloud.loginAnswers.push(() => answer);
+      await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), /결과를 확인하지 못했습니다.*갱신을 멈춰 둡니다/);
+      assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true }, 'held: the relay does not renew it');
+      assert.deepEqual((await loadCredentials())[CAROL.credentialId], w.held[CAROL.credentialId]);
+    }
+    // A sign-in to it again releases it: that login is this PC's own.
+    const { upsertAccount } = await import('../src/storage.js');
+    await upsertAccount('codex', CAROL.label, { ...w.held[CAROL.credentialId]!, accessToken: 'access-relogged', refreshToken: 'refresh-relogged', userId: 'user-2' });
+    assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+    // Held again, then the server's list names it: it turns server-managed and its refresh token goes.
+    w.cloud.loginAnswers.push(() => ({ status: 502, body: { error: 'refresh_failed' } }));
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), /결과를 확인하지 못했습니다/);
+    // A held account the list does not name is left as it is: it is not server-managed yet.
+    w.cloud.loginList = [];
+    await reportCloud();
+    assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true });
+    const entry = login('codex', CAROL.id, { version: 1 });
+    w.cloud.loginList = [entry];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    const stored = (await account(CAROL.credentialId))!;
+    assert.deepEqual([stored.managed?.serverId, stored.managed?.uploading], [entry.accountId, undefined]);
+    assert.deepEqual([(await loadCredentials())[CAROL.credentialId]!.refreshToken, (await loadCredentials())[CAROL.credentialId]!.accessToken], [null, entry.accessToken]);
+    // Once server-managed, a list without it drops it.
+    w.cloud.loginList = [];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(await account(CAROL.credentialId), undefined);
+  } finally { await done(w); }
+});
+
+test('an account taken off the fleet mid-request finishes that request only and is not saved back', () => {
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => c };
+  const stored: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created };
+  const credentials = { 'codex:m': { accessToken: 't', refreshToken: null, expiresAt: Date.now() + 3_600_000, accountId: 'm' } };
+  const pool = new AccountPool(provider, [stored], credentials, { version: 1, accounts: {} });
+  pool.accounts[0]!.inflight = 1;
+  pool.sync([], credentials);
+  assert.deepEqual([pool.accounts.length, pool.accounts[0]!.enabled, pool.accounts[0]!.draining], [1, false, true]);
+  // Back on the fleet: it serves again.
+  pool.sync([stored], credentials);
+  assert.deepEqual([pool.accounts[0]!.enabled, pool.accounts[0]!.draining], [true, false]);
 });
 
 test('the relay checks what it is handed on POST /managed', async () => {
@@ -325,7 +379,7 @@ test('the relay checks what it is handed on POST /managed', async () => {
   try {
     const post = (body: unknown) => fetch(`http://127.0.0.1:${w.relay.port}/managed`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const good = { action: 'put', provider: 'codex', accountKey: 'ws-new:user-7', label: 'x', version: 1, serverId: randomUUID(), cloudId: randomUUID(), expiresAt: new Date().toISOString(), credential: { accessToken: 'a', accountId: '', expiresAt: Date.now() } };
-    for (const bad of [{ ...good, serverId: 'nope' }, { ...good, version: 0 }, { ...good, credential: { ...good.credential, expiresAt: 'soon' } }, { ...good, provider: 'other' }, { action: 'drop' }]) {
+    for (const bad of [null, [], 'put', { ...good, serverId: 'nope' }, { ...good, version: 0 }, { ...good, credential: { ...good.credential, expiresAt: 'soon' } }, { ...good, credential: null }, { ...good, provider: 'other' }, { action: 'drop' }]) {
       assert.equal((await post(bad)).status, 400);
     }
     assert.equal((await post(good)).status, 200);

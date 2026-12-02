@@ -101,7 +101,11 @@ async function checkLogins(config: TeamAIConfig): Promise<DoctorLine[]> {
     const who = `${account.provider} ${maskLabel(account.label, 'partial', index)}`;
     // A server-managed company account (4.18.8): TeamAI Cloud renews it, so no re-login is ever asked of
     // this PC. A token that ran out or was refused waits for the server's next one.
-    if (account.managed && !account.managed.uploading) {
+    if (account.managed?.uploading) {
+      lines.push({ level: 'problem', area: '로그인', text: `${who} 은 올리기 결과를 확인하지 못해 이 PC 가 갱신을 멈춰 둔 계정입니다`, fix: '관리자 화면에서 올라갔는지 확인합니다. 올라갔으면 teamai supervise 가 도는 동안 바뀝니다. 아니면 teamai cloud upload 를 새 코드로 다시 하거나 teamai login 으로 다시 로그인합니다', fixLabel: '할 일' });
+      return;
+    }
+    if (account.managed) {
       if (kind) lines.push({ level: 'problem', area: '로그인', text: `${who} 은 서버 관리 계정인데 쓸 토큰이 없습니다 (서버 응답 없음이나 만료)`, fix: 'teamai supervise 가 돌면 1분 안에 서버에서 다시 받습니다. 계속되면 관리자에게 알립니다', fixLabel: '할 일' });
       return;
     }
