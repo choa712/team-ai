@@ -461,7 +461,7 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // POST /managed: { action: 'put', provider, accountKey, label, version, serverId, cloudId, expiresAt,
 // credential } or { action: 'drop', credentialId }. The values are checked here, not trusted: the body
 // comes from the collector, which got them from a signed server answer, but a shape is cheap to check.
-async function serveManaged(req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; note: string }> {
+export async function serveManaged(req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; note: string }> {
   const parts: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
   let value: Record<string, unknown>;

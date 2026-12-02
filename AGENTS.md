@@ -152,6 +152,7 @@ teamai update [--check]                   # see "Update"
 teamai --version                          # <package version>+<commit>[.dirty]
 teamai cloud link <enrollment string> --url <https origin>   # enroll with TeamAI Cloud (http only for loopback)
 teamai cloud push|status|unlink|run       # one report / state / delete key here / report every minute
+teamai cloud upload <account>             # administrator: hand an account signed in here to TeamAI Cloud (one-time code read at a prompt)
 ```
 
 `teamai setup` needs the install line an administrator shares from the TeamAI
@@ -198,6 +199,13 @@ on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
 deletes the device key and cannot be undone (re-enrolling needs a new code):
 run it only when the user asks. `teamai supervise` also reports when the device
 is linked. The collector never reads `credentials.json`; do not change that.
+Company accounts the server renews reach this PC as access tokens only: the
+collector hands each to the relay's `POST /managed`, and the relay alone writes
+it. The relay never renews such an account (`managed` in `config.json`).
+`teamai cloud upload` is an administrator's command, not the collector: it
+reads the one account's refresh token it hands over. Its one-time code comes
+from the dashboard; an agent cannot make one, so run it only when the user
+asks, and never pass the code on a command line.
 
 `<account>` is the account's label (usually the email) or its id, exactly as
 `teamai accounts` prints it.
@@ -266,6 +274,7 @@ before speculating; a port conflict is the common cause.
 | `src/codex-app.ts` | Reversible Codex App config binding |
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
+| `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask and its list, `logins/upload` (`teamai cloud upload`) |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
 | `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |

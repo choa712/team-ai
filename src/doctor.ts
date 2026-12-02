@@ -87,7 +87,12 @@ async function checkRelay(installed: string, builds: () => Promise<Running>): Pr
 }
 
 async function checkLogins(config: TeamAIConfig): Promise<DoctorLine[]> {
-  if (!config.accounts.length) return [{ level: 'problem', area: '로그인', text: '계정이 없습니다', fix: 'teamai login' }];
+  if (!config.accounts.length) {
+    // A PC linked to TeamAI Cloud gets its company accounts from the server (managed-logins.ts).
+    const linked = await loadCloud().then((store) => !!store?.collectorId, () => false);
+    if (linked) return [{ level: 'wait', area: '로그인', text: '계정이 아직 없습니다. 회사 계정은 teamai supervise 가 도는 동안 서버에서 자동으로 들어옵니다', fix: '개인 계정만 teamai login 으로 넣습니다', fixLabel: '할 일' }];
+    return [{ level: 'problem', area: '로그인', text: '계정이 없습니다', fix: 'teamai login' }];
+  }
   const state = await loadState();
   const lines: DoctorLine[] = [];
   config.accounts.forEach((account, index) => {

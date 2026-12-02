@@ -113,3 +113,10 @@ test('hasServableAccount: only an account with its credential gives the relay so
   assert.equal(hasServableAccount([stored('one')], null), false);
   assert.equal(hasServableAccount([stored('one')], JSON.parse('"cred-one"')), false);
 });
+
+test('hasServableAccount: a PC holding only server-managed company accounts has something to serve', () => {
+  // TeamAI Cloud hands them out: in config.json and credentials.json like any other, with an access token and no refresh token.
+  const company: StoredAccount = { id: 'ws-co:user-1', provider: 'codex', label: 'company codex account', enabled: true, priority: null, credentialId: 'codex:ws-co:user-1', createdAt: '2026-12-02T00:00:00Z', managed: { version: 1, serverId: '6f1c0a52-3c1e-4f43-9a51-2d7d0c1b9e01', cloudId: '0b6a3c1e-2d4f-8a51-9c7d-1e2f3a4b5c6d' } };
+  assert.equal(hasServableAccount([company], { 'codex:ws-co:user-1': { accessToken: 'a', refreshToken: null, expiresAt: Date.now() + 60_000, accountId: 'ws-co', userId: 'user-1' } }), true);
+  assert.equal(hasServableAccount([company], {}), false, 'not yet received: nothing to serve until the server hands it out');
+});
