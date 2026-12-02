@@ -280,6 +280,8 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
       }
       // 3. The server renewed the refresh token once, so the one here is spent: off this PC, which
       // takes access tokens from the server from now on, starting with the one asked for right away.
+      // From here the refresh token here is spent: if saving the hand-over fails, the account stays held.
+      held = true;
       await finishUpload(account.credentialId, { version: version as number, serverId, cloudId: cloudIdOf(account) }); handed = true;
       await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal });
       const view = await cloudInternals.readRelay(config, store.eventCursor, deps.signal);

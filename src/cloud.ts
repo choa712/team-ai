@@ -866,8 +866,11 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     if (command.kind === 'login.drop') {
       let done = false;
       try { done = account.managed ? await dropManaged(config, account, signal) : true; } catch { done = false; }
-      if (done) { store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store); }
-      record({ ...base, result: done ? 'done' : 'failed', reason: done ? null : 'local_error' });
+      // Not done (config.json could not be written): nothing is recorded, so the command's next send
+      // tries again rather than meeting a stored failure; it ends as expired if it never succeeds.
+      if (!done) return;
+      store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
+      record({ ...base, result: 'done', reason: null });
       outcome.executed++;
       return;
     }

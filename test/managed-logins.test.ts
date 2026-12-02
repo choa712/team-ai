@@ -3,6 +3,7 @@
 // made up per test.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -382,6 +383,51 @@ test('an upload whose result is not known holds the account: no renewal here unt
     await reportCloud();
     assert.equal(await account(CAROL.credentialId), undefined);
   } finally { await done(w); }
+});
+
+test('a server answer that took the login holds the account even when saving the hand-over fails', async () => {
+  const w = await world();
+  try {
+    // The server takes it, and this PC cannot read its login file back the moment the answer is in.
+    w.cloud.loginAnswers.push(() => { writeFileSync(paths().credentials, '{ not json'); return { status: 200, body: { accountId: randomUUID(), version: 1 } }; });
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }));
+    assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true }, 'held: the spent refresh token is not renewed here');
+  } finally { await done(w); }
+});
+
+test('a login.drop that could not be carried out is not recorded, so the next send of it tries again', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    await w.relay.close();
+    const drop = w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) });
+    w.cloud.commands = [drop];
+    // config.json cannot be locked for writing while the command arrives (its lock directory is a file).
+    const lock = `${paths().config}.lock.d`;
+    w.cloud.answers.push((report) => { rmSync(lock, { recursive: true, force: true }); writeFileSync(lock, ''); return { status: 200, body: { seqAccepted: true, eventsAckedTo: 0, eventsRenumber: [], commandResultsAcked: report.body.commandResults.map((r) => r.id), commands: [drop] } }; });
+    await reportCloud();
+    rmSync(lock, { force: true });
+    assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false);
+    assert.ok(await account('codex:ws-new:user-7'));
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal(await account('codex:ws-new:user-7'), undefined);
+    assert.equal((await loadCloud())!.commands.find((c) => c.id === drop.id)?.result, 'done');
+  } finally { await done(w); }
+});
+
+test('a save between the relay writing a server token and its sync takes the new token, whatever its expiry', () => {
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => c };
+  const managed: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created, managed: { version: 2, serverId: randomUUID(), cloudId: randomUUID() } };
+  const old = { accessToken: 'old', refreshToken: null, expiresAt: Date.now() + 3_600_000, accountId: 'm' };
+  const pool = new AccountPool(provider, [managed], { 'codex:m': old }, { version: 1, accounts: {} });
+  assert.equal(pool.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', expiresAt: old.expiresAt - 60_000 } }), 1);
+  assert.equal(pool.accounts[0]!.credential.accessToken, 'new');
+  // An account renewed here keeps the rule it had: only a later expiry is taken.
+  const local = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
+  assert.equal(local.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', refreshToken: 'r2', expiresAt: old.expiresAt - 60_000 } }), 0);
 });
 
 test('an account taken off the fleet mid-request finishes that request only and is not saved back', () => {

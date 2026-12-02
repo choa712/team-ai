@@ -825,6 +825,10 @@ export class AccountPool {
     let adopted = 0;
     for (const account of this.accounts) {
       const fresh = latest[account.credentialId];
+      // A server-managed account is never renewed here, so the token on disk (written by POST /managed)
+      // is always the newer one, whatever its expiry: a save that ran between that write and the pool's
+      // sync must take it, not write the old one back over it.
+      if (account.managed && !account.managed.uploading && fresh && fresh.accessToken !== account.credential.accessToken) { account.credential = fresh; AccountPool.clearError(account); adopted++; continue; }
       if (!fresh || fresh.expiresAt === null || fresh.accessToken === account.credential.accessToken) continue;
       if (account.credential.expiresAt !== null && fresh.expiresAt <= account.credential.expiresAt) continue;
       account.credential = fresh; AccountPool.clearError(account); this.signals?.relogged(account); adopted++;
