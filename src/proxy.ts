@@ -40,6 +40,8 @@ function sessionKey(provider: Provider, req: IncomingMessage, body: Buffer): str
 
 export function createProxy(pool: AccountPool, clientToken: string, onChange: (event?: string) => void, capacity?: () => number): Server {
   return createServer(async (req, res) => {
+    // Counted until the response is closed (written out, or the connection gone), whatever the answer is.
+    pool.openResponses++; res.once('close', () => { pool.openResponses--; });
     try {
       if (!authorized(req, clientToken)) return json(res, 401, { error: 'Unauthorized local client' });
       const path = pool.provider.normalizePath(req.url || '/');

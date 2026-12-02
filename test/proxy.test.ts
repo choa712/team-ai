@@ -87,6 +87,28 @@ test('a relay that agreed to stop while idle refuses what arrives next as retrya
     assert.equal(res.headers.get('retry-after'), '2');
     assert.equal(pool.inFlightProxied, 0);
     await res.text();
+    for (let i = 0; i < 50 && pool.openResponses > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(pool.openResponses, 0, 'a closed response is no longer counted');
+  } finally { proxy.close(); }
+});
+
+test('a response is counted as open until the client has it, also after dispatch returned', async () => {
+  const provider: Provider = {
+    id: 'codex', label: 'Codex', upstreamBase: 'http://127.0.0.1:1',
+    normalizePath: () => null, rewriteBody: (b) => b, readQuota: () => null, refresh: async (c) => c,
+    buildHeaders: (h) => h, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }),
+  };
+  const pool = new AccountPool(provider, [], {}, { version: 1, accounts: {} }, 0.98, 1);
+  const proxy = createProxy(pool, 'local-secret', () => {});
+  // Listeners run in order: this one looks right after the proxy's own handler has taken the request.
+  let seen = -1; proxy.on('request', () => { seen = pool.openResponses; });
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r)); const pa = proxy.address(); assert(pa && typeof pa !== 'string');
+  try {
+    const res = await fetch(`http://127.0.0.1:${pa.port}/nope`, { headers: { authorization: 'Bearer local-secret' } });
+    assert.equal(res.status, 404); await res.text();
+    assert.ok(seen >= 1, 'counted while the answer was on its way');
+    for (let i = 0; i < 50 && pool.openResponses > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(pool.openResponses, 0);
   } finally { proxy.close(); }
 });
 

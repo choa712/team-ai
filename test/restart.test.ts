@@ -178,19 +178,19 @@ test('doctor reports a supervise and a relay on another build as problems', asyn
 
 test('the relay stops only when it relays nothing, and marks itself in the same step', () => {
   let stops = 0; const stop = (): void => { stops++; };
-  const busy = [{ inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 }, { inFlightProxied: 2, stopping: false, refreshesUnderWay: 0 }];
+  const busy = [{ openResponses: 0, stopping: false, refreshesUnderWay: 0 }, { openResponses: 2, stopping: false, refreshesUnderWay: 0 }];
   const refused = stopIfIdle(busy, stop);
   assert.deepEqual([refused.status, refused.body.stopped, refused.body.inflight, refused.then], [200, false, 2, undefined]);
   assert.ok(busy.every((pool) => !pool.stopping), 'a busy relay goes on admitting requests');
-  const idle = [{ inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 }, { inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 }];
-  const renewing = [{ inFlightProxied: 0, stopping: false, refreshesUnderWay: 1 }];
+  const idle = [{ openResponses: 0, stopping: false, refreshesUnderWay: 0 }, { openResponses: 0, stopping: false, refreshesUnderWay: 0 }];
+  const renewing = [{ openResponses: 0, stopping: false, refreshesUnderWay: 1 }];
   const waits = stopIfIdle(renewing, stop);
   assert.deepEqual([waits.body.stopped, waits.body.refreshing, waits.then, renewing[0]!.stopping], [false, 1, undefined, false], 'a token refresh under way is not idle');
   const agreed = stopIfIdle(idle, stop);
   assert.deepEqual([agreed.status, agreed.body.stopped], [200, true]);
   assert.ok(idle.every((pool) => pool.stopping), 'what arrives after the answer is refused, not started');
   assert.equal(stops, 0, 'the stop starts after the answer is written'); agreed.then?.(); assert.equal(stops, 1);
-  const starting = stopIfIdle(idle.map(() => ({ inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 })), null);
+  const starting = stopIfIdle(idle.map(() => ({ openResponses: 0, stopping: false, refreshesUnderWay: 0 })), null);
   assert.deepEqual([starting.status, starting.body.stopped], [503, false]);
 });
 

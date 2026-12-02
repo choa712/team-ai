@@ -146,6 +146,10 @@ export class AccountPool {
   // (the main port and its legacy aliases). Admission control reads it before
   // buffering a body, so a flood of local clients cannot pin unbounded memory.
   inFlightProxied = 0;
+  // Responses not yet closed, on every proxy of this pool: from the moment a request arrives until its
+  // response has been written out or its connection is gone. inFlightProxied ends when dispatch returns, which
+  // is before a slow client has read the body; a relay asked to stop while idle counts these instead.
+  openResponses = 0;
   // Set once the relay has agreed to stop while idle (POST /stop-if-idle): a request that arrives after that
   // answer is refused as retryable rather than started and cut by the shutdown. Any shutdown sets it: the
   // refresh sweep starts no further account once it is set.

@@ -248,8 +248,8 @@ export async function runServer(): Promise<void> {
       return;
     }
     // Stop, but only when no request is being relayed (`teamai update` restarting a relay on an old build,
-    // restart.ts). The count is every request the proxies have admitted and not finished, body upload and
-    // retry waits included, not the per-account figure /usage shows. The look and the stop are one
+    // restart.ts). The count is every response the proxies have not closed yet, body upload, retry waits and
+    // a slow client's read included, not the per-account figure /usage shows. The look and the stop are one
     // synchronous step: nothing can be admitted between them, and a request that arrives after the answer
     // gets a retryable 503 instead of being cut. The stop is the SIGTERM one: it drains, waits for token
     // refreshes under way and saves. ?supervisor=exit ends on SUPERVISOR_EXIT_CODE, which tells the
@@ -321,9 +321,10 @@ export const SUPERVISOR_EXIT_CODE = 75;
 // POST /stop-if-idle, as one synchronous step: the count of requests admitted and not finished, and when it
 // is 0, the mark that makes the proxies refuse what arrives next. `then` starts the stop once the answer is written.
 // A relay still starting (no stop to run yet) answers 503 and changes nothing.
-export function stopIfIdle(pools: Array<Pick<AccountPool, 'inFlightProxied' | 'stopping' | 'refreshesUnderWay'>>, stop: (() => void) | null): { status: number; body: Record<string, unknown>; then?: () => void } {
+export function stopIfIdle(pools: Array<Pick<AccountPool, 'openResponses' | 'stopping' | 'refreshesUnderWay'>>, stop: (() => void) | null): { status: number; body: Record<string, unknown>; then?: () => void } {
   if (!stop) return { status: 503, body: { stopped: false, starting: true } };
-  const inflight = pools.reduce((sum, pool) => sum + pool.inFlightProxied, 0);
+  // Every response not yet closed: a request still uploading, waiting on a retry, streaming, or answered but not yet read by a slow client.
+  const inflight = pools.reduce((sum, pool) => sum + pool.openResponses, 0);
   // A token refresh under way is work too: upstream may already have rotated the token, and the answer has
   // to land and be saved. The relay does not stop around it; the caller asks again later. Once the pools are
   // marked, nothing starts another refresh (no request is admitted, the sweep takes no further account).

@@ -135,8 +135,8 @@ build in its control port's `/health` and every supervisor in
 `supervisor.json`; one that names none is older than this check and counts as
 an old build. `update` restarts them only while the relay relays no request,
 and the relay itself decides that: `POST /stop-if-idle` on the control port
-(client token) counts every request it has admitted and not finished, body
-upload and retry waits included, and when that is 0 it stops in the same
+(client token) counts every response it has not closed yet (body upload, retry
+waits and a slow client's read included) and every token refresh under way, and when that is 0 it stops in the same
 step, as it does on SIGTERM: it drains, waits for token refreshes under way
 and saves. A request that arrives after that answer gets a retryable 503
 (`x-teamai-503-reason: relay_restarting`). `update` signals no process:
