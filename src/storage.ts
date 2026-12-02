@@ -220,7 +220,13 @@ export async function putManagedAccount(provider: ProviderId, accountKeyValue: s
       ? { ...held, accessToken: credential.accessToken, expiresAt: credential.expiresAt, refreshToken: null, accountId: held.accountId || credential.accountId }
       : { ...credential, refreshToken: null };
     await saveCredentials(credentials);
-    await saveConfig(config);
+    // config.json not written: the login file goes back as it was, so a local login is never left
+    // without its refresh token on an account config.json does not mark server-managed.
+    try { await saveConfig(config); } catch (error) {
+      if (held) credentials[credentialId] = held; else delete credentials[credentialId];
+      await saveCredentials(credentials).catch(() => undefined);
+      throw error;
+    }
     return account;
   });
 }

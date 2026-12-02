@@ -89,7 +89,10 @@ export async function runServer(): Promise<void> {
   // when a blip had to be traced.
   const pendingLog: string[] = [];
   let saveGeneration = 0;
-  const persistNow = async (): Promise<boolean> => {
+  // A save takes its turn with the pool updates (/sync, POST /managed): none falls between a server
+  // login landing in memory and its files, so none can adopt or write the token it replaces.
+  const persistNow = (): Promise<boolean> => poolTurn(saveNow);
+  const saveNow = async (): Promise<boolean> => {
     const generation = ++saveGeneration; const current = (): boolean => generation === saveGeneration;
     const snapshot = await readCredentialsText(); const updated = (snapshot ? JSON.parse(snapshot) : {}) as Record<string, OAuthCredential>;
     const adopted = pools.reduce((n, p) => n + p.adoptCredentials(updated), 0); if (adopted) record(`Adopted ${adopted} re-logged credential(s)`, true);
@@ -252,7 +255,7 @@ export async function runServer(): Promise<void> {
     // server gives this PC to the relay, which alone writes credentials.json, or tells it to forget one.
     if (req.method === 'POST' && url.pathname === '/managed') {
       const answer = await landManaged(pools, req).catch((error: Error) => ({ status: 500, body: { error: 'failed' }, note: `POST /managed failed: ${error.message}` }));
-      if (answer.status === 200) { await persistNow(); persist(answer.note, true); }
+      if (answer.status === 200) { await persistNow().catch((error: Error) => console.log(`[TeamAI] save after POST /managed failed: ${error.message}`)); persist(answer.note, true); }
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       return;
     }
@@ -268,7 +271,7 @@ export async function runServer(): Promise<void> {
       // An account handed over to TeamAI Cloud (`teamai cloud upload`) stops renewing at this sync; a
       // renewal already under way lands first and is on disk before the answer, so the refresh token
       // the upload reads next is the last one this relay will ever hold (4.18.7, 4.18.8).
-      if (await Promise.all(pools.map((p) => p.settleManagedRefreshes())).then((held) => held.some(Boolean))) await persistNow();
+      if (await Promise.all(pools.map((p) => p.settleManagedRefreshes())).then((held) => held.some(Boolean))) await persistNow().catch((error: Error) => console.log(`[TeamAI] save after POST /sync failed: ${error.message}`));
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(result));
       return;
