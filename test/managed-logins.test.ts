@@ -481,9 +481,12 @@ test('a save between the relay writing a server token and its sync takes the new
   assert.equal(pool.accounts[0]!.credential.refreshToken, null);
   // A login landing in memory before the files: the new token, no refresh token, server-managed.
   const separate = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
-  assert.equal(separate.takeManaged('codex:m', { accessToken: 'landed', expiresAt: old.expiresAt - 60_000, managed: { version: 3, serverId: randomUUID(), cloudId: randomUUID() } }), true);
+  const back = separate.takeManaged('codex:m', { accessToken: 'landed', expiresAt: old.expiresAt - 60_000, managed: { version: 3, serverId: randomUUID(), cloudId: randomUUID() } });
   assert.deepEqual([separate.accounts[0]!.credential.accessToken, separate.accounts[0]!.credential.refreshToken, separate.accounts[0]!.managed?.version], ['landed', null, 3]);
-  assert.equal(separate.takeManaged('codex:other', { managed: { version: 1 } }), false);
+  // The files could not be written: memory goes back, the refresh token with it.
+  back!();
+  assert.deepEqual([separate.accounts[0]!.credential.accessToken, separate.accounts[0]!.credential.refreshToken, separate.accounts[0]!.managed], [old.accessToken, 'r', undefined]);
+  assert.equal(separate.takeManaged('codex:other', { managed: { version: 1 } }), null);
   // An account renewed here keeps the rule it had: only a later expiry is taken.
   const local = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
   assert.equal(local.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', refreshToken: 'r2', expiresAt: old.expiresAt - 60_000 } }), 0);

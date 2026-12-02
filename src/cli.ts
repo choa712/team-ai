@@ -16,7 +16,7 @@ import { launchCommand } from './launch.js';
 import { isRedactLevel } from './redact.js';
 import { autostartOff, autostartOn, autostartStatus, setupAutostart } from './autostart.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
-import { cloudStatus, linkCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
+import { cloudStatus, linkCloud, loadCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
 import { uploadLogin } from './managed-logins.js';
 import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
 import { hasServableAccount, ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
@@ -294,10 +294,13 @@ async function ensureServer(): Promise<void> {
 // Open it without the relay then: adding an account starts it (tui.ts restartDaemon).
 // A login file that cannot be read is not "no account": start the relay as
 // before, so its own error (it reads the same file) is what the user sees.
+// A PC linked to TeamAI Cloud starts it with none: company accounts arrive
+// through it (runtime.ts POST /managed), and the relay starts without one there.
 async function ensureServerForDashboard(): Promise<void> {
   const credentials = await loadCredentials().catch(() => null);
-  if (credentials === null || hasServableAccount((await loadConfig()).accounts, credentials)) await ensureServer();
+  if (credentials === null || hasServableAccount((await loadConfig()).accounts, credentials) || await cloudLinked()) await ensureServer();
 }
+const cloudLinked = (): Promise<boolean> => loadCloud().then((store) => !!store?.collectorId, () => false);
 
 // A relay started before this provider had any account does not listen for it
 // (runtime.ts skips empty pools); say so instead of a bare connection refused.

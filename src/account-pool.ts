@@ -486,14 +486,17 @@ export class AccountPool {
   get refreshesUnderWay(): number { return this.refreshes.size; }
   // A server-managed login landing (POST /managed): the account in memory takes it before the files
   // are written, so a save that runs in between already writes the new token, and never the refresh
-  // token it replaces. False when this pool does not hold the account (a new one comes in at the sync).
-  takeManaged(credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<StoredAccount['managed']> }): boolean {
+  // token it replaces. Answers how to put it back if the files then fail to be written; null when this
+  // pool does not hold the account (a new one comes in at the sync).
+  takeManaged(credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<StoredAccount['managed']> }): (() => void) | null {
     const live = this.accounts.find((a) => a.credentialId === credentialId);
-    if (!live) return false;
-    live.credential = { ...live.credential, ...(change.accessToken ? { accessToken: change.accessToken, expiresAt: change.expiresAt ?? null } : {}), refreshToken: null };
+    if (!live) return null;
+    const before = { credential: live.credential, managed: live.managed, error: live.error, errorKind: live.errorKind };
+    const landed = { ...live.credential, ...(change.accessToken ? { accessToken: change.accessToken, expiresAt: change.expiresAt ?? null } : {}), refreshToken: null };
+    live.credential = landed;
     live.managed = change.managed;
     if (live.errorKind !== 'blocked') AccountPool.clearError(live);
-    return true;
+    return () => { if (live.credential === landed) Object.assign(live, before); };
   }
   // Wait out any renewal still under way for a server-managed (or handed-over) account; true when the
   // pool holds one, so the caller saves before it answers.

@@ -376,8 +376,13 @@ function poolTurn<T>(fn: () => Promise<T>): Promise<T> {
 // POST /managed in one turn: memory, files, then the pools take the files, with no other update between.
 function landManaged(pools: AccountPool[], req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; note: string }> {
   return poolTurn(async () => {
-    const answer = await serveManaged(req, (credentialId, change) => { for (const pool of pools) pool.takeManaged(credentialId, change); });
-    if (answer.status === 200) await applyFiles(pools);
+    // If the files cannot be written, memory goes back as it was: a refused landing changes nothing.
+    const undo: Array<() => void> = [];
+    let answer: Awaited<ReturnType<typeof serveManaged>>;
+    try { answer = await serveManaged(req, (credentialId, change) => { for (const pool of pools) { const back = pool.takeManaged(credentialId, change); if (back) undo.push(back); } }); }
+    catch (error) { for (const back of undo) back(); throw error; }
+    if (answer.status !== 200) { for (const back of undo) back(); return answer; }
+    await applyFiles(pools);
     return answer;
   });
 }

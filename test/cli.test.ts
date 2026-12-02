@@ -3,6 +3,7 @@ import { access, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
@@ -49,6 +50,27 @@ test('start with no account opens the dashboard without starting the relay', asy
   assert.doesNotMatch(result.stderr, /No accounts configured|did not start|did not bring the server up/);
   await assert.rejects(access(join(home, 'server-start.log')));
   await assert.rejects(access(join(home, 'server.json')));
+});
+
+// A PC linked to TeamAI Cloud with no account yet starts the relay: its company
+// accounts arrive through it. Here the relay's Claude port is taken, so the start
+// fails at once and nothing keeps running; what matters is that it was tried.
+test('start on a PC linked to TeamAI Cloud with no account yet still starts the relay', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'teamai-cli-start-linked-'));
+  const taken = createServer(); await new Promise<void>((resolve) => taken.listen(0, '127.0.0.1', resolve));
+  const port = (taken.address() as { port: number }).port;
+  try {
+    await writeFile(join(home, 'config.json'), JSON.stringify({ version: 1, proxy: { host: '127.0.0.1', claudePort: port, codexPort: port, grokPort: port, controlPort: port, clientToken: 'tai-test' }, accounts: [] }));
+    await writeFile(join(home, 'credentials.json'), '{}');
+    await writeFile(join(home, 'teamai-cloud.json'), JSON.stringify({ version: 1, origin: 'https://teamai.example.com', publicKey: 'p', privateKey: 'k', collectorId: `col_${'0'.repeat(32)}`, reportSeq: 0, eventSeq: 0, eventCursor: 0, events: [], results: [], quarantine: [], quarantined: 0, cmdSeqs: {}, commands: [] }));
+    const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+    const result = spawnSync(process.execPath, ['--import', 'tsx', cli, 'start'], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', env: { ...process.env, TEAMAI_HOME: home }, timeout: 30_000,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TeamAI server did not start/);
+    await access(join(home, 'server-start.log'));
+  } finally { await new Promise<void>((resolve) => taken.close(() => resolve())); }
 });
 
 // An unreadable login file is not "no account": start tries the relay as
