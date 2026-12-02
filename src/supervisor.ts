@@ -2,9 +2,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWrite, loadConfig, paths } from './storage.js';
-import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile } from './runtime.js';
+import { ownsServerPid, probeServer, recordedServerPid, releaseServerFile, SUPERVISOR_EXIT_CODE } from './runtime.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { recordedCloudRunPid, runCloudLoop } from './cloud.js';
+import { packageVersion, SERVER_VERSION } from './version.js';
 
 const numberFromEnv = (name: string, fallback: number): number => {
   const parsed = Number(process.env[name]);
@@ -83,10 +84,13 @@ export function isSupervisorCommandLine(line: string | null): boolean {
 }
 
 // supervisor.json as stored: its text, and the pid and timestamp when it parses.
-async function readRecord(): Promise<{ raw: string; pid: number | null; startedAt: unknown } | null> {
+async function readRecord(): Promise<{ raw: string; pid: number | null; startedAt: unknown; version: string | null } | null> {
   let raw: string;
   try { raw = await readFile(paths().supervisor, 'utf8'); } catch { return null; }
-  try { const value = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown }; return { raw, pid: Number.isInteger(value.pid) ? value.pid as number : null, startedAt: value.startedAt }; } catch { return { raw, pid: null, startedAt: undefined }; }
+  try {
+    const value = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown; version?: unknown };
+    return { raw, pid: Number.isInteger(value.pid) ? value.pid as number : null, startedAt: value.startedAt, version: typeof value.version === 'string' && SERVER_VERSION.test(value.version) ? value.version : null };
+  } catch { return { raw, pid: null, startedAt: undefined, version: null }; }
 }
 
 // The running supervisor, or null. A live pid is not enough: after a crash the
@@ -101,6 +105,15 @@ export async function recordedSupervisorPid(): Promise<number | null> {
   if (record.pid === process.pid) return record.pid;
   const started = startedBy(record.pid, record.startedAt);
   return (started ?? isSupervisorCommandLine(processCommandLine(record.pid))) ? record.pid : null;
+}
+
+// The running supervisor and the build it wrote into its record as it started (restart.ts). A supervisor from
+// before builds were recorded has none (null): it is older than any build that can ask.
+export async function recordedSupervisorBuild(): Promise<{ pid: number; version: string | null } | null> {
+  const pid = await recordedSupervisorPid();
+  if (!pid) return null;
+  const record = await readRecord();
+  return { pid, version: record?.pid === pid ? record.version : null };
 }
 
 // The process that sends TeamAI Cloud reports, or null: a supervisor, or
@@ -121,7 +134,8 @@ export class SupervisorRunningError extends Error {
 export async function claimSupervisorRecord(pid: number = process.pid): Promise<void> {
   const path = paths().supervisor;
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const body = JSON.stringify({ pid, startedAt: new Date().toISOString() });
+  // version: the build this supervisor runs for as long as it lives, whatever `teamai update` puts on disk meanwhile.
+  const body = JSON.stringify({ pid, startedAt: new Date().toISOString(), version: await packageVersion() });
   const exclusive = async (): Promise<boolean> => {
     try { await writeFile(path, body, { flag: 'wx', mode: 0o600 }); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; return false; }
   };
@@ -250,6 +264,10 @@ export async function runSupervisor(cliPath: string, options: { signal?: AbortSi
         console.error(`[TeamAI] supervisor restarting unhealthy server pid=${child.pid ?? 'unknown'}`);
         await terminate(child, stopGraceMs);
       } else await ended;
+      // The relay was asked to stop while idle by `teamai update` and to take its supervisor with it
+      // (runtime.ts /stop-if-idle?supervisor=exit): this supervisor runs a build older than the one on disk.
+      // It ends here, before any next relay, and what started it (launchd, the sign-in task) starts the new build.
+      if (!stopping && child.exitCode === SUPERVISOR_EXIT_CODE) { console.error('[TeamAI] supervisor: the relay stopped for an update and asked this supervisor to end; ending so the new build is started'); break; }
       if (!stopping) { await wait(backoffMs); backoffMs = Math.min(backoffMs * 2, maxBackoffMs); }
     }
   } finally {

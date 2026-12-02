@@ -10,6 +10,7 @@ import { appendLog, defaultConfig, loadConfig, loadCredentials, loadState, paths
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
+import { packageVersion, SERVER_VERSION } from './version.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
@@ -205,13 +206,16 @@ export async function runServer(): Promise<void> {
   // Local control channel: the TUI runs in a separate process, so a fleet-wide
   // quota re-measure (R) has to reach the pools living here. Bound to the proxy
   // host and gated by the same client token as the proxies.
+  // The shutdown below, once it exists: POST /stop-if-idle runs it, with the exit code to end on. Null while the relay is still starting.
+  let stopIdle: ((code: number) => void) | null = null;
   const control = createServer(async (req, res) => {
     const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || '';
     if (!secureEqual(token, config.proxy.clientToken)) { res.writeHead(401).end('{}'); return; }
     if (req.url === '/health') {
       const healthy = listenersHealthy(servers);
       res.writeHead(healthy ? 200 : 503, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid }));
+      // version: the build this process runs, so doctor and `teamai update` can tell a relay that outlived an update (restart.ts).
+      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid, version: await packageVersion() }));
       return;
     }
     // Read-only usage report for other sessions and scripts. Answered before
@@ -238,6 +242,22 @@ export async function runServer(): Promise<void> {
       if (result.added || result.removed) persist(`Fleet updated: ${result.added} added, ${result.removed} removed`, true);
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(result));
+      return;
+    }
+    // Stop, but only when no request is being relayed (`teamai update` restarting a relay on an old build,
+    // restart.ts). The count is every response the proxies have not closed yet, body upload, retry waits and
+    // a slow client's read included, not the per-account figure /usage shows. The look and the stop are one
+    // synchronous step: nothing can be admitted between them, and a request that arrives after the answer
+    // gets a retryable 503 instead of being cut. Token refreshes count too: none may be under way, and none
+    // starts afterwards. The stop itself is the SIGTERM one, unchanged: it drains and saves. ?supervisor=exit ends on SUPERVISOR_EXIT_CODE, which tells the
+    // supervisor that started this relay to end too rather than start the next one (supervisor.ts).
+    if (req.method === 'POST' && url.pathname === '/stop-if-idle') {
+      const stop = stopIdle; const code = url.searchParams.get('supervisor') === 'exit' ? SUPERVISOR_EXIT_CODE : 0;
+      // The caller names the relay it looked at; a relay that replaced it meanwhile is not the one it meant.
+      if (url.searchParams.get('pid') !== String(process.pid)) { res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ stopped: false, pid: process.pid })); return; }
+      const answer = stopIfIdle(pools, stop ? () => stop(code) : null);
+      res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
+      answer.then?.();
       return;
     }
     if (!req.url?.startsWith('/probe')) { res.writeHead(404).end('{}'); return; }
@@ -270,7 +290,7 @@ export async function runServer(): Promise<void> {
   // will not start a replacement until this process exits. Give drains a
   // moment, then cut what is left: the cut client retries, the rest reconnect
   // to the new process seconds later.
-  const shutdown = async (): Promise<void> => {
+  const shutdown = async (code = 0): Promise<void> => {
     clearInterval(profileTimer); clearInterval(lapsedTimer); if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     const drained = Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await Promise.race([drained, new Promise<void>((resolve) => setTimeout(resolve, DRAIN_MS).unref())]);
@@ -280,9 +300,34 @@ export async function runServer(): Promise<void> {
     // rather than the deferred retry a running server would make.
     await drained; await bounded(saving, SHUTDOWN_SAVE_MS);
     const finalSave = async (): Promise<void> => { for (let attempt = 0; attempt < 3 && !await persistNow(); attempt++); };
-    await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(0);
+    await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(code);
   };
-  process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+  // Run once, whoever asks first: a signal, or /stop-if-idle followed by the supervisor's own SIGTERM.
+  let stopped: Promise<void> | null = null;
+  const stopOnce = (code = 0): void => { stopped ??= shutdown(code); };
+  stopIdle = stopOnce;
+  process.on('SIGINT', () => stopOnce()); process.on('SIGTERM', () => stopOnce());
+}
+
+// The exit code of a relay that stopped because `teamai update` asked it to and wants its supervisor gone
+// with it (EX_TEMPFAIL: nothing failed, come back later). A supervisor that sees it ends instead of starting
+// the next relay, so whatever starts supervisors (launchd, Windows' sign-in task) starts the new build.
+export const SUPERVISOR_EXIT_CODE = 75;
+
+// POST /stop-if-idle, as one synchronous step: the count of requests admitted and not finished, and when it
+// is 0, the mark that makes the proxies refuse what arrives next. `then` starts the stop once the answer is written.
+// A relay still starting (no stop to run yet) answers 503 and changes nothing.
+export function stopIfIdle(pools: Array<Pick<AccountPool, 'openResponses' | 'stopping' | 'refreshesUnderWay'>>, stop: (() => void) | null): { status: number; body: Record<string, unknown>; then?: () => void } {
+  if (!stop) return { status: 503, body: { stopped: false, starting: true } };
+  // Every response not yet closed: a request still uploading, waiting on a retry, streaming, or answered but not yet read by a slow client.
+  const inflight = pools.reduce((sum, pool) => sum + pool.openResponses, 0);
+  // A token refresh under way is work too: upstream may already have rotated the token, and the answer has
+  // to land and be saved. The relay does not stop around it; the caller asks again later. Once the pools are
+  // marked, nothing starts another refresh (no request is admitted, the sweep takes no further account).
+  const refreshing = pools.reduce((sum, pool) => sum + pool.refreshesUnderWay, 0);
+  if (inflight > 0 || refreshing > 0) return { status: 200, body: { stopped: false, inflight, refreshing, pid: process.pid } };
+  for (const pool of pools) pool.stopping = true;
+  return { status: 200, body: { stopped: true, inflight: 0, pid: process.pid }, then: stop };
 }
 
 // POST /sync: take config.json and credentials.json into the pools without
@@ -350,6 +395,20 @@ async function healthPid(config: TeamAIConfig, timeoutMs = 1_000): Promise<numbe
     if (response.status !== 200 && response.status !== 503) return null;
     const value = await response.json() as { pid?: unknown };
     return Number.isInteger(value.pid) ? value.pid as number : null;
+  } catch { return null; }
+}
+
+// The relay that answers authenticated /health, healthy or degraded, and the build it names. A relay from before
+// builds were named answers without one (null): it is older than any build that can ask.
+export async function runningRelayBuild(timeoutMs = 1_000): Promise<{ pid: number; version: string | null } | null> {
+  try {
+    const config = await loadConfig();
+    const port = config.proxy.controlPort ?? config.proxy.claudePort + 100;
+    const response = await fetch(`http://${config.proxy.host}:${port}/health`, { headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status !== 200 && response.status !== 503) return null;
+    const value = await response.json() as { pid?: unknown; version?: unknown };
+    if (!Number.isInteger(value.pid)) return null;
+    return { pid: value.pid as number, version: typeof value.version === 'string' && SERVER_VERSION.test(value.version) ? value.version : null };
   } catch { return null; }
 }
 

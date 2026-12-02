@@ -146,6 +146,14 @@ export class AccountPool {
   // (the main port and its legacy aliases). Admission control reads it before
   // buffering a body, so a flood of local clients cannot pin unbounded memory.
   inFlightProxied = 0;
+  // Responses not yet closed, on every proxy of this pool: from the moment a request arrives until its
+  // response has been written out or its connection is gone. inFlightProxied ends when dispatch returns, which
+  // is before a slow client has read the body; a relay asked to stop while idle counts these instead.
+  openResponses = 0;
+  // Set once the relay has agreed to stop while idle (POST /stop-if-idle): a request that arrives after that
+  // answer is refused as retryable rather than started and cut by the shutdown, and no token refresh starts
+  // (the relay agreed with none under way, so none can be cut by its exit). A stop by signal does not set it.
+  stopping = false;
 
   // A per-account concurrency cap of 0 means unlimited.
   private atConcurrencyCap(account: RuntimeAccount): boolean {
@@ -449,6 +457,9 @@ export class AccountPool {
     if (!force && account.credential.expiresAt && account.credential.expiresAt > Date.now() + 5 * 60_000) return;
     const existing = this.refreshes.get(account.id);
     if (existing) return existing;
+    // A stopping relay starts no refresh, whoever asks (a draining request, the usage read, the sweep): its
+    // answer could land after the last save, and the refresh token it replaced would already be spent.
+    if (this.stopping) return;
     // A new token does not lift an organization's OAuth block: only an answer does.
     // A re-login can replace the credential while this runs; that newer one
     // stays, rather than being overwritten by a result for the old one.
@@ -459,6 +470,8 @@ export class AccountPool {
     return promise;
   }
 
+  // How many token refreshes are under way: a relay asked to stop while idle is not idle during one.
+  get refreshesUnderWay(): number { return this.refreshes.size; }
   // Keep idle accounts' refresh-token chains rotating. Ordinary traffic sticks
   // to a few accounts and warm-up deliberately never refreshes, so an account
   // no one has used can sit until its access token lapses — and once the
@@ -483,6 +496,7 @@ export class AccountPool {
         : (a.error !== null && a.errorKind !== 'blocked') || a.credential.expiresAt === null || a.credential.expiresAt < now + 5 * 60_000));
       const sweep: RefreshSweep = { healed: 0, failed: 0, unreachable: 0, outcomes: [] };
       for (const account of due) {
+        if (this.stopping) break;
         const started = account.credential;
         // Force when the account errored or its expiry is unknown: refresh()'s
         // own gate skips a token that still looks valid, but an errored account

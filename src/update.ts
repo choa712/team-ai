@@ -3,8 +3,9 @@
 // longer runs `git pull` and then the install script by hand (a pull alone
 // leaves the old build: dist/ is not in the repository). It fetches from no
 // other remote, moves fast-forward only (never reset, force or rebase), and
-// refuses while tracked files have uncommitted changes. It does not restart
-// the relay: that would cut the sessions going through it. `teamai doctor`
+// refuses while tracked files have uncommitted changes. What still runs the old
+// build afterwards is restart.ts' to restart, and only while the relay handles
+// no request: anything else would cut the sessions going through it. `teamai doctor`
 // and `teamai update --check` say whether main has a newer commit
 // (updateNotice), asking with `git ls-remote`, which changes nothing here.
 //
@@ -18,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import type { DoctorLine } from './doctor.js';
 import { findOnPath } from './launch.js';
 import { startedBy, withFileLock } from './process-identity.js';
-import { formatVersion, readBuildInfo, shortCommit, type BuildInfo } from './version.js';
+import { formatVersion, packageVersion, readBuildInfo, shortCommit, type BuildInfo } from './version.js';
 
 export const REPO = 'choa712/team-ai';
 const REPO_URL = 'https://github.com/choa712/team-ai.git';
@@ -144,6 +145,10 @@ async function trackedChanges(root: string, env: NodeJS.ProcessEnv): Promise<str
 const buildFile = (root: string): string => join(root, 'dist', 'build-info.json');
 const builtAt = (root: string, build: BuildInfo | null, commit: string): boolean => build?.commit === commit && !build.dirty && existsSync(join(root, 'dist', 'src', 'cli.js'));
 const buildText = (build: BuildInfo | null): string => (build ? `${shortCommit(build.commit)}${build.dirty ? ', 바뀐 파일이 있던 빌드' : ''}` : '기록 없음');
+// The build on disk now, as `teamai --version` of a new process would print it. A process that outlived an
+// update (the updater itself, a supervise) still names its own through packageVersion(); with no install
+// folder (a source run) that is all there is.
+export async function installedVersion(root: string | null): Promise<string> { return root ? rootVersion(root) : packageVersion(); }
 async function rootVersion(root: string): Promise<string> {
   let version = '0.0.0';
   try { const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { version?: unknown }; if (typeof pkg.version === 'string') version = pkg.version; } catch { /* unreadable: the placeholder */ }

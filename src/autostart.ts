@@ -36,6 +36,7 @@ export const TASK_LABEL = 'TeamAI Supervise';
 // One task per Windows user, named as OneDrive names its own: the SID keeps two users of one PC apart and is plain ASCII.
 export const taskName = (sid: string): string => `${TASK_LABEL}-${sid}`;
 const LABEL = 'com.teamai.proxy';
+export const LAUNCHD_LABEL = LABEL;
 const FIX = 'teamai autostart on';
 
 export interface RunResult { code: number; out: string; err: string }
@@ -207,6 +208,33 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
 }
 
+// For restart.ts: whether the process with this command line is this user's task's own copy, for this data folder.
+// The task's arguments (after conhost's --headless) must be what the process runs, quotes and case aside, and
+// the data folder the task names (--teamai-home, or none) must be the one this window uses: a supervise started
+// by hand with --keep-relay, from another install or for another folder, is not the task's and would not come
+// back when the task is started. False when the task is missing, switched off, or cannot be read.
+export async function taskRunsProcess(commandLine: string | null, options: AutostartOptions = {}): Promise<boolean> {
+  if ((options.platform ?? process.platform) !== 'win32' || !commandLine) return false;
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  try {
+    const queried = await run(system32(env, 'schtasks.exe'), ['/Query', '/TN', taskName(await userSid(run, env)), '/XML']);
+    const text = queried.out.replace(/\0/g, '');
+    if (queried.code !== 0 || /<Enabled>\s*false\s*<\/Enabled>/i.test(text)) return false;
+    const written = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
+    if (!written) return false;
+    const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    // The program the task runs must be the conhost.exe autostartOn writes: a task whose program was changed
+    // (or points nowhere) may not bring the supervise back, so this one is not stopped for it.
+    const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1];
+    if (!command || plain(command) !== plain(system32(env, 'conhost.exe'))) return false;
+    const task = plain(written).replace(/^--headless /, '');
+    if (!KEEP_RELAY.test(task) || !plain(commandLine).endsWith(task)) return false;
+    const here = env.TEAMAI_HOME ? win32.resolve(env.TEAMAI_HOME) : env.XDG_CONFIG_HOME ? win32.resolve(env.XDG_CONFIG_HOME, 'teamai') : null;
+    const named = / --teamai-home (.+)$/.exec(task)?.[1] ?? null;
+    return here === null ? named === null : named === here.toLowerCase();
+  } catch { return false; }
+}
+
 // The rule for a stopped setup (Ctrl-C): every schtasks call that changes
 // something (/Create, /Run) goes through here, which looks at the signal right
 // before the call with nothing awaited in between, so no call starts after a
@@ -230,7 +258,7 @@ const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가
 // stops a relay it did not start; the scheduler starts no second copy of the task.
 // What shows the task's copy is up: it holds the supervisor record, or, behind a
 // supervisor started otherwise, it stands by and names itself (standingByPid).
-const KEEP_RELAY = /(?:^|\s)supervise\s+--keep-relay(?:\s|$)/;
+export const KEEP_RELAY = /(?:^|\s)supervise\s+--keep-relay(?:\s|$)/;
 async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<AutostartResult> {
   const done = (ok: boolean, line: string): AutostartResult => ({ ok, lines: [`${registered}. ${line}`] });
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;
@@ -310,6 +338,14 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
   return startNow(registered, options, run, schtasks, name);
+}
+
+// Starts this user's existing task now, without registering it again (restart.ts after an update): the task as it
+// is, whatever the user changed in it, and nothing a policy that forbids registering could refuse.
+export async function autostartRun(options: AutostartOptions = {}): Promise<AutostartResult> {
+  if ((options.platform ?? process.platform) !== 'win32') return { ok: false, lines: ['teamai autostart 의 로그인 작업은 Windows 에만 있습니다.'] };
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  return startNow(`작업 스케줄러의 "${TASK_LABEL}" 를 다시 띄웁니다`, options, run, system32(env, 'schtasks.exe'), taskName(await userSid(run, env)));
 }
 
 export async function autostartOff(options: AutostartOptions = {}): Promise<AutostartResult> {

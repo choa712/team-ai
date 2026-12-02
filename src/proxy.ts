@@ -40,6 +40,8 @@ function sessionKey(provider: Provider, req: IncomingMessage, body: Buffer): str
 
 export function createProxy(pool: AccountPool, clientToken: string, onChange: (event?: string) => void, capacity?: () => number): Server {
   return createServer(async (req, res) => {
+    // Counted until the response is closed (written out, or the connection gone), whatever the answer is.
+    pool.openResponses++; res.once('close', () => { pool.openResponses--; });
     try {
       if (!authorized(req, clientToken)) return json(res, 401, { error: 'Unauthorized local client' });
       const path = pool.provider.normalizePath(req.url || '/');
@@ -48,6 +50,7 @@ export function createProxy(pool: AccountPool, clientToken: string, onChange: (e
       // so a flood of local clients could otherwise pin one 32 MB buffer each.
       // The counter lives on the pool so the main port and its legacy aliases
       // share one budget. Drain the request first or the socket leaks.
+      if (pool.stopping) { req.resume(); return json(res, 503, { error: `${pool.provider.label} relay is restarting` }, { 'retry-after': '2', 'x-teamai-503-reason': 'relay_restarting' }); }
       if (capacity && pool.inFlightProxied >= capacity()) {
         req.resume();
         return json(res, 429, { error: `${pool.provider.label} relay is at capacity` }, { 'retry-after': '5', 'x-teamai-429-reason': 'concurrency_saturated' });

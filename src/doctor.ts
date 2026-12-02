@@ -17,7 +17,8 @@ import { recordedServerPid, runningPid } from './runtime.js';
 import { loadState, paths } from './storage.js';
 import { recordedSupervisorPid, reportingPid } from './supervisor.js';
 import type { TeamAIConfig } from './types.js';
-import { installRoot, updateNotice } from './update.js';
+import { runningBuilds, staleLines, type Running } from './restart.js';
+import { installedVersion, installRoot, updateNotice } from './update.js';
 import { packageVersion } from './version.js';
 
 export type DoctorLevel = 'ok' | 'info' | 'wait' | 'problem';
@@ -71,13 +72,18 @@ export async function checkInstall(): Promise<DoctorLine[]> {
   return lines;
 }
 
-async function checkRelay(): Promise<DoctorLine> {
+// installed: the build on disk. A relay or a supervise that outlived `teamai update` runs another one (restart.ts),
+// and what the update brought does not run until it is restarted: each is a problem line of its own.
+async function checkRelay(installed: string, builds: () => Promise<Running>): Promise<DoctorLine[]> {
   const recorded = await recordedServerPid();
-  if (!recorded) return { level: 'problem', area: '중계', text: '꺼져 있습니다', fix: 'teamai start (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)' };
+  const running = await builds();
+  const stale = staleLines(running, installed).map((line): DoctorLine => ({ level: 'problem', area: '중계', ...line }));
+  if (!recorded) return [{ level: 'problem', area: '중계', text: '꺼져 있습니다', fix: 'teamai start (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)' }, ...stale];
   const healthy = await runningPid();
-  if (!healthy) return { level: 'problem', area: '중계', text: `중계(pid ${recorded})가 응답하지 않습니다`, fix: 'teamai restart' };
+  if (!healthy) return [{ level: 'problem', area: '중계', text: `중계(pid ${recorded})가 응답하지 않습니다`, fix: 'teamai restart' }, ...stale];
+  if (stale.length) return stale;
   const supervisor = await recordedSupervisorPid();
-  return { level: 'ok', area: '중계', text: `실행 중 (pid ${healthy}${supervisor ? `, supervise pid ${supervisor}` : ''})` };
+  return [{ level: 'ok', area: '중계', text: `실행 중 (pid ${healthy}${supervisor ? `, supervise pid ${supervisor}` : ''}, 설치된 빌드와 같음)` }];
 }
 
 async function checkLogins(config: TeamAIConfig): Promise<DoctorLine[]> {
@@ -187,7 +193,8 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
 // installRoot: the checkout to look at for a newer commit; by default the one this teamai was built in (none for a source run).
 // reportingPid: what sends reports (supervisor.ts), for tests.
 // autostart: whether Windows' sign-in task exists, null off Windows or when it cannot be asked (autostart.ts), for tests.
-export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number; installRoot?: string | null; reportingPid?: () => Promise<number | null>; autostart?: () => Promise<boolean | null> }
+// installedVersion, runningBuilds: the build on disk and what the running relay and supervise name (restart.ts), for tests.
+export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number; installRoot?: string | null; reportingPid?: () => Promise<number | null>; autostart?: () => Promise<boolean | null>; installedVersion?: string; runningBuilds?: () => Promise<Running> }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine[]> {
   const lines = await checkInstall();
@@ -196,7 +203,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
   if (root) lines.push(...await updateNotice(root));
   // A missing or malformed file is reported by checkInstall; the login check needs a real one.
   const config = await readConfigFile();
-  lines.push(await checkRelay());
+  lines.push(...await checkRelay(options.installedVersion ?? await installedVersion(root), options.runningBuilds ?? runningBuilds));
   // One check failing must not take the lines already gathered with it. The error is not quoted: it can carry file contents.
   if (typeof config === 'object') {
     try { lines.push(...await checkLogins(config)); } catch { lines.push({ level: 'problem', area: '로그인', text: `계정 상태를 읽지 못했습니다 (${paths().config} 이나 ${paths().state} 의 내용이 맞지 않습니다)`, fix: 'teamai status 로 계정이 보이는지 확인하고, 보이지 않으면 teamai login 으로 다시 등록합니다', fixLabel: '할 일' }); }

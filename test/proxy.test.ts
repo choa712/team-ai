@@ -69,6 +69,49 @@ test('admission control rejects before buffering once the pool is at capacity', 
   } finally { release(); proxy.close(); upstream.close(); }
 });
 
+test('a relay that agreed to stop while idle refuses what arrives next as retryable, without counting it', async () => {
+  const provider: Provider = {
+    id: 'codex', label: 'Codex', upstreamBase: 'http://127.0.0.1:1',
+    normalizePath: () => '/codex/responses', rewriteBody: (b) => b, readQuota: () => null, refresh: async (c) => c,
+    buildHeaders: (h) => h, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }),
+  };
+  const stored: StoredAccount = { id: 'a', provider: 'codex', label: 'a', enabled: true, priority: 1, credentialId: 'a', createdAt: '' };
+  const pool = new AccountPool(provider, [stored], { a: { accessToken: 's', refreshToken: null, expiresAt: null, accountId: 'a' } }, { version: 1, accounts: {} }, 0.98, 1);
+  pool.stopping = true;
+  const proxy = createProxy(pool, 'local-secret', () => {});
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r)); const pa = proxy.address(); assert(pa && typeof pa !== 'string');
+  try {
+    const res = await fetch(`http://127.0.0.1:${pa.port}/v1/responses`, { method: 'POST', headers: { authorization: 'Bearer local-secret', 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('x-teamai-503-reason'), 'relay_restarting');
+    assert.equal(res.headers.get('retry-after'), '2');
+    assert.equal(pool.inFlightProxied, 0);
+    await res.text();
+    for (let i = 0; i < 50 && pool.openResponses > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(pool.openResponses, 0, 'a closed response is no longer counted');
+  } finally { proxy.close(); }
+});
+
+test('a response is counted as open until the client has it, also after dispatch returned', async () => {
+  const provider: Provider = {
+    id: 'codex', label: 'Codex', upstreamBase: 'http://127.0.0.1:1',
+    normalizePath: () => null, rewriteBody: (b) => b, readQuota: () => null, refresh: async (c) => c,
+    buildHeaders: (h) => h, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }),
+  };
+  const pool = new AccountPool(provider, [], {}, { version: 1, accounts: {} }, 0.98, 1);
+  const proxy = createProxy(pool, 'local-secret', () => {});
+  // Listeners run in order: this one looks right after the proxy's own handler has taken the request.
+  let seen = -1; proxy.on('request', () => { seen = pool.openResponses; });
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r)); const pa = proxy.address(); assert(pa && typeof pa !== 'string');
+  try {
+    const res = await fetch(`http://127.0.0.1:${pa.port}/nope`, { headers: { authorization: 'Bearer local-secret' } });
+    assert.equal(res.status, 404); await res.text();
+    assert.ok(seen >= 1, 'counted while the answer was on its way');
+    for (let i = 0; i < 50 && pool.openResponses > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(pool.openResponses, 0);
+  } finally { proxy.close(); }
+});
+
 test('admission control is off when no capacity function is given', async () => {
   const provider: Provider = {
     id: 'codex', label: 'Codex', upstreamBase: 'http://127.0.0.1:1',

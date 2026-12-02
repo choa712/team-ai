@@ -129,11 +129,45 @@ at `main` is still rebuilt when the build is not of that commit, which covers
 an earlier `git pull` without the install script. Installs older than this
 command update once by hand: `git pull`, then the install script.
 
-The running relay, and `teamai supervise`, keep the old code until they are
-restarted (`teamai restart`; a login item with `launchctl kickstart -k
-gui/$(id -u)/com.teamai.proxy`; on Windows, a supervise the sign-in task
-started, by signing out and in again). `update` does not restart them, because that
-cuts the sessions going through the relay. The Windows sign-in task needs no
+A running relay, and `teamai supervise`, keep the code they started with, so
+`update` then looks at what still runs the old build. Every relay names its
+build in its control port's `/health` and every supervisor in
+`supervisor.json`; one that names none is older than this check and counts as
+an old build. `update` restarts them only while the relay relays no request,
+and the relay itself decides that: `POST /stop-if-idle?pid=<relay pid>` on the control
+port (client token) counts every response it has not closed yet (body upload, retry
+waits and a slow client's read included) and every token refresh under way, and when that is 0 it stops in the same
+step, as it does on SIGTERM: it drains and saves. From that answer on it starts
+no token refresh. A request that arrives after that answer gets a retryable 503
+(`x-teamai-503-reason: relay_restarting`). `update` signals no process:
+
+- a supervise on the old build ends through its relay. Asked with
+  `&supervisor=exit`, the idle relay exits with code 75, and the supervise
+  that started it ends instead of starting the next relay, so no request can
+  land in between. launchd then starts macOS' login item again (`update` runs
+  `launchctl kickstart` without `-k` in case it did not); on Windows `update`
+  starts the sign-in task again;
+- a supervise started by hand in a terminal is left as it is: the line says
+  to stop it there and run `teamai supervise` again;
+- a supervise older than this handshake (it recorded no build) cannot end
+  that way, so it and its relay are left running and the line says how to
+  restart them once by hand;
+- a relay alone is restarted only under a supervise, which starts the next
+  one. A relay a launcher started is only named (`teamai restart`);
+- a relay that is recorded but does not answer may be in the middle of a long
+  turn: nothing around it is restarted;
+- a relay older than `/stop-if-idle` cannot be asked, so it is not restarted
+  either. The line says how to restart it once by hand when no session is
+  open (a login item: `launchctl kickstart -k gui/$(id -u)/com.teamai.proxy`).
+
+With requests in flight nothing is restarted and it prints `처리 중인 요청이
+N개라 다시 시작하지 않았습니다. 끝난 뒤 teamai update 를 다시 실행하세요`: a
+run that finds the install current looks again, so `teamai update` is also the
+command for later. `teamai doctor` reports a relay or a supervise on another
+build than the installed one as a problem (`[문제] 중계: teamai supervise(pid
+N)가 설치된 빌드(…)가 아닌 …로 돕니다`) with `teamai update` as the fix: until
+it is restarted, what the update brought (asking for approval, a new report
+field) does not run. The Windows sign-in task needs no
 change: `update` moves the checkout in place, so the `dist\src\cli.js` the task
 runs stays where it was. When the install script fails, the
 checkout has already moved and the build may be half done (`npm ci` removes
