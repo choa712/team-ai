@@ -75,6 +75,7 @@ test('macOS: the idle relay stops and takes the supervise of the login item with
 test('a busy relay, one that does not say, or one too old to ask: nothing is restarted and the line says what to run', async () => {
   const mac = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
   assert.deepEqual(await restartStale({ ...mac.options, platform: 'darwin', stopIfIdle: () => Promise.resolve({ kind: 'busy', inflight: 3 }) }), ['teamai supervise 와 중계가 옛 빌드로 돌지만, 처리 중인 요청이 3개라 다시 시작하지 않았습니다. 끝난 뒤 teamai update 를 다시 실행하세요']);
+  assert.match((await restartStale({ ...mac.options, platform: 'darwin', stopIfIdle: () => Promise.resolve({ kind: 'refreshing' }) }))[0]!, /계정 토큰을 갱신하는 중이라 다시 시작하지 않았습니다/);
   const unknown = await restartStale({ ...mac.options, platform: 'darwin', stopIfIdle: () => Promise.resolve({ kind: 'unknown' }) });
   assert.match(unknown[0]!, /처리 중인 요청이 없는지 답하지 않아 다시 시작하지 않았습니다/);
   const old = await restartStale({ ...mac.options, platform: 'darwin', stopIfIdle: () => Promise.resolve({ kind: 'unsupported' }) });
@@ -177,16 +178,19 @@ test('doctor reports a supervise and a relay on another build as problems', asyn
 
 test('the relay stops only when it relays nothing, and marks itself in the same step', () => {
   let stops = 0; const stop = (): void => { stops++; };
-  const busy = [{ inFlightProxied: 0, stopping: false }, { inFlightProxied: 2, stopping: false }];
+  const busy = [{ inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 }, { inFlightProxied: 2, stopping: false, refreshesUnderWay: 0 }];
   const refused = stopIfIdle(busy, stop);
   assert.deepEqual([refused.status, refused.body.stopped, refused.body.inflight, refused.then], [200, false, 2, undefined]);
   assert.ok(busy.every((pool) => !pool.stopping), 'a busy relay goes on admitting requests');
-  const idle = [{ inFlightProxied: 0, stopping: false }, { inFlightProxied: 0, stopping: false }];
+  const idle = [{ inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 }, { inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 }];
+  const renewing = [{ inFlightProxied: 0, stopping: false, refreshesUnderWay: 1 }];
+  const waits = stopIfIdle(renewing, stop);
+  assert.deepEqual([waits.body.stopped, waits.body.refreshing, waits.then, renewing[0]!.stopping], [false, 1, undefined, false], 'a token refresh under way is not idle');
   const agreed = stopIfIdle(idle, stop);
   assert.deepEqual([agreed.status, agreed.body.stopped], [200, true]);
   assert.ok(idle.every((pool) => pool.stopping), 'what arrives after the answer is refused, not started');
   assert.equal(stops, 0, 'the stop starts after the answer is written'); agreed.then?.(); assert.equal(stops, 1);
-  const starting = stopIfIdle(idle.map(() => ({ inFlightProxied: 0, stopping: false })), null);
+  const starting = stopIfIdle(idle.map(() => ({ inFlightProxied: 0, stopping: false, refreshesUnderWay: 0 })), null);
   assert.deepEqual([starting.status, starting.body.stopped], [503, false]);
 });
 
@@ -205,6 +209,7 @@ test('asking a relay to stop if idle: stopped, busy, too old to ask, or no usabl
     await stopRelayIfIdle(true); assert.equal(seen, `POST /stop-if-idle?supervisor=exit Bearer ${config.proxy.clientToken}`);
     answer = { status: 200, body: JSON.stringify({ stopped: true, inflight: 0 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'stopped' });
     answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 4 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'busy', inflight: 4 });
+    answer = { status: 200, body: JSON.stringify({ stopped: false, inflight: 0, refreshing: 1 }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'refreshing' });
     answer = { status: 503, body: JSON.stringify({ stopped: false, starting: true }) }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'unknown' });
     answer = { status: 200, body: 'not json' }; assert.deepEqual(await stopRelayIfIdle(), { kind: 'unknown' });
   } finally {

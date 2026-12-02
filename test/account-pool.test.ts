@@ -780,4 +780,6 @@ test('a stopping relay waits for a refresh under way and starts no further accou
   release(); await settling; await sweep;
   assert.equal(pool.accounts.find((a) => a.id === 'a')!.credential.accessToken, 'renewed-a', 'the renewed token is in memory before the save reads it');
   assert.deepEqual(started, ['a'], 'the sweep took no further account once the relay was stopping');
+  await pool.refresh(pool.accounts.find((a) => a.id === 'b')!, true);
+  assert.deepEqual(started, ['a'], 'and nothing else starts a refresh on a stopping relay');
 });

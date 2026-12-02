@@ -46,7 +46,7 @@ const named = (running: RunningBuild): string => running.version ?? '빌드를 �
 
 // What the relay answered to "stop if you are relaying nothing": stopping now, busy with n requests,
 // unsupported (a relay from before the endpoint answers 404), or unknown (no usable answer).
-export type IdleStop = { kind: 'stopped' } | { kind: 'busy'; inflight: number } | { kind: 'unsupported' } | { kind: 'unknown' };
+export type IdleStop = { kind: 'stopped' } | { kind: 'busy'; inflight: number } | { kind: 'refreshing' } | { kind: 'unsupported' } | { kind: 'unknown' };
 // withSupervisor: the relay ends with the exit code that makes the supervisor that started it end too.
 export async function stopRelayIfIdle(withSupervisor = false, timeoutMs = 3_000): Promise<IdleStop> {
   try {
@@ -55,9 +55,11 @@ export async function stopRelayIfIdle(withSupervisor = false, timeoutMs = 3_000)
     const response = await fetch(`http://${config.proxy.host}:${port}/stop-if-idle${withSupervisor ? '?supervisor=exit' : ''}`, { method: 'POST', headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
     if (response.status === 404) return { kind: 'unsupported' };
     if (response.status !== 200) return { kind: 'unknown' };
-    const value = await response.json() as { stopped?: unknown; inflight?: unknown } | null;
+    const value = await response.json() as { stopped?: unknown; inflight?: unknown; refreshing?: unknown } | null;
     if (value?.stopped === true) return { kind: 'stopped' };
-    return value?.stopped === false && typeof value.inflight === 'number' && value.inflight > 0 ? { kind: 'busy', inflight: value.inflight } : { kind: 'unknown' };
+    if (value?.stopped !== false) return { kind: 'unknown' };
+    if (typeof value.inflight === 'number' && value.inflight > 0) return { kind: 'busy', inflight: value.inflight };
+    return typeof value.refreshing === 'number' && value.refreshing > 0 ? { kind: 'refreshing' } : { kind: 'unknown' };
   } catch { return { kind: 'unknown' }; }
 }
 
@@ -148,6 +150,7 @@ export async function restartStale(options: RestartOptions): Promise<string[]> {
 
   const asked = await (options.stopIfIdle ?? stopRelayIfIdle)(supervisorStale);
   if (asked.kind === 'busy') return [`${what}가 옛 빌드로 돌지만, 처리 중인 요청이 ${asked.inflight}개라 다시 시작하지 않았습니다. 끝난 뒤 ${AGAIN} 를 다시 실행하세요`];
+  if (asked.kind === 'refreshing') return [`${what}가 옛 빌드로 돌지만, 중계가 계정 토큰을 갱신하는 중이라 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
   if (asked.kind === 'unknown') return [`${what}가 옛 빌드로 돌지만, 중계가 처리 중인 요청이 없는지 답하지 않아 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
   if (asked.kind === 'unsupported') return [`${what}가 옛 빌드로 돕니다. 이 중계는 처리 중인 요청이 없는지 답하는 기능보다 오래된 빌드라 다시 시작하지 않았습니다. ${once}`];
   // The relay has agreed it is idle and is stopping on its own: draining, waiting for refreshes, saving.

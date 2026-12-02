@@ -14,6 +14,9 @@ import { packageVersion, SERVER_VERSION } from './version.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
+// Longer than a token refresh may take to answer (providers.ts: 30 s), so a stop that has the time (one nothing
+// kills meanwhile) always sees a refresh under way land before the last save. A supervisor's stop still kills at its own limit.
+const REFRESH_SETTLE_MS = 35_000;
 // How long one save may take before the next is allowed to start, and how long
 // a stopping server waits on saves. A save normally takes milliseconds; one
 // stuck behind a saturated thread pool (see threadpool.ts) used to hold every
@@ -299,7 +302,7 @@ export async function runServer(): Promise<void> {
     // honour twice — so a re-login landing mid-save gets a few more tries here
     // rather than the deferred retry a running server would make.
     // A refresh still under way holds a token upstream has already rotated: it lands in memory before the last save reads it.
-    await drained; await bounded(Promise.all(pools.map((pool) => pool.settleRefreshes())), SHUTDOWN_SAVE_MS); await bounded(saving, SHUTDOWN_SAVE_MS);
+    await drained; await bounded(Promise.all(pools.map((pool) => pool.settleRefreshes())), REFRESH_SETTLE_MS); await bounded(saving, SHUTDOWN_SAVE_MS);
     const finalSave = async (): Promise<void> => { for (let attempt = 0; attempt < 3 && !await persistNow(); attempt++); };
     await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(code);
   };
@@ -318,10 +321,14 @@ export const SUPERVISOR_EXIT_CODE = 75;
 // POST /stop-if-idle, as one synchronous step: the count of requests admitted and not finished, and when it
 // is 0, the mark that makes the proxies refuse what arrives next. `then` starts the stop once the answer is written.
 // A relay still starting (no stop to run yet) answers 503 and changes nothing.
-export function stopIfIdle(pools: Array<Pick<AccountPool, 'inFlightProxied' | 'stopping'>>, stop: (() => void) | null): { status: number; body: Record<string, unknown>; then?: () => void } {
+export function stopIfIdle(pools: Array<Pick<AccountPool, 'inFlightProxied' | 'stopping' | 'refreshesUnderWay'>>, stop: (() => void) | null): { status: number; body: Record<string, unknown>; then?: () => void } {
   if (!stop) return { status: 503, body: { stopped: false, starting: true } };
   const inflight = pools.reduce((sum, pool) => sum + pool.inFlightProxied, 0);
-  if (inflight > 0) return { status: 200, body: { stopped: false, inflight, pid: process.pid } };
+  // A token refresh under way is work too: upstream may already have rotated the token, and the answer has
+  // to land and be saved. The relay does not stop around it; the caller asks again later. Once the pools are
+  // marked, nothing starts another refresh (no request is admitted, the sweep takes no further account).
+  const refreshing = pools.reduce((sum, pool) => sum + pool.refreshesUnderWay, 0);
+  if (inflight > 0 || refreshing > 0) return { status: 200, body: { stopped: false, inflight, refreshing, pid: process.pid } };
   for (const pool of pools) pool.stopping = true;
   return { status: 200, body: { stopped: true, inflight: 0, pid: process.pid }, then: stop };
 }

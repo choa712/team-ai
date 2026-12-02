@@ -453,6 +453,9 @@ export class AccountPool {
     if (!force && account.credential.expiresAt && account.credential.expiresAt > Date.now() + 5 * 60_000) return;
     const existing = this.refreshes.get(account.id);
     if (existing) return existing;
+    // A stopping relay starts no refresh, whoever asks (a draining request, the usage read, the sweep): its
+    // answer could land after the last save, and the refresh token it replaced would already be spent.
+    if (this.stopping) return;
     // A new token does not lift an organization's OAuth block: only an answer does.
     // A re-login can replace the credential while this runs; that newer one
     // stays, rather than being overwritten by a result for the old one.
@@ -465,6 +468,8 @@ export class AccountPool {
 
   // Every token refresh under way, waited out: a renewed token exists only in memory until it is saved, and
   // the refresh token it replaced is already spent. The shutdown calls this before its last save.
+  // How many token refreshes are under way: a relay asked to stop while idle is not idle during one.
+  get refreshesUnderWay(): number { return this.refreshes.size; }
   async settleRefreshes(): Promise<void> {
     while (this.refreshes.size) await Promise.allSettled([...this.refreshes.values()]);
   }
