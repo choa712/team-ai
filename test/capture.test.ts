@@ -79,3 +79,14 @@ test('capture says not logged in when no account has its credential', async () =
     assert.doesNotMatch(withOne, /not logged in/);
   } finally { delete process.env.TEAMAI_HOME; }
 });
+
+// A broken login file must not fail the capture: it falls back to whether an
+// account is configured, as before loggedIn existed.
+test('capture survives an unreadable login file', async () => {
+  const root = await seedHome(); process.env.TEAMAI_HOME = root;
+  try {
+    await writeFile(join(root, 'credentials.json'), '{not json');
+    const text = await readFile((await captureDashboard({ level: 'full' })).text, 'utf8');
+    assert.match(text, /running/);
+  } finally { delete process.env.TEAMAI_HOME; }
+});

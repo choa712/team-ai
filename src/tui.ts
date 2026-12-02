@@ -41,7 +41,9 @@ export async function runTui(): Promise<void> {
   const render = async (): Promise<void> => {
     const config = await loadConfig(); const state = await loadState(); const visibleRows = ordering(config, state); const current = selected(visibleRows); if (current && !visibleRows.some((a) => a.credentialId === selectedId)) selectedId = current.credentialId;
     const width = Math.max(80, process.stdout.columns || 120); const height = Math.max(24, process.stdout.rows || 40);
-    const loggedIn = hasServableAccount(config.accounts, await loadCredentials());
+    // An unreadable login file (bad JSON, no permission) must not end the
+    // dashboard from inside the redraw timer: fall back to the frame's own test.
+    const loggedIn = await loadCredentials().then((credentials) => hasServableAccount(config.accounts, credentials), () => undefined);
     const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, viewCursor, remeasure: remeasureView ?? undefined, addPrivate, loggedIn });
     process.stdout.write(`${ESC}H${lines.join('\n')}`);
   };

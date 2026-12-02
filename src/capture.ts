@@ -39,8 +39,9 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
   // the same mask as everything else.
   const message = redactor(rawConfig.accounts, options.level)(options.message ?? '');
   // The same relay test the live TUI draws with, so a capture of a screen that
-  // says "not logged in" says so too. Only the yes/no leaves this line.
-  const loggedIn = hasServableAccount(rawConfig.accounts, await loadCredentials());
+  // says "not logged in" says so too. Only the yes/no leaves this line, and an
+  // unreadable login file falls back to the frame's own test.
+  const loggedIn = await loadCredentials().then((credentials) => hasServableAccount(rawConfig.accounts, credentials), () => undefined);
   const lines = buildFrame(config, state, { width, selectedId, mode: options.mode ?? 'normal', message, sortByHeadroom, loggedIn });
   const dir = options.outDir ?? join(dataDir(), 'captures');
   await mkdir(dir, { recursive: true, mode: 0o700 });

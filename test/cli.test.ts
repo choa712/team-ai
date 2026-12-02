@@ -50,3 +50,18 @@ test('start with no account opens the dashboard without starting the relay', asy
   await assert.rejects(access(join(home, 'server-start.log')));
   await assert.rejects(access(join(home, 'server.json')));
 });
+
+// An unreadable login file is not "no account": start tries the relay as
+// before, and the relay's own error is what the user sees.
+test('start with an unreadable login file still starts the relay and reports its error', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'teamai-cli-start-badlogin-'));
+  await writeFile(join(home, 'config.json'), JSON.stringify({ accounts: [{ id: 'one', provider: 'claude', label: 'one@example.com', enabled: true, priority: null, credentialId: 'cred-one', createdAt: '2026-01-01T00:00:00Z' }] }));
+  await writeFile(join(home, 'credentials.json'), '{not json');
+  const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+  const result = spawnSync(process.execPath, ['--import', 'tsx', cli, 'start'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', env: { ...process.env, TEAMAI_HOME: home }, timeout: 30_000,
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /TeamAI server did not start/);
+  await access(join(home, 'server-start.log'));
+});

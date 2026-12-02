@@ -280,8 +280,11 @@ async function ensureServer(): Promise<void> {
 // once, so waiting for it ends in "did not bring the server up" (under a
 // supervisor) or "No accounts configured" and the dashboard never opens.
 // Open it without the relay then: adding an account starts it (tui.ts restartDaemon).
+// A login file that cannot be read is not "no account": start the relay as
+// before, so its own error (it reads the same file) is what the user sees.
 async function ensureServerForDashboard(): Promise<void> {
-  if (hasServableAccount((await loadConfig()).accounts, await loadCredentials())) await ensureServer();
+  const credentials = await loadCredentials().catch(() => null);
+  if (credentials === null || hasServableAccount((await loadConfig()).accounts, credentials)) await ensureServer();
 }
 
 // A relay started before this provider had any account does not listen for it
