@@ -10,6 +10,7 @@ import { appendLog, defaultConfig, loadConfig, loadCredentials, loadState, paths
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
+import { packageVersion, SERVER_VERSION } from './version.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
@@ -211,7 +212,8 @@ export async function runServer(): Promise<void> {
     if (req.url === '/health') {
       const healthy = listenersHealthy(servers);
       res.writeHead(healthy ? 200 : 503, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid }));
+      // version: the build this process runs, so doctor and `teamai update` can tell a relay that outlived an update (restart.ts).
+      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid, version: await packageVersion() }));
       return;
     }
     // Read-only usage report for other sessions and scripts. Answered before
@@ -350,6 +352,20 @@ async function healthPid(config: TeamAIConfig, timeoutMs = 1_000): Promise<numbe
     if (response.status !== 200 && response.status !== 503) return null;
     const value = await response.json() as { pid?: unknown };
     return Number.isInteger(value.pid) ? value.pid as number : null;
+  } catch { return null; }
+}
+
+// The relay that answers authenticated /health, healthy or degraded, and the build it names. A relay from before
+// builds were named answers without one (null): it is older than any build that can ask.
+export async function runningRelayBuild(timeoutMs = 1_000): Promise<{ pid: number; version: string | null } | null> {
+  try {
+    const config = await loadConfig();
+    const port = config.proxy.controlPort ?? config.proxy.claudePort + 100;
+    const response = await fetch(`http://${config.proxy.host}:${port}/health`, { headers: { authorization: `Bearer ${config.proxy.clientToken}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status !== 200 && response.status !== 503) return null;
+    const value = await response.json() as { pid?: unknown; version?: unknown };
+    if (!Number.isInteger(value.pid)) return null;
+    return { pid: value.pid as number, version: typeof value.version === 'string' && SERVER_VERSION.test(value.version) ? value.version : null };
   } catch { return null; }
 }
 

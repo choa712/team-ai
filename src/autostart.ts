@@ -36,6 +36,7 @@ export const TASK_LABEL = 'TeamAI Supervise';
 // One task per Windows user, named as OneDrive names its own: the SID keeps two users of one PC apart and is plain ASCII.
 export const taskName = (sid: string): string => `${TASK_LABEL}-${sid}`;
 const LABEL = 'com.teamai.proxy';
+export const LAUNCHD_LABEL = LABEL;
 const FIX = 'teamai autostart on';
 
 export interface RunResult { code: number; out: string; err: string }
@@ -230,7 +231,7 @@ const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가
 // stops a relay it did not start; the scheduler starts no second copy of the task.
 // What shows the task's copy is up: it holds the supervisor record, or, behind a
 // supervisor started otherwise, it stands by and names itself (standingByPid).
-const KEEP_RELAY = /(?:^|\s)supervise\s+--keep-relay(?:\s|$)/;
+export const KEEP_RELAY = /(?:^|\s)supervise\s+--keep-relay(?:\s|$)/;
 async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<AutostartResult> {
   const done = (ok: boolean, line: string): AutostartResult => ({ ok, lines: [`${registered}. ${line}`] });
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;

@@ -23,6 +23,7 @@ import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsert
 import { recordedSupervisorPid, reportingPid, runSupervisor } from './supervisor.js';
 import { runTui } from './tui.js';
 import { resolveInvocation } from './invocation.js';
+import { restartStale } from './restart.js';
 import { installRoot, NOT_INSTALLED, runUpdate, updateNotice } from './update.js';
 import { packageVersion } from './version.js';
 import { PROVIDER_IDS, type ProviderId, type TeamAIConfig } from './types.js';
@@ -163,11 +164,13 @@ async function doctor(): Promise<void> {
   if (lines.some((line) => line.level === 'problem')) process.exitCode = 1;
 }
 
-// `teamai update [--check]` (update.ts). A running relay, and a supervise
-// around it, keep the code they started with: restarting them here would cut
-// the sessions going through the relay, so they are only named. Windows'
-// sign-in task (autostart.ts) needs nothing: the checkout moves in place, so
-// the dist\src\cli.js it names stays where it was, and node.exe is not update's to move.
+// `teamai update [--check]` (update.ts), then what still runs the old build
+// (restart.ts): a relay and a supervise keep the code they started with, so an
+// update that stopped at the files left the new behaviour off for days. They
+// are restarted only while the relay handles no request, and a supervise only
+// when a login item or Windows' sign-in task starts it again; otherwise the
+// line says what to run. A run that finds the install current looks again, so
+// "teamai update" is also what to run once the requests have ended.
 async function update(): Promise<void> {
   if (args.some((arg) => arg !== '--check' && arg !== '--dry-run')) throw new Error('Usage: teamai update [--check]');
   const root = await installRoot(); if (!root) throw new Error(NOT_INSTALLED);
@@ -177,10 +180,7 @@ async function update(): Promise<void> {
     return;
   }
   const result = await runUpdate({ root });
-  if (result.outcome === 'current') return;
-  const relay = await runningPid(); const supervisor = await recordedSupervisorPid();
-  console.log(relay ? `실행 중인 중계(pid ${relay})는 teamai restart 전까지 옛 코드로 돕니다. 열린 세션이 끊기지 않게 다시 시작하지 않았습니다` : '중계는 꺼져 있습니다. 다음에 켜면 새 빌드로 돕니다');
-  if (supervisor) console.log(`teamai supervise(pid ${supervisor})도 옛 코드로 돕니다. 다시 시작해야 새 빌드로 돌고 TeamAI Cloud 에 새 버전을 알립니다 (${process.platform === 'win32' ? 'Windows 로그인 작업으로 떴으면 로그아웃했다가 다시 로그인합니다' : 'macOS 로그인 항목이면 launchctl kickstart -k gui/$(id -u)/com.teamai.proxy'})`);
+  for (const line of await restartStale({ installed: result.version, changed: result.outcome !== 'current' })) console.log(line);
 }
 
 async function priority(): Promise<void> { const id = provider(args[0]); const rankRaw = args.at(-1); const name = args.slice(1, -1).join(' '); const account = await withConfigLock(async () => { const config = await loadConfig(); const found = config.accounts.find((a) => a.provider === id && (a.id === name || a.label === name)); if (!found) throw new Error('Account not found'); if (!rankRaw || (rankRaw !== 'auto' && (!Number.isInteger(Number(rankRaw)) || Number(rankRaw) < 1))) throw new Error('Priority must be a positive integer or auto'); found.priority = rankRaw === 'auto' ? null : Number(rankRaw); await saveConfig(config); return found; }); console.log(`Priority ${account.priority ?? 'auto'}: ${account.label}`); }
@@ -389,8 +389,11 @@ Usage:
   teamai update [--check]              Move this install to choa712/team-ai main
                                        (fast-forward only) and rebuild it with the
                                        install script; --check only says whether a
-                                       newer one exists. The relay keeps running
-                                       the old code until "teamai restart"
+                                       newer one exists. A relay and a supervise
+                                       still on the old build are restarted when
+                                       no request is in flight (a supervise only
+                                       under a login item or the sign-in task);
+                                       otherwise it says what to run
   teamai --version                     This build: package version + commit
   teamai cloud link <enrollment string> --url <server>
   teamai cloud push|status|unlink|run  Report this device's accounts to TeamAI

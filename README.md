@@ -129,11 +129,30 @@ at `main` is still rebuilt when the build is not of that commit, which covers
 an earlier `git pull` without the install script. Installs older than this
 command update once by hand: `git pull`, then the install script.
 
-The running relay, and `teamai supervise`, keep the old code until they are
-restarted (`teamai restart`; a login item with `launchctl kickstart -k
-gui/$(id -u)/com.teamai.proxy`; on Windows, a supervise the sign-in task
-started, by signing out and in again). `update` does not restart them, because that
-cuts the sessions going through the relay. The Windows sign-in task needs no
+A running relay, and `teamai supervise`, keep the code they started with, so
+`update` then looks at what still runs the old build. Every relay names its
+build in its control port's `/health` and every supervisor in
+`supervisor.json`; one that names none is older than this check and counts as
+an old build. `update` restarts them only while the relay handles no request
+(the sum of `inflight` in `GET /usage` is 0), since a restart cuts the
+requests in flight:
+
+- a supervise that macOS' login item runs is restarted with `launchctl
+  kickstart -k gui/$(id -u)/com.teamai.proxy`; one that Windows' sign-in task
+  runs is ended with its relay and the task is started again;
+- a supervise started by hand in a terminal is never signalled: the line says
+  to stop it there and run `teamai supervise` again;
+- a relay alone is restarted only under a supervise, which starts the next
+  one. A relay a launcher started is only named (`teamai restart`).
+
+With requests in flight nothing is restarted and it prints `처리 중인 요청이
+N개라 다시 시작하지 않았습니다. 끝난 뒤 teamai update 를 다시 실행하세요`: a
+run that finds the install current looks again, so `teamai update` is also the
+command for later. `teamai doctor` reports a relay or a supervise on another
+build than the installed one as a problem (`[문제] 중계: teamai supervise(pid
+N)가 설치된 빌드(…)가 아닌 …로 돕니다`) with `teamai update` as the fix: until
+it is restarted, what the update brought (asking for approval, a new report
+field) does not run. The Windows sign-in task needs no
 change: `update` moves the checkout in place, so the `dist\src\cli.js` the task
 runs stays where it was. When the install script fails, the
 checkout has already moved and the build may be half done (`npm ci` removes
