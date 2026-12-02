@@ -498,6 +498,17 @@ export class AccountPool {
     if (live.errorKind !== 'blocked') AccountPool.clearError(live);
     return () => { if (live.credential === landed) Object.assign(live, before); };
   }
+  // takeManaged once no renewal of the account is under way: a renewal that finished after the switch
+  // would be thrown away, and an undo would then put back the refresh token it spent. Once switched,
+  // refresh() starts no new one.
+  async takeManagedSettled(credentialId: string, change: Parameters<AccountPool['takeManaged']>[1]): Promise<(() => void) | null> {
+    for (;;) {
+      const live = this.accounts.find((a) => a.credentialId === credentialId);
+      const under = live ? this.refreshes.get(live.id) : undefined;
+      if (!under) return this.takeManaged(credentialId, change);
+      await under.catch(() => undefined);
+    }
+  }
   // Wait out any renewal still under way for a server-managed (or handed-over) account; true when the
   // pool holds one, so the caller saves before it answers.
   async settleManagedRefreshes(): Promise<boolean> {

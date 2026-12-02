@@ -271,7 +271,13 @@ export async function runServer(): Promise<void> {
       // An account handed over to TeamAI Cloud (`teamai cloud upload`) stops renewing at this sync; a
       // renewal already under way lands first and is on disk before the answer, so the refresh token
       // the upload reads next is the last one this relay will ever hold (4.18.7, 4.18.8).
-      if (await Promise.all(pools.map((p) => p.settleManagedRefreshes())).then((held) => held.some(Boolean))) await persistNow().catch((error: Error) => console.log(`[TeamAI] save after POST /sync failed: ${error.message}`));
+      // The upload reads that refresh token from disk after this answer, so a save that did not land
+      // answers 503: the upload then stops before sending anything.
+      if (await Promise.all(pools.map((p) => p.settleManagedRefreshes())).then((held) => held.some(Boolean))) {
+        let saved = false;
+        for (let attempt = 0; attempt < 3 && !saved; attempt++) saved = await persistNow().catch((error: Error) => { console.log(`[TeamAI] save after POST /sync failed: ${error.message}`); return false; });
+        if (!saved) { res.writeHead(503, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ error: 'save_failed' })); return; }
+      }
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(result));
       return;
@@ -382,7 +388,7 @@ function landManaged(pools: AccountPool[], req: import('node:http').IncomingMess
     // If the files cannot be written, memory goes back as it was: a refused landing changes nothing.
     const undo: Array<() => void> = [];
     let answer: Awaited<ReturnType<typeof serveManaged>>;
-    try { answer = await serveManaged(req, (credentialId, change) => { for (const pool of pools) { const back = pool.takeManaged(credentialId, change); if (back) undo.push(back); } }); }
+    try { answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }); }
     catch (error) { for (const back of undo) back(); throw error; }
     if (answer.status !== 200) { for (const back of undo) back(); return answer; }
     await applyFiles(pools);
@@ -484,8 +490,8 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // serverId, cloudId } from `teamai cloud upload` once the server took the login. The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
 // server answer, but a shape is cheap to check. `land` updates the pools' memory before the files.
-type Landing = (credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<import('./types.js').StoredAccount['managed']> }) => void;
-export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = () => undefined): Promise<{ status: number; body: unknown; note: string }> {
+type Landing = (credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<import('./types.js').StoredAccount['managed']> }) => Promise<void>;
+export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined): Promise<{ status: number; body: unknown; note: string }> {
   const parts: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
   let value: Record<string, unknown>;
@@ -497,7 +503,7 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
   if (value.action === 'handed') {
     if (!text(value.credentialId, 300) || !Number.isSafeInteger(value.version) || (value.version as number) < 1 || !uuid(value.serverId) || !uuid(value.cloudId)) return bad;
     const managed = { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId };
-    land(value.credentialId, { managed });
+    await land(value.credentialId, { managed });
     await finishUpload(value.credentialId, managed);
     return { status: 200, body: { handed: true }, note: 'An account was handed over to TeamAI Cloud' };
   }
@@ -517,7 +523,7 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
     ...(text(credential.organizationId, 200) ? { organizationId: credential.organizationId } : {}), ...(text(credential.userId, 200) ? { userId: credential.userId } : {}) };
   const managed = { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId, expiresAt: value.expiresAt };
   const held = (await loadConfig()).accounts.find((a) => a.provider === value.provider && a.id === value.accountKey);
-  if (held) land(held.credentialId, { accessToken: stored.accessToken, expiresAt: stored.expiresAt, managed });
+  if (held) await land(held.credentialId, { accessToken: stored.accessToken, expiresAt: stored.expiresAt, managed });
   const account = await putManagedAccount(value.provider as ProviderId, value.accountKey, value.label, stored, managed);
   return { status: 200, body: { credentialId: account.credentialId }, note: 'A server-managed account got a new token (TeamAI Cloud)' };
 }

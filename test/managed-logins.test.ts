@@ -492,6 +492,22 @@ test('a save between the relay writing a server token and its sync takes the new
   assert.equal(local.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', refreshToken: 'r2', expiresAt: old.expiresAt - 60_000 } }), 0);
 });
 
+test('a login lands only after a renewal under way has finished, so undoing it keeps the renewed refresh token', async () => {
+  let release!: (credential: OAuthCredential) => void;
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }),
+    refresh: () => new Promise<OAuthCredential>((resolve) => { release = resolve; }) };
+  const stored: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created };
+  const pool = new AccountPool(provider, [stored], { 'codex:m': { accessToken: 'a0', refreshToken: 'r0', expiresAt: Date.now() - 1, accountId: 'm' } }, { version: 1, accounts: {} });
+  const live = pool.accounts[0]!;
+  const renewing = pool.refresh(live, true);
+  const landing = pool.takeManagedSettled('codex:m', { accessToken: 'landed', expiresAt: Date.now() + 3_600_000, managed: { version: 1 } });
+  release({ accessToken: 'a1', refreshToken: 'r1', expiresAt: Date.now() + 3_600_000, accountId: 'm' });
+  await renewing; const back = await landing;
+  assert.deepEqual([live.credential.accessToken, live.credential.refreshToken], ['landed', null]);
+  back!();
+  assert.deepEqual([live.credential.accessToken, live.credential.refreshToken], ['a1', 'r1'], 'the renewal, not the spent token');
+});
+
 test('an account taken off the fleet mid-request finishes that request only and is not saved back', () => {
   const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => c };
   const stored: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created };
