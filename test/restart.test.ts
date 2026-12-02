@@ -50,7 +50,12 @@ test('doctor lines: one problem for each of supervise and relay on another build
   assert.equal(both.length, 2);
   assert.match(both[0]!.text, /teamai supervise\(pid 10\)가 설치된 빌드\(0\.1\.0\+bbbbbbb\)가 아닌 빌드를 알 수 없는 옛 빌드로 돕니다/);
   assert.match(both[1]!.text, /중계\(pid 11\)가 설치된 빌드\(0\.1\.0\+bbbbbbb\)가 아닌 0\.1\.0\+aaaaaaa로 돕니다/);
-  assert.ok(both.every((line) => line.fix.startsWith('teamai update')));
+  assert.ok(both.every((line) => !line.fix.startsWith('teamai update')), 'a supervise too old to name its build is not one update restarts');
+  assert.equal(staleLines({ supervisor: { pid: 10, version: null }, relay: { pid: 11, version: null } }, NEW, 'darwin', 501)[0]!.fix,
+    '열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (로그인 항목이면 launchctl kickstart -k gui/501/com.teamai.proxy, 아니면 teamai restart). 그 뒤로는 teamai update 가 다시 시작합니다');
+  assert.match(staleLines({ supervisor: { pid: 10, version: null }, relay: null }, NEW, 'win32')[0]!.fix, /로그아웃했다가 다시 로그인/);
+  const named = staleLines({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, NEW);
+  assert.ok(named.every((line) => line.fix.startsWith('teamai update')), 'builds that name themselves are restarted by update');
   const alone = staleLines({ supervisor: null, relay: { pid: 11, version: OLD } }, NEW);
   assert.equal(alone[0]!.fix, 'teamai restart (열린 세션이 없을 때)');
 });
@@ -168,9 +173,13 @@ test('doctor reports a supervise and a relay on another build as problems', asyn
   const previous = process.env.TEAMAI_HOME;
   process.env.TEAMAI_HOME = await mkdtemp(join(tmpdir(), 'teamai-restart-doctor-'));
   try {
-    const lines = (await runDoctor({ installRoot: null, installedVersion: NEW, runningBuilds: () => Promise.resolve({ supervisor: { pid: 10, version: null }, relay: { pid: 11, version: OLD } }) })).map(formatDoctorLine);
-    assert.ok(lines.includes('[문제] 중계: teamai supervise(pid 10)가 설치된 빌드(0.1.0+bbbbbbb)가 아닌 빌드를 알 수 없는 옛 빌드로 돕니다. 새 빌드의 TeamAI Cloud 동작(승인 확인, 보고)이 돌지 않습니다. 고칠 명령: teamai update (처리 중인 요청이 없으면 다시 시작합니다)'), lines.join('\n'));
+    const lines = (await runDoctor({ installRoot: null, installedVersion: NEW, runningBuilds: () => Promise.resolve({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }) })).map(formatDoctorLine);
+    assert.ok(lines.includes('[문제] 중계: teamai supervise(pid 10)가 설치된 빌드(0.1.0+bbbbbbb)가 아닌 0.1.0+aaaaaaa로 돕니다. 새 빌드의 TeamAI Cloud 동작(승인 확인, 보고)이 돌지 않습니다. 고칠 명령: teamai update (처리 중인 요청이 없으면 다시 시작합니다)'), lines.join('\n'));
     assert.ok(lines.includes('[문제] 중계: 중계(pid 11)가 설치된 빌드(0.1.0+bbbbbbb)가 아닌 0.1.0+aaaaaaa로 돕니다. 고칠 명령: teamai update (처리 중인 요청이 없으면 다시 시작합니다)'), lines.join('\n'));
+    // A supervise from before builds were named: update leaves it, so doctor names the one-time restart by hand.
+    const unnamed = (await runDoctor({ installRoot: null, installedVersion: NEW, runningBuilds: () => Promise.resolve({ supervisor: { pid: 10, version: null }, relay: { pid: 11, version: OLD } }) })).map(formatDoctorLine);
+    const line = unnamed.find((text) => text.startsWith('[문제] 중계: teamai supervise(pid 10)가 설치된 빌드(0.1.0+bbbbbbb)가 아닌 빌드를 알 수 없는 옛 빌드로 돕니다'));
+    assert.match(line ?? '', /고칠 명령: 열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 \(.+\)\. 그 뒤로는 teamai update 가 다시 시작합니다$/, unnamed.join('\n'));
     const same = (await runDoctor({ installRoot: null, installedVersion: NEW, runningBuilds: () => Promise.resolve({ supervisor: null, relay: null }) })).map(formatDoctorLine);
     assert.ok(!same.some((line) => line.includes('옛 빌드') || line.includes('아닌')), same.join('\n'));
   } finally { if (previous === undefined) delete process.env.TEAMAI_HOME; else process.env.TEAMAI_HOME = previous; }

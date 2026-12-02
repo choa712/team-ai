@@ -65,12 +65,22 @@ export async function stopRelayIfIdle(pid: number, withSupervisor = false, timeo
 }
 
 const UPDATE_FIX = 'teamai update (처리 중인 요청이 없으면 다시 시작합니다)';
+// What to run once by hand when `teamai update` cannot restart it: a supervise or a relay from before builds
+// were named (version null) cannot be asked whether it is idle, so update leaves it and so must doctor's fix.
+function byHandOnce(platform: NodeJS.Platform, uid: number | undefined): string {
+  const item = platform === 'darwin' ? `로그인 항목이면 launchctl kickstart -k gui/${uid ?? '$(id -u)'}/${LAUNCHD_LABEL}, 아니면 teamai restart`
+    : platform === 'win32' ? '로그인 작업이면 teamai stop 을 실행한 뒤 로그아웃했다가 다시 로그인, 아니면 teamai restart' : 'teamai restart';
+  return `열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (${item}). 그 뒤로는 teamai update 가 다시 시작합니다`;
+}
 // Doctor's lines: a problem for each of the two that runs another build than the one installed.
-export function staleLines(running: Running, installed: string): Array<{ text: string; fix: string }> {
+export function staleLines(running: Running, installed: string, platform: NodeJS.Platform = process.platform, uid: number | undefined = process.getuid?.()): Array<{ text: string; fix: string }> {
   const lines: Array<{ text: string; fix: string }> = [];
   const { supervisor, relay } = running;
-  if (isStale(supervisor, installed)) lines.push({ text: `teamai supervise(pid ${supervisor.pid})가 설치된 빌드(${installed})가 아닌 ${named(supervisor)}로 돕니다. 새 빌드의 TeamAI Cloud 동작(승인 확인, 보고)이 돌지 않습니다`, fix: UPDATE_FIX });
-  if (isStale(relay, installed)) lines.push({ text: `중계(pid ${relay.pid})가 설치된 빌드(${installed})가 아닌 ${named(relay)}로 돕니다`, fix: supervisor ? UPDATE_FIX : 'teamai restart (열린 세션이 없을 때)' });
+  // Either one too old to name its build is too old for the idle handshake: update would only name it.
+  const tooOld = (isStale(supervisor, installed) && supervisor.version === null) || (isStale(relay, installed) && relay.version === null);
+  const fix = tooOld ? byHandOnce(platform, uid) : UPDATE_FIX;
+  if (isStale(supervisor, installed)) lines.push({ text: `teamai supervise(pid ${supervisor.pid})가 설치된 빌드(${installed})가 아닌 ${named(supervisor)}로 돕니다. 새 빌드의 TeamAI Cloud 동작(승인 확인, 보고)이 돌지 않습니다`, fix });
+  if (isStale(relay, installed)) lines.push({ text: `중계(pid ${relay.pid})가 설치된 빌드(${installed})가 아닌 ${named(relay)}로 돕니다`, fix: supervisor ? fix : 'teamai restart (열린 세션이 없을 때)' });
   return lines;
 }
 

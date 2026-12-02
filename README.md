@@ -167,7 +167,10 @@ command for later. `teamai doctor` reports a relay or a supervise on another
 build than the installed one as a problem (`[문제] 중계: teamai supervise(pid
 N)가 설치된 빌드(…)가 아닌 …로 돕니다`) with `teamai update` as the fix: until
 it is restarted, what the update brought (asking for approval, a new report
-field) does not run. The Windows sign-in task needs no
+field) does not run. When one of them is older than this check (it names no
+build), `update` cannot restart it, so the fix is the one-time restart by hand
+(`열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (로그인 항목이면 launchctl
+kickstart -k gui/<uid>/com.teamai.proxy, 아니면 teamai restart)`). The Windows sign-in task needs no
 change: `update` moves the checkout in place, so the `dist\src\cli.js` the task
 runs stays where it was. When the install script fails, the
 checkout has already moved and the build may be half done (`npm ci` removes
