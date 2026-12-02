@@ -340,5 +340,12 @@ test('the task runs a process only when it is its own copy: same command, same d
   assert.equal(await taskRunsProcess(own, { ...windows(s), env: { ...windows(s).env, TEAMAI_HOME: 'D:\\data' } }), false, 'this window uses another data folder than the task');
   assert.equal(await taskRunsProcess(null, windows(s)), false);
   assert.equal(await taskRunsProcess(own, windows(scheduler())), false, 'no task');
+  const moved = scheduler(); await autostartOn({ ...windows(moved), start: false });
+  const realRun = windows(moved).run!;
+  const changedProgram: Runner = async (file, args) => {
+    const result = await realRun(file, args);
+    return args[0] === '/Query' && args.includes('/XML') ? { ...result, out: result.out.replace(/<Command>[^<]*<\/Command>/, '<Command>C:\\gone\\conhost.exe</Command>') } : result;
+  };
+  assert.equal(await taskRunsProcess(own, { ...windows(moved), run: changedProgram }), false, 'a task whose program was changed may not bring it back');
   assert.equal(await taskRunsProcess(own, { ...windows(s), platform: 'darwin' }), false);
 });

@@ -223,6 +223,10 @@ export async function taskRunsProcess(commandLine: string | null, options: Autos
     const written = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
     if (!written) return false;
     const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    // The program the task runs must be the conhost.exe autostartOn writes: a task whose program was changed
+    // (or points nowhere) may not bring the supervise back, so this one is not stopped for it.
+    const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1];
+    if (!command || plain(command) !== plain(system32(env, 'conhost.exe'))) return false;
     const task = plain(written).replace(/^--headless /, '');
     if (!KEEP_RELAY.test(task) || !plain(commandLine).endsWith(task)) return false;
     const here = env.TEAMAI_HOME ? win32.resolve(env.TEAMAI_HOME) : env.XDG_CONFIG_HOME ? win32.resolve(env.XDG_CONFIG_HOME, 'teamai') : null;
