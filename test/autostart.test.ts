@@ -322,6 +322,7 @@ test('macOS and Linux: status reads what exists, on and off only print the steps
 
 test('run: the existing task is started as it is, never registered again', async () => {
   const s = scheduler(); let looks = 0;
+  await autostartOn({ ...windows(s), start: false }); s.calls.length = 0;
   const result = await autostartRun(windows(s, { supervisorPid: async () => (++looks >= 2 ? 4243 : null), relayPid: async () => null }));
   assert.deepEqual(result, { ok: true, lines: [`작업 스케줄러의 "${TASK_LABEL}" 를 다시 띄웁니다. 지금 띄웠습니다 (teamai supervise pid 4243).`] });
   assert.ok(s.calls.some((c) => c.args[0] === '/Run'));
