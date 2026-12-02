@@ -247,12 +247,23 @@ test('login.drop forgets a server-managed account at once; with no relay running
     w.cloud.loginList = [entry];
     await reportCloud();
     const id = commandId();
+    // An older disable for it still under way (config.json could not be written then).
+    const stopped = commandId();
+    const saved = JSON.parse(await readFile(paths().cloud, 'utf8')) as Record<string, unknown>;
+    saved.running = [{ id: stopped, kind: 'account.disable', provider: 'codex', accountId: entry.providerAccountId, localId: 'ws-new:user-7', expiresAt: inSeconds(600) }];
+    saved.cmdSeqs = { [`codex:${entry.providerAccountId}`]: 1 };
+    await writeFile(paths().cloud, JSON.stringify(saved));
+    // A relay that has not taken it yet keeps it under way.
+    w.relay.sync = 'stale';
     w.cloud.loginList = [];
-    w.cloud.commands = [w.cloud.signCommand({ id, cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) })];
+    w.cloud.commands = [w.cloud.signCommand({ id, cmdSeq: 2, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) })];
     await reportCloud();
+    assert.deepEqual((await loadCloud())!.running, [], 'the drop ends the older command under way');
+    assert.deepEqual((await loadCloud())!.commands.filter((c) => c.id === stopped).map((c) => [c.result, c.reason]), [['rejected', 'stale']]);
+    w.relay.sync = 'ok';
     assert.equal((await account('codex:ws-new:user-7')), undefined);
     assert.equal((await loadCredentials())['codex:ws-new:user-7'], undefined);
-    assert.deepEqual((await loadCloud())!.commands.map((c) => [c.kind, c.result]), [['login.drop', 'done']]);
+    assert.deepEqual((await loadCloud())!.commands.filter((c) => c.id === id).map((c) => [c.kind, c.result]), [['login.drop', 'done']]);
     // A separately signed-in account is not one to drop: nothing happens to it.
     w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'claude', accountId: cloudAccountId('claude', DAVE.id), expiresAt: inSeconds(300) })];
     await reportCloud();

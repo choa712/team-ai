@@ -863,6 +863,8 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     // number is kept like any other, so an older command for the account cannot run after it.
     if (!account) {
       if (await relayRoutes(config, command.provider, command.accountId, signal)) return;
+      // A drop ends any older command for the account still under way, as a newer command does.
+      for (const older of (store.running ?? []).filter((e) => e.provider === command.provider && e.accountId === command.accountId)) settleRunning(store, older, 'rejected', 'stale');
       store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
       record({ ...base, result: 'done', reason: null });
       outcome.executed++;
@@ -879,6 +881,8 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
       // Not done (config.json could not be written): nothing is recorded, so the command's next send
       // tries again rather than meeting a stored failure; it ends as expired if it never succeeds.
       if (!done) return;
+      // A drop ends any older command for the account still under way, as a newer command does.
+      for (const older of (store.running ?? []).filter((e) => e.provider === command.provider && e.accountId === command.accountId)) settleRunning(store, older, 'rejected', 'stale');
       store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
       record({ ...base, result: 'done', reason: null });
       outcome.executed++;
