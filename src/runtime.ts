@@ -14,9 +14,6 @@ import { packageVersion, SERVER_VERSION } from './version.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
-// Longer than a token refresh may take to answer (providers.ts: 30 s), so a stop that has the time (one nothing
-// kills meanwhile) always sees a refresh under way land before the last save. A supervisor's stop still kills at its own limit.
-const REFRESH_SETTLE_MS = 35_000;
 // How long one save may take before the next is allowed to start, and how long
 // a stopping server waits on saves. A save normally takes milliseconds; one
 // stuck behind a saturated thread pool (see threadpool.ts) used to hold every
@@ -251,8 +248,8 @@ export async function runServer(): Promise<void> {
     // restart.ts). The count is every response the proxies have not closed yet, body upload, retry waits and
     // a slow client's read included, not the per-account figure /usage shows. The look and the stop are one
     // synchronous step: nothing can be admitted between them, and a request that arrives after the answer
-    // gets a retryable 503 instead of being cut. The stop is the SIGTERM one: it drains, waits for token
-    // refreshes under way and saves. ?supervisor=exit ends on SUPERVISOR_EXIT_CODE, which tells the
+    // gets a retryable 503 instead of being cut. Token refreshes count too: none may be under way, and none
+    // starts afterwards. The stop itself is the SIGTERM one, unchanged: it drains and saves. ?supervisor=exit ends on SUPERVISOR_EXIT_CODE, which tells the
     // supervisor that started this relay to end too rather than start the next one (supervisor.ts).
     if (req.method === 'POST' && url.pathname === '/stop-if-idle') {
       const stop = stopIdle; const code = url.searchParams.get('supervisor') === 'exit' ? SUPERVISOR_EXIT_CODE : 0;
@@ -294,8 +291,6 @@ export async function runServer(): Promise<void> {
   // moment, then cut what is left: the cut client retries, the rest reconnect
   // to the new process seconds later.
   const shutdown = async (code = 0): Promise<void> => {
-    // From here nothing new starts: the proxies refuse what arrives (retryable) and the refresh sweep takes no further account.
-    pools.forEach((pool) => { pool.stopping = true; });
     clearInterval(profileTimer); clearInterval(lapsedTimer); if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     const drained = Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await Promise.race([drained, new Promise<void>((resolve) => setTimeout(resolve, DRAIN_MS).unref())]);
@@ -303,8 +298,7 @@ export async function runServer(): Promise<void> {
     // The last save carries tokens refreshed in memory, which upstream will not
     // honour twice — so a re-login landing mid-save gets a few more tries here
     // rather than the deferred retry a running server would make.
-    // A refresh still under way holds a token upstream has already rotated: it lands in memory before the last save reads it.
-    await drained; await bounded(Promise.all(pools.map((pool) => pool.settleRefreshes())), REFRESH_SETTLE_MS); await bounded(saving, SHUTDOWN_SAVE_MS);
+    await drained; await bounded(saving, SHUTDOWN_SAVE_MS);
     const finalSave = async (): Promise<void> => { for (let attempt = 0; attempt < 3 && !await persistNow(); attempt++); };
     await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(code);
   };

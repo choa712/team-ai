@@ -151,8 +151,8 @@ export class AccountPool {
   // is before a slow client has read the body; a relay asked to stop while idle counts these instead.
   openResponses = 0;
   // Set once the relay has agreed to stop while idle (POST /stop-if-idle): a request that arrives after that
-  // answer is refused as retryable rather than started and cut by the shutdown. Any shutdown sets it: the
-  // refresh sweep starts no further account once it is set.
+  // answer is refused as retryable rather than started and cut by the shutdown, and no token refresh starts
+  // (the relay agreed with none under way, so none can be cut by its exit). A stop by signal does not set it.
   stopping = false;
 
   // A per-account concurrency cap of 0 means unlimited.
@@ -470,14 +470,8 @@ export class AccountPool {
     return promise;
   }
 
-  // Every token refresh under way, waited out: a renewed token exists only in memory until it is saved, and
-  // the refresh token it replaced is already spent. The shutdown calls this before its last save.
   // How many token refreshes are under way: a relay asked to stop while idle is not idle during one.
   get refreshesUnderWay(): number { return this.refreshes.size; }
-  async settleRefreshes(): Promise<void> {
-    while (this.refreshes.size) await Promise.allSettled([...this.refreshes.values()]);
-  }
-
   // Keep idle accounts' refresh-token chains rotating. Ordinary traffic sticks
   // to a few accounts and warm-up deliberately never refreshes, so an account
   // no one has used can sit until its access token lapses — and once the

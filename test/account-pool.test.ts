@@ -764,22 +764,18 @@ test('a keep-alive refresh that fails on a blocked account leaves the block in p
   assert.equal(pool.acquire('s'), null);
 });
 
-test('a stopping relay waits for a refresh under way and starts no further account in the sweep', async () => {
+test('a relay that agreed to stop while idle starts no token refresh, and counts the ones under way', async () => {
   const started: string[] = []; let release!: () => void; const held = new Promise<void>((resolve) => { release = resolve; });
-  const p: Provider = { ...provider, refresh: async (c) => { started.push(c.accountId!); await held; return { ...c, accessToken: `renewed-${c.accountId}` }; } };
+  const p: Provider = { ...provider, refresh: async (c) => { started.push(c.accountId!); await held; return c; } };
   const now = Date.now();
   const cred = (id: string): OAuthCredential => ({ accessToken: 'old', refreshToken: 'r', expiresAt: now + 60_000, accountId: id });
   const pool = new AccountPool(p, [account('a'), account('b')], { 'codex:a': cred('a'), 'codex:b': cred('b') }, { version: 1, accounts: {} });
   const sweep = pool.refreshLapsed();
   for (let i = 0; i < 50 && started.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(started, ['a']);
-  pool.stopping = true;
-  let settled = false; const settling = pool.settleRefreshes().then(() => { settled = true; });
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(settled, false, 'the last save must not run while a renewed token is still on its way');
-  release(); await settling; await sweep;
-  assert.equal(pool.accounts.find((a) => a.id === 'a')!.credential.accessToken, 'renewed-a', 'the renewed token is in memory before the save reads it');
-  assert.deepEqual(started, ['a'], 'the sweep took no further account once the relay was stopping');
+  assert.deepEqual(started, ['a']); assert.equal(pool.refreshesUnderWay, 1, 'a relay with this is not idle');
+  pool.stopping = true; release(); await sweep;
+  assert.equal(pool.refreshesUnderWay, 0);
+  assert.deepEqual(started, ['a'], 'the sweep took no further account');
   await pool.refresh(pool.accounts.find((a) => a.id === 'b')!, true);
-  assert.deepEqual(started, ['a'], 'and nothing else starts a refresh on a stopping relay');
+  assert.deepEqual(started, ['a'], 'and nothing else starts a refresh');
 });

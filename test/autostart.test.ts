@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { autostartOff, autostartOn, autostartPresent, autostartRun, autostartStatus, quoteArgument, setupAutostart, TASK_LABEL, taskName, type AutostartOptions, type RunResult, type Runner } from '../src/autostart.js';
+import { autostartOff, autostartOn, autostartPresent, autostartRun, autostartStatus, taskRunsProcess, quoteArgument, setupAutostart, TASK_LABEL, taskName, type AutostartOptions, type RunResult, type Runner } from '../src/autostart.js';
 
 const SID = 'S-1-5-21-1111111111-2222222222-3333333333-1001';
 const TASK = `TeamAI Supervise-${SID}`;
@@ -328,4 +328,17 @@ test('run: the existing task is started as it is, never registered again', async
   assert.ok(s.calls.some((c) => c.args[0] === '/Run'));
   assert.ok(!s.calls.some((c) => c.args[0] === '/Create'), 'a task the user changed, or a policy against registering, is left alone');
   assert.equal((await autostartRun({ platform: 'darwin' })).ok, false);
+});
+
+test('the task runs a process only when it is its own copy: same command, same data folder, task on', async () => {
+  const s = scheduler(); await autostartOn({ ...windows(s), start: false });
+  const own = '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\홍 길동\\team ai & co\\dist\\src\\cli.js" supervise --keep-relay';
+  assert.equal(await taskRunsProcess(own, windows(s)), true);
+  assert.equal(await taskRunsProcess(own.replace(/"/g, ''), windows(s)), true, 'quotes aside');
+  assert.equal(await taskRunsProcess('"C:\\nodejs\\node.exe" "D:\\other\\dist\\src\\cli.js" supervise --keep-relay', windows(s)), false, 'another install started by hand');
+  assert.equal(await taskRunsProcess(own.replace(' --keep-relay', ''), windows(s)), false);
+  assert.equal(await taskRunsProcess(own, { ...windows(s), env: { ...windows(s).env, TEAMAI_HOME: 'D:\\data' } }), false, 'this window uses another data folder than the task');
+  assert.equal(await taskRunsProcess(null, windows(s)), false);
+  assert.equal(await taskRunsProcess(own, windows(scheduler())), false, 'no task');
+  assert.equal(await taskRunsProcess(own, { ...windows(s), platform: 'darwin' }), false);
 });

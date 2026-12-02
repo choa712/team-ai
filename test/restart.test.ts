@@ -109,7 +109,7 @@ test('a supervise started by hand is left as it is', async () => {
   const linux = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
   assert.match((await restartStale({ ...linux.options, platform: 'linux' }))[0]!, /건드리지 않았습니다/);
   const windows = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
-  assert.match((await restartStale({ ...windows.options, platform: 'win32', commandLine: () => 'node C:\\t\\dist\\src\\cli.js supervise', taskPresent: () => Promise.resolve(true) }))[0]!, /건드리지 않았습니다/);
+  assert.match((await restartStale({ ...windows.options, platform: 'win32', commandLine: () => 'node C:\\t\\dist\\src\\cli.js supervise --keep-relay', taskRuns: () => Promise.resolve(false) }))[0]!, /건드리지 않았습니다/);
   assert.deepEqual(windows.asked, []);
 });
 
@@ -131,12 +131,12 @@ test('Windows: the sign-in task copy ends with its idle relay and the task is st
   const win = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, { supervisor: { pid: 20, version: NEW }, relay: { pid: 21, version: NEW } });
   let started = 0;
   const startTask = (): Promise<AutostartResult> => { started++; return Promise.resolve({ ok: true, lines: ['등록했습니다. 지금 띄웠습니다 (teamai supervise pid 20).'] }); };
-  const lines = await restartStale({ ...win.options, platform: 'win32', commandLine: () => 'C:\\node.exe "C:\\t\\dist\\src\\cli.js" supervise --keep-relay', taskPresent: () => Promise.resolve(true), startTask });
+  const lines = await restartStale({ ...win.options, platform: 'win32', commandLine: () => 'C:\\node.exe "C:\\t\\dist\\src\\cli.js" supervise --keep-relay', taskRuns: () => Promise.resolve(true), startTask });
   assert.deepEqual(win.asked, [true]); assert.equal(started, 1);
   assert.deepEqual(lines, ['teamai supervise 와 중계를 새 빌드로 다시 시작했습니다 (supervise pid 10 → 20, 중계 pid 21, TeamAI 0.1.0+bbbbbbb)']);
-  // The task switched off or missing: this supervise would not come back, so it is left.
+  // The task is missing, switched off, or runs another install or data folder: this supervise would not come back, so it is left.
   const off = pc({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } });
-  assert.match((await restartStale({ ...off.options, platform: 'win32', commandLine: () => 'node cli.js supervise --keep-relay', taskPresent: () => Promise.resolve(false) }))[0]!, /건드리지 않았습니다/);
+  assert.match((await restartStale({ ...off.options, platform: 'win32', commandLine: () => 'node cli.js supervise --keep-relay', taskRuns: () => Promise.resolve(false) }))[0]!, /건드리지 않았습니다/);
   assert.deepEqual(off.asked, []);
 });
 

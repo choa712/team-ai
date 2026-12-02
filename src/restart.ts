@@ -9,9 +9,9 @@
 //   - only when the relay is relaying no request. The relay itself decides
 //     that (POST /stop-if-idle, runtime.ts): it counts every request it has
 //     admitted and not finished, stops in the same step, and refuses what
-//     arrives afterwards as retryable. Its stop is the one SIGTERM starts, so
-//     it drains, waits for token refreshes and saves, on Windows too, where a
-//     signal would end it at once;
+//     arrives afterwards as retryable. It agrees only with no token refresh
+//     under way and starts none afterwards. Its stop is the one SIGTERM starts,
+//     so it drains and saves, on Windows too, where a signal would end it at once;
 //   - nothing is signalled from here. A supervisor on an old build is not
 //     stopped by this process: the relay is asked to end with an exit code
 //     that tells the supervisor that started it to end too (supervisor.ts),
@@ -28,7 +28,7 @@
 //
 // Nothing here reads credentials.json; the relay is asked through its control
 // port with the client token, as `teamai usage` asks it.
-import { autostartPresent, autostartRun, KEEP_RELAY, LAUNCHD_LABEL, runProgram, type AutostartResult, type Runner } from './autostart.js';
+import { autostartRun, taskRunsProcess, LAUNCHD_LABEL, runProgram, type AutostartResult, type Runner } from './autostart.js';
 import { processAlive, processCommandLine } from './process-identity.js';
 import { recordedServerPid, runningRelayBuild } from './runtime.js';
 import { loadConfig } from './storage.js';
@@ -87,7 +87,7 @@ export interface RestartOptions {
   relayPid?: () => Promise<number | null>;
   stopIfIdle?: (pid: number, withSupervisor: boolean) => Promise<IdleStop>;
   commandLine?: (pid: number) => string | null;
-  taskPresent?: () => Promise<boolean | null>;
+  taskRuns?: (commandLine: string | null) => Promise<boolean>;
   startTask?: () => Promise<AutostartResult>;
   alive?: (pid: number) => boolean;
   waitMs?: number;
@@ -97,7 +97,7 @@ export interface RestartOptions {
 type Manager = 'launchd' | 'task' | null;
 
 // What will start this supervisor again: launchd when the login item's process is this one, Windows' sign-in
-// task when this is its `supervise --keep-relay` and the task is there and on. Anything else was started by hand.
+// task when this process is the task's own copy for this data folder. Anything else was started by hand.
 async function managerOf(pid: number, options: RestartOptions, platform: NodeJS.Platform, run: Runner): Promise<Manager> {
   if (platform === 'darwin') {
     const uid = options.uid ?? process.getuid?.();
@@ -107,10 +107,8 @@ async function managerOf(pid: number, options: RestartOptions, platform: NodeJS.
       return printed.code === 0 && Number(/^\s*pid = (\d+)\s*$/m.exec(printed.out)?.[1]) === pid ? 'launchd' : null;
     } catch { return null; }
   }
-  if (platform === 'win32') {
-    if (!KEEP_RELAY.test((options.commandLine ?? processCommandLine)(pid) ?? '')) return null;
-    return await (options.taskPresent ?? autostartPresent)() === true ? 'task' : null;
-  }
+  // Windows: the task's own copy, for this data folder (autostart.ts taskRunsProcess); not merely any `supervise --keep-relay`.
+  if (platform === 'win32') return await (options.taskRuns ?? taskRunsProcess)((options.commandLine ?? processCommandLine)(pid)) ? 'task' : null;
   return null;
 }
 
@@ -154,7 +152,7 @@ export async function restartStale(options: RestartOptions): Promise<string[]> {
   if (asked.kind === 'refreshing') return [`${what}가 옛 빌드로 돌지만, 중계가 계정 토큰을 갱신하는 중이라 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
   if (asked.kind === 'unknown') return [`${what}가 옛 빌드로 돌지만, 중계가 처리 중인 요청이 없는지 답하지 않아 다시 시작하지 않았습니다. 잠시 뒤 ${AGAIN} 를 다시 실행합니다`];
   if (asked.kind === 'unsupported') return [`${what}가 옛 빌드로 돕니다. 이 중계는 처리 중인 요청이 없는지 답하는 기능보다 오래된 빌드라 다시 시작하지 않았습니다. ${once}`];
-  // The relay has agreed it is idle and is stopping on its own: draining, waiting for refreshes, saving.
+  // The relay has agreed it is idle (no request, no token refresh) and is stopping on its own: draining, saving.
 
   if (supervisorStale) {
     // The supervisor ends by itself once its relay has exited with the code that says so. It is not signalled:

@@ -208,6 +208,29 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
 }
 
+// For restart.ts: whether the process with this command line is this user's task's own copy, for this data folder.
+// The task's arguments (after conhost's --headless) must be what the process runs, quotes and case aside, and
+// the data folder the task names (--teamai-home, or none) must be the one this window uses: a supervise started
+// by hand with --keep-relay, from another install or for another folder, is not the task's and would not come
+// back when the task is started. False when the task is missing, switched off, or cannot be read.
+export async function taskRunsProcess(commandLine: string | null, options: AutostartOptions = {}): Promise<boolean> {
+  if ((options.platform ?? process.platform) !== 'win32' || !commandLine) return false;
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  try {
+    const queried = await run(system32(env, 'schtasks.exe'), ['/Query', '/TN', taskName(await userSid(run, env)), '/XML']);
+    const text = queried.out.replace(/\0/g, '');
+    if (queried.code !== 0 || /<Enabled>\s*false\s*<\/Enabled>/i.test(text)) return false;
+    const written = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
+    if (!written) return false;
+    const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const task = plain(written).replace(/^--headless /, '');
+    if (!KEEP_RELAY.test(task) || !plain(commandLine).endsWith(task)) return false;
+    const here = env.TEAMAI_HOME ? win32.resolve(env.TEAMAI_HOME) : env.XDG_CONFIG_HOME ? win32.resolve(env.XDG_CONFIG_HOME, 'teamai') : null;
+    const named = / --teamai-home (.+)$/.exec(task)?.[1] ?? null;
+    return here === null ? named === null : named === here.toLowerCase();
+  } catch { return false; }
+}
+
 // The rule for a stopped setup (Ctrl-C): every schtasks call that changes
 // something (/Create, /Run) goes through here, which looks at the signal right
 // before the call with nothing awaited in between, so no call starts after a
