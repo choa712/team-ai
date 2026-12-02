@@ -52,8 +52,9 @@ test('doctor lines: one problem for each of supervise and relay on another build
   assert.match(both[1]!.text, /중계\(pid 11\)가 설치된 빌드\(0\.1\.0\+bbbbbbb\)가 아닌 0\.1\.0\+aaaaaaa로 돕니다/);
   assert.ok(both.every((line) => !line.fix.startsWith('teamai update')), 'a supervise too old to name its build is not one update restarts');
   assert.equal(staleLines({ supervisor: { pid: 10, version: null }, relay: { pid: 11, version: null } }, NEW, 'darwin', 501)[0]!.fix,
-    '열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (로그인 항목이면 launchctl kickstart -k gui/501/com.teamai.proxy, 아니면 teamai restart). 그 뒤로는 teamai update 가 다시 시작합니다');
+    '열린 세션이 없을 때 이번 한 번만 직접 다시 시작합니다 (로그인 항목이면 launchctl kickstart -k gui/501/com.teamai.proxy, 아니면 teamai supervise 를 띄운 터미널에서 멈춘(Ctrl-C) 뒤 다시 실행). 그 뒤로는 teamai update 가 다시 시작합니다');
   assert.match(staleLines({ supervisor: { pid: 10, version: null }, relay: null }, NEW, 'win32')[0]!.fix, /로그아웃했다가 다시 로그인/);
+  assert.doesNotMatch(staleLines({ supervisor: { pid: 10, version: null }, relay: null }, NEW, 'linux')[0]!.fix, /teamai restart/, 'teamai restart leaves a supervise started by hand running');
   const named = staleLines({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, NEW);
   assert.ok(named.every((line) => line.fix.startsWith('teamai update')), 'builds that name themselves are restarted by update');
   const alone = staleLines({ supervisor: null, relay: { pid: 11, version: OLD } }, NEW);
