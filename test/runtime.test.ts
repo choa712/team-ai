@@ -5,7 +5,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { legacyPorts, listenersHealthy, recordedServerPid, runningPid, syncPools } from '../src/runtime.js';
+import { hasServableAccount, legacyPorts, listenersHealthy, recordedServerPid, runningPid, syncPools } from '../src/runtime.js';
 import type { AccountPool } from '../src/account-pool.js';
 import { defaultConfig, paths, saveConfig } from '../src/storage.js';
 import type { StoredAccount, TeamAIConfig } from '../src/types.js';
@@ -97,4 +97,19 @@ test('pool updates run one at a time, each reading config.json in its own turn',
   } finally {
     if (oldHome === undefined) delete process.env.TEAMAI_HOME; else process.env.TEAMAI_HOME = oldHome;
   }
+});
+
+// The test runServer applies through AccountPool: an account counts once its
+// credential is stored, whether or not it is enabled.
+test('hasServableAccount: only an account with its credential gives the relay something to serve', () => {
+  const stored = (id: string, enabled = true): StoredAccount => ({ id, provider: 'claude', label: `${id}@example.com`, enabled, priority: null, credentialId: `cred-${id}`, createdAt: '2026-01-01T00:00:00Z' });
+  const credential = { accessToken: 'a', refreshToken: 'r', expiresAt: 0, accountId: 'acct' };
+  assert.equal(hasServableAccount([], {}), false);
+  assert.equal(hasServableAccount([stored('one')], {}), false);
+  assert.equal(hasServableAccount([stored('one')], { 'cred-other': credential }), false);
+  assert.equal(hasServableAccount([stored('one')], { 'cred-one': credential }), true);
+  assert.equal(hasServableAccount([stored('off', false)], { 'cred-off': credential }), true);
+  // The file is parsed without a schema: a file holding null or a string has no login.
+  assert.equal(hasServableAccount([stored('one')], null), false);
+  assert.equal(hasServableAccount([stored('one')], JSON.parse('"cred-one"')), false);
 });

@@ -262,6 +262,10 @@ export interface FrameView {
   remeasure?: RemeasureView;
   // In add mode: whether the account about to be added is marked private (`m`).
   addPrivate?: boolean;
+  // Whether some account has its credential, so the relay has something to
+  // serve (runtime.ts hasServableAccount). The live TUI passes it; absent (a
+  // capture) it is taken to follow whether any account is configured.
+  loggedIn?: boolean;
 }
 
 // The normal-mode key hints. When they do not fit, the ones a user is least
@@ -281,9 +285,15 @@ export function buildFrame(config: TeamAIConfig, state: PersistedState, view: Fr
   const accounts = config.accounts; const ordered = displayOrder(accounts, state, sortByHeadroom, providers);
   const barWidth = width >= 120 ? 18 : 12; const lines: string[] = [];
   const counts = PROVIDER_IDS.map((id) => `${PROVIDER_LABELS[id]} ${accounts.filter((account) => account.provider === id).length}`).join('  ');
-  const headerLeft = color(1, ' TeamAI'); const headerRight = `${color(32, '● running')}  ${counts}  ${config.proxy.host}:${PROVIDER_IDS.map((id) => providerPort(config.proxy, id)).join('/')} `;
+  // With no logged-in account the relay is not running (it exits with "No
+  // accounts configured"), so the header must not claim it is.
+  const loggedIn = view.loggedIn ?? accounts.length > 0;
+  const relayBadge = loggedIn ? color(32, '● running') : color(33, accounts.length ? '● not logged in' : '● no accounts');
+  const headerLeft = color(1, ' TeamAI'); const headerRight = `${relayBadge}  ${counts}  ${config.proxy.host}:${PROVIDER_IDS.map((id) => providerPort(config.proxy, id)).join('/')} `;
   lines.push(`${headerLeft}${' '.repeat(Math.max(1, width - visible(headerLeft) - visible(headerRight)))}${headerRight}`); lines.push('━'.repeat(width));
-  if (!providers.length) lines.push(color(90, '  Every account section is hidden — press v to show one.'));
+  if (!accounts.length) lines.push(color(33, '  No accounts yet. Press a, then 1 for Claude or 2 for Codex, and log in. The relay starts once one is added.'));
+  else if (!loggedIn) lines.push(color(33, '  No account is logged in. Press a and log in to one again. The relay starts once one is.'));
+  else if (!providers.length) lines.push(color(90, '  Every account section is hidden — press v to show one.'));
   // The fixed columns after the account name, each dropped when switched off.
   const headCells = (plan: string, state: string, rank: string): string => `${on('col:plan') ? ` ${fit(plan, 10)}` : ''}${on('col:state') ? ` ${fit(state, 10)}` : ''}${on('col:order') ? ` ${rank.padEnd(4)}` : ''}`;
   const headWidth = 26 + (on('col:plan') ? 11 : 0) + (on('col:state') ? 11 : 0) + (on('col:order') ? 5 : 0);

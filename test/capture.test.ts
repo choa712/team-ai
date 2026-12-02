@@ -62,3 +62,34 @@ test('none keeps labels for a private capture', async () => {
     assert.match(text, /bob@example\.com/);
   } finally { delete process.env.TEAMAI_HOME; }
 });
+
+// The seeded home has accounts but no credentials.json: the relay has nothing
+// to serve, and the capture says so the way the live dashboard does. With a
+// credential for one of them it shows a running relay again.
+test('capture says not logged in when no account has its credential', async () => {
+  const root = await seedHome(); process.env.TEAMAI_HOME = root;
+  try {
+    const without = await readFile((await captureDashboard({ level: 'full' })).text, 'utf8');
+    assert.match(without, /not logged in/);
+    assert.match(without, /No account is logged in/);
+    assert.doesNotMatch(without, /running/);
+    await writeFile(join(root, 'credentials.json'), JSON.stringify({ 'cred-alice.long.address@example.com': { accessToken: 'a', refreshToken: 'r', expiresAt: 0, accountId: 'acct' } }));
+    const withOne = await readFile((await captureDashboard({ level: 'full' })).text, 'utf8');
+    assert.match(withOne, /running/);
+    assert.doesNotMatch(withOne, /not logged in/);
+  } finally { delete process.env.TEAMAI_HOME; }
+});
+
+// A broken login file must not fail the capture: it falls back to whether an
+// account is configured, as before loggedIn existed.
+test('capture survives an unreadable login file', async () => {
+  const root = await seedHome(); process.env.TEAMAI_HOME = root;
+  try {
+    await writeFile(join(root, 'credentials.json'), '{not json');
+    const text = await readFile((await captureDashboard({ level: 'full' })).text, 'utf8');
+    assert.match(text, /running/);
+    // Valid JSON that is not an object is no stored login, not a crash.
+    await writeFile(join(root, 'credentials.json'), 'null');
+    assert.match(await readFile((await captureDashboard({ level: 'full' })).text, 'utf8'), /not logged in/);
+  } finally { delete process.env.TEAMAI_HOME; }
+});

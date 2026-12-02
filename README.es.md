@@ -55,7 +55,7 @@ teamai login
 tai
 ```
 
-`login` pregunta si quieres agregar `[1] Claude`, `[2] Codex` o `[3] Grok`. Repítelo para sumar más cuentas. `tai` es el comando corto de sesión y equivale a `teamai start`: levanta el relé local y abre el panel. Desde la TUI, pulsa `1` para lanzar Claude Code, `2` para lanzar Codex o `3` para lanzar Grok. Cuando el cliente termina, vuelves al panel.
+`login` pregunta si quieres agregar `[1] Claude`, `[2] Codex` o `[3] Grok`. Repítelo para sumar más cuentas. `tai` es el comando corto de sesión y equivale a `teamai start`: levanta el relé local y abre el panel. Si todavía no hay ninguna cuenta con sesión iniciada, el relé se detendría al instante, así que el panel se abre sin él y lo indica: pulsa `a` ahí para agregar la primera cuenta y el relé arranca. Desde la TUI, pulsa `1` para lanzar Claude Code, `2` para lanzar Codex o `3` para lanzar Grok. Cuando el cliente termina, vuelves al panel.
 
 Para iniciar una sesión directa con un proveedor, usa los lanzadores dedicados. Inician el relé de TeamAI automáticamente cuando hace falta y pasan todos los argumentos finales al cliente oficial:
 
