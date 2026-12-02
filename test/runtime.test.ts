@@ -109,4 +109,7 @@ test('hasServableAccount: only an account with its credential gives the relay so
   assert.equal(hasServableAccount([stored('one')], { 'cred-other': credential }), false);
   assert.equal(hasServableAccount([stored('one')], { 'cred-one': credential }), true);
   assert.equal(hasServableAccount([stored('off', false)], { 'cred-off': credential }), true);
+  // The file is parsed without a schema: a file holding null or a string has no login.
+  assert.equal(hasServableAccount([stored('one')], null), false);
+  assert.equal(hasServableAccount([stored('one')], JSON.parse('"cred-one"')), false);
 });

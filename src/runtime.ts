@@ -54,8 +54,10 @@ export function legacyPorts(config: TeamAIConfig, id: ProviderId): number[] {
 
 // Whether the relay has anything to serve: an account that has its credential,
 // the same test AccountPool applies to build its pool. With none, runServer
-// stops at once with "No accounts configured".
-export function hasServableAccount(accounts: TeamAIConfig['accounts'], credentials: Record<string, OAuthCredential>): boolean {
+// stops at once with "No accounts configured". The login file is read without
+// a schema check, so anything but an object (a file holding null) has none.
+export function hasServableAccount(accounts: TeamAIConfig['accounts'], credentials: Record<string, OAuthCredential> | null | undefined): boolean {
+  if (!credentials || typeof credentials !== 'object') return false;
   return accounts.some((account) => PROVIDER_IDS.includes(account.provider) && Boolean(credentials[account.credentialId]));
 }
 

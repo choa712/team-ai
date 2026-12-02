@@ -88,5 +88,8 @@ test('capture survives an unreadable login file', async () => {
     await writeFile(join(root, 'credentials.json'), '{not json');
     const text = await readFile((await captureDashboard({ level: 'full' })).text, 'utf8');
     assert.match(text, /running/);
+    // Valid JSON that is not an object is no stored login, not a crash.
+    await writeFile(join(root, 'credentials.json'), 'null');
+    assert.match(await readFile((await captureDashboard({ level: 'full' })).text, 'utf8'), /not logged in/);
   } finally { delete process.env.TEAMAI_HOME; }
 });
