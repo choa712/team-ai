@@ -445,6 +445,15 @@ test('a running relay that does not confirm a drop leaves it to be tried again; 
     w.cloud.commands = [drop];
     await reportCloud();
     assert.equal((await loadCloud())!.commands.find((c) => c.id === drop.id)?.result, 'done');
+    // The drop's number is kept: an older command for the account, sent late, is stale.
+    w.cloud.loginList = [entry];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.ok(await account('codex:ws-new:user-7'));
+    const older = w.cloud.signCommand({ id: commandId(), cmdSeq: 0 + 1, kind: 'account.disable', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) });
+    w.cloud.commands = [older];
+    await reportCloud();
+    assert.deepEqual([(await loadCloud())!.commands.find((c) => c.id === older.id)?.reason, (await account('codex:ws-new:user-7'))!.enabled], ['stale', true]);
   } finally { await done(w); }
 });
 

@@ -854,16 +854,20 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     const account = findAccount(config, command.provider, command.accountId);
     const label = account ? maskLabel(account.label, 'partial', 0) : undefined;
     const base = { id: command.id, kind: command.kind, provider: command.provider, ...(label ? { account: label } : {}) };
-    // A drop for an account config.json no longer names (never held, or an earlier try took it off) is
-    // done once no running relay still routes to it; until then it is tried again at the next send.
-    if (!account && command.kind === 'login.drop') {
-      if (!(await relayRoutes(config, command.provider, command.accountId, signal))) record({ ...base, result: 'done', reason: null });
-      return;
-    }
-    if (!account) { record({ ...base, result: 'rejected', reason: 'unknown_account' }); return; }
+    if (!account && command.kind !== 'login.drop') { record({ ...base, result: 'rejected', reason: 'unknown_account' }); return; }
     if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); return; }
     const seqKey = `${command.provider}:${command.accountId}`;
     if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }
+    // A drop for an account config.json no longer names (never held, or an earlier try took it off) is
+    // done once no running relay still routes to it; until then it is tried again at the next send. Its
+    // number is kept like any other, so an older command for the account cannot run after it.
+    if (!account) {
+      if (await relayRoutes(config, command.provider, command.accountId, signal)) return;
+      store.cmdSeqs[seqKey] = command.cmdSeq; await saveCloud(store);
+      record({ ...base, result: 'done', reason: null });
+      outcome.executed++;
+      return;
+    }
     // login.drop (4.18.6): forget a server-managed account's token here and now. The relay alone writes
     // credentials.json, so it does the forgetting; with no relay running, or one that does not confirm,
     // the account is taken off config.json, and its token goes at the relay's next start. Dropping is
