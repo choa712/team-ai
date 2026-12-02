@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { buildFrame, displayOrder, visibleProviders, type FrameMode } from './frame.js';
 import { renderFrame } from './png.js';
 import { redactSnapshot, redactor, type RedactLevel } from './redact.js';
-import { dataDir, loadConfig, loadState } from './storage.js';
+import { hasServableAccount } from './runtime.js';
+import { dataDir, loadConfig, loadCredentials, loadState } from './storage.js';
 
 export interface CaptureOptions {
   level: RedactLevel;
@@ -37,7 +38,11 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
   // The footer message may name an account ("Added …"), so it goes through
   // the same mask as everything else.
   const message = redactor(rawConfig.accounts, options.level)(options.message ?? '');
-  const lines = buildFrame(config, state, { width, selectedId, mode: options.mode ?? 'normal', message, sortByHeadroom });
+  // The same relay test the live TUI draws with, so a capture of a screen that
+  // says "not logged in" says so too. Only the yes/no leaves this line, and an
+  // unreadable login file falls back to the frame's own test.
+  const loggedIn = await loadCredentials().then((credentials) => hasServableAccount(rawConfig.accounts, credentials)).catch(() => undefined);
+  const lines = buildFrame(config, state, { width, selectedId, mode: options.mode ?? 'normal', message, sortByHeadroom, loggedIn });
   const dir = options.outDir ?? join(dataDir(), 'captures');
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const name = `teamai-${stamp(new Date())}`; const body = `${lines.join('\n')}\n`; const image = renderFrame(lines);

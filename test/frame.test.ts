@@ -307,3 +307,26 @@ test('renewal column: no guess for an unhealthy status, a missing creation date 
   assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15), null)), 'D-14');
   assert.equal(renewalCell(at(2026, 12, 1), subscription(at(2026, 10, 15), 'trialing')), 'D-14');
 });
+
+// With no account the relay is not running, and the dashboard is where the
+// first one is added: the header says so and the body names the keys.
+test('no accounts: the header does not claim a running relay and the body says how to add one', () => {
+  const draw = (accounts: StoredAccount[]) => buildFrame({ ...defaultConfig(), accounts }, usage({}), { width: 120, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true }).map(plain);
+  const empty = draw([]);
+  assert.ok(empty[0]!.includes('● no accounts') && !empty[0]!.includes('running'));
+  assert.ok(empty.some((line) => line.includes('No accounts yet. Press a, then 1 for Claude or 2 for Codex')));
+  const one = draw([account('claude', 'c@example.com')]);
+  assert.ok(one[0]!.includes('● running'));
+  assert.ok(!one.some((line) => line.includes('No accounts yet')));
+});
+
+// An account whose credential is gone serves nothing either: the live TUI says
+// so (loggedIn false) rather than showing a running relay.
+test('accounts without a credential: the header says not logged in and the body says to log in again', () => {
+  const draw = (loggedIn?: boolean) => buildFrame({ ...defaultConfig(), accounts: [account('claude', 'c@example.com')] }, usage({}), { width: 120, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true, loggedIn }).map(plain);
+  const out = draw(false);
+  assert.ok(out[0]!.includes('● not logged in') && !out[0]!.includes('running'));
+  assert.ok(out.some((line) => line.includes('No account is logged in. Press a and log in to one again.')));
+  assert.ok(draw(true)[0]!.includes('● running'));
+  assert.ok(draw(undefined)[0]!.includes('● running'));
+});

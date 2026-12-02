@@ -19,8 +19,8 @@ import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js
 import { cloudStatus, linkCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
 import { uploadLogin } from './managed-logins.js';
 import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
-import { ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
-import { dataDir, loadConfig, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
+import { hasServableAccount, ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
+import { dataDir, loadConfig, loadCredentials, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
 import { recordedSupervisorPid, reportingPid, runSupervisor } from './supervisor.js';
 import { runTui } from './tui.js';
 import { resolveInvocation } from './invocation.js';
@@ -62,11 +62,11 @@ async function main(): Promise<void> {
       await runSupervisor(fileURLToPath(import.meta.url), { keepRelay: hasFlag('--keep-relay') }); break;
     }
     case 'codex-app': await codexApp(args[0]); break;
-    case 'start': await ensureServer(); await runTui(); break;
+    case 'start': await ensureServerForDashboard(); await runTui(); break;
     case 'status': await status(); break;
     case 'usage': await usage(); break;
     case 'stop': await stop(); break;
-    case 'restart': await stop(true); await ensureServer(); await runTui(); break;
+    case 'restart': await stop(true); await ensureServerForDashboard(); await runTui(); break;
     case 'session': await runClient(await selectProvider('Select session'), args.filter((x) => x !== '--')); break;
     case 'claude': await runClient('claude', args.filter((x) => x !== '--')); break;
     case 'codex': await runClient('codex', args.filter((x) => x !== '--')); break;
@@ -285,6 +285,18 @@ async function ensureServer(): Promise<void> {
   let detail = '';
   try { detail = (await readFile(log, 'utf8')).trim(); } catch { /* nothing was written */ }
   throw new Error(detail ? `TeamAI server did not start: ${detail}` : `TeamAI server did not start (see ${log})`);
+}
+
+// The dashboard is where the first account is added (`a`), and it reads only
+// the config and state files. With no logged-in account the relay exits at
+// once, so waiting for it ends in "did not bring the server up" (under a
+// supervisor) or "No accounts configured" and the dashboard never opens.
+// Open it without the relay then: adding an account starts it (tui.ts restartDaemon).
+// A login file that cannot be read is not "no account": start the relay as
+// before, so its own error (it reads the same file) is what the user sees.
+async function ensureServerForDashboard(): Promise<void> {
+  const credentials = await loadCredentials().catch(() => null);
+  if (credentials === null || hasServableAccount((await loadConfig()).accounts, credentials)) await ensureServer();
 }
 
 // A relay started before this provider had any account does not listen for it

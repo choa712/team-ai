@@ -131,7 +131,7 @@ teamai import grok     # shares ~/.grok's refresh token; prefer login for a pool
 teamai status                             # server state + accounts; use this to check health
 teamai usage --json                       # quota per account/window as JSON; live, spends no quota
 teamai accounts [claude|codex]            # accounts only
-teamai start                              # start relay + open dashboard (needs a TTY)
+teamai start                              # start relay + open dashboard (needs a TTY); with no logged-in account, dashboard only
 teamai stop
 teamai restart
 teamai server                             # run relay in the foreground (for a supervisor)
