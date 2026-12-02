@@ -5,8 +5,8 @@ import { captureDashboard } from './capture.js';
 import { copyImageToClipboard, revealInFolder } from './desktop.js';
 import { buildFrame, color, DISPLAY_ITEMS, displayOrder, ESC, remeasured, SPINNER, toggleShown, visibleProviders, type FrameMode, type RemeasureView } from './frame.js';
 import type { RedactLevel } from './redact.js';
-import { ownsServerPid, recordedServerPid, releaseServerFile, runningPid } from './runtime.js';
-import { loadConfig, loadState, paths, removeAccount, saveConfig, upsertAccount, withConfigLock } from './storage.js';
+import { hasServableAccount, ownsServerPid, recordedServerPid, releaseServerFile, runningPid } from './runtime.js';
+import { loadConfig, loadCredentials, loadState, paths, removeAccount, saveConfig, upsertAccount, withConfigLock } from './storage.js';
 import { recordedSupervisorPid } from './supervisor.js';
 import type { PersistedState, ProviderId, StoredAccount, TeamAIConfig } from './types.js';
 import type { UsageAccountReport, UsageReport } from './usage.js';
@@ -41,7 +41,8 @@ export async function runTui(): Promise<void> {
   const render = async (): Promise<void> => {
     const config = await loadConfig(); const state = await loadState(); const visibleRows = ordering(config, state); const current = selected(visibleRows); if (current && !visibleRows.some((a) => a.credentialId === selectedId)) selectedId = current.credentialId;
     const width = Math.max(80, process.stdout.columns || 120); const height = Math.max(24, process.stdout.rows || 40);
-    const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, viewCursor, remeasure: remeasureView ?? undefined, addPrivate });
+    const loggedIn = hasServableAccount(config.accounts, await loadCredentials());
+    const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, viewCursor, remeasure: remeasureView ?? undefined, addPrivate, loggedIn });
     process.stdout.write(`${ESC}H${lines.join('\n')}`);
   };
 
