@@ -6,7 +6,7 @@ import { AccountPool } from './account-pool.js';
 import { createProxy, secureEqual } from './proxy.js';
 import { createServer } from 'node:http';
 import { providers } from './providers.js';
-import { appendLog, defaultConfig, dropManagedAccount, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, saveCredentialsIfUnchanged, saveState } from './storage.js';
+import { appendLog, defaultConfig, dropManagedAccount, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, saveCredentialsIfUnchanged, saveState } from './storage.js';
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
@@ -93,7 +93,7 @@ export async function runServer(): Promise<void> {
     const generation = ++saveGeneration; const current = (): boolean => generation === saveGeneration;
     const snapshot = await readCredentialsText(); const updated = (snapshot ? JSON.parse(snapshot) : {}) as Record<string, OAuthCredential>;
     const adopted = pools.reduce((n, p) => n + p.adoptCredentials(updated), 0); if (adopted) record(`Adopted ${adopted} re-logged credential(s)`, true);
-    const next: PersistedState = { version: 1, accounts: {}, events, notices, signals: signals.export() }; pools.forEach((p) => p.exportState(next)); for (const p of pools) for (const a of p.accounts) if (!a.draining) updated[a.credentialId] = a.credential;
+    const next: PersistedState = { version: 1, accounts: {}, events, notices, signals: signals.export() }; pools.forEach((p) => p.exportState(next)); for (const p of pools) for (const a of p.accounts) if (!a.draining) updated[a.credentialId] = a.managed && !a.managed.uploading ? { ...a.credential, refreshToken: null } : a.credential;
     const lines = pendingLog.splice(0);
     const [, written] = await Promise.all([saveState(next, async () => current()), saveCredentialsIfUnchanged(updated, snapshot, current), appendLog(paths().events, lines).catch((error: Error) => console.log(`[TeamAI] activity log unwritable: ${error.message}`))]);
     if (!written && current()) persist('Credentials changed on disk during a save; saving again', true);
@@ -251,7 +251,7 @@ export async function runServer(): Promise<void> {
     // A server-managed company account's token (4.18.8): the collector hands each access token the
     // server gives this PC to the relay, which alone writes credentials.json, or tells it to forget one.
     if (req.method === 'POST' && url.pathname === '/managed') {
-      const answer = await serveManaged(req).catch((error: Error) => ({ status: 500, body: { error: 'failed' }, note: `POST /managed failed: ${error.message}` }));
+      const answer = await serveManaged(req, (credentialId, change) => { for (const pool of pools) pool.takeManaged(credentialId, change); }).catch((error: Error) => ({ status: 500, body: { error: 'failed' }, note: `POST /managed failed: ${error.message}` }));
       if (answer.status === 200) { await syncPools(pools); await persistNow(); persist(answer.note, true); }
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       return;
@@ -463,9 +463,12 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 }
 
 // POST /managed: { action: 'put', provider, accountKey, label, version, serverId, cloudId, expiresAt,
-// credential } or { action: 'drop', credentialId }. The values are checked here, not trusted: the body
-// comes from the collector, which got them from a signed server answer, but a shape is cheap to check.
-export async function serveManaged(req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; note: string }> {
+// credential }, { action: 'drop', credentialId }, or { action: 'handed', credentialId, version,
+// serverId, cloudId } from `teamai cloud upload` once the server took the login. The values are checked
+// here, not trusted: the body comes from the collector or the upload, which got them from a signed
+// server answer, but a shape is cheap to check. `land` updates the pools' memory before the files.
+type Landing = (credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<import('./types.js').StoredAccount['managed']> }) => void;
+export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = () => undefined): Promise<{ status: number; body: unknown; note: string }> {
   const parts: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
   let value: Record<string, unknown>;
@@ -474,6 +477,13 @@ export async function serveManaged(req: import('node:http').IncomingMessage): Pr
   const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max;
   const uuid = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
   const bad = { status: 400, body: { error: 'bad_request' }, note: '' };
+  if (value.action === 'handed') {
+    if (!text(value.credentialId, 300) || !Number.isSafeInteger(value.version) || (value.version as number) < 1 || !uuid(value.serverId) || !uuid(value.cloudId)) return bad;
+    const managed = { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId };
+    land(value.credentialId, { managed });
+    await finishUpload(value.credentialId, managed);
+    return { status: 200, body: { handed: true }, note: 'An account was handed over to TeamAI Cloud' };
+  }
   if (value.action === 'drop') {
     if (!text(value.credentialId, 300)) return bad;
     const dropped = await dropManagedAccount(value.credentialId);
@@ -488,7 +498,10 @@ export async function serveManaged(req: import('node:http').IncomingMessage): Pr
   // one it holds, if it held the account already, stays.
   const stored: OAuthCredential = { accessToken: credential.accessToken as string, refreshToken: null, expiresAt: credential.expiresAt as number, accountId: credential.accountId,
     ...(text(credential.organizationId, 200) ? { organizationId: credential.organizationId } : {}), ...(text(credential.userId, 200) ? { userId: credential.userId } : {}) };
-  const account = await putManagedAccount(value.provider as ProviderId, value.accountKey, value.label, stored, { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId, expiresAt: value.expiresAt });
+  const managed = { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId, expiresAt: value.expiresAt };
+  const held = (await loadConfig()).accounts.find((a) => a.provider === value.provider && a.id === value.accountKey);
+  if (held) land(held.credentialId, { accessToken: stored.accessToken, expiresAt: stored.expiresAt, managed });
+  const account = await putManagedAccount(value.provider as ProviderId, value.accountKey, value.label, stored, managed);
   return { status: 200, body: { credentialId: account.credentialId }, note: 'A server-managed account got a new token (TeamAI Cloud)' };
 }
 

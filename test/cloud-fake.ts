@@ -242,7 +242,8 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // sync 'stale' answers with every account still on, as a relay that did not take the change;
 // 'reset' drops the connection, as a relay that is there but does not answer.
 // `onSync` runs when /sync arrives, before it answers: what is on disk while a command is being carried out.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
+// `managed` set answers POST /managed with that status instead of the relay's own handler.
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; managed?: number; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
   const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
@@ -251,7 +252,8 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
     // POST /managed is the relay's own handler, writing this test's TEAMAI_HOME (runtime.ts serveManaged).
     if (url.pathname === '/managed' && req.method === 'POST' && req.headers.authorization === `Bearer ${token}`) {
       relay.calls.push(`${req.method} ${req.url}`);
-      const answer = await serveManaged(req);
+      if (relay.managed !== undefined) { await body(req); return json(relay.managed, {}); }
+      const answer = await serveManaged(req).catch(() => ({ status: 500, body: { error: 'failed' } }));
       return json(answer.status, answer.body);
     }
     await body(req);

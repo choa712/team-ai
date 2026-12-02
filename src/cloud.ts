@@ -854,7 +854,9 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     const account = findAccount(config, command.provider, command.accountId);
     const label = account ? maskLabel(account.label, 'partial', 0) : undefined;
     const base = { id: command.id, kind: command.kind, provider: command.provider, ...(label ? { account: label } : {}) };
-    if (!account) { record({ ...base, result: 'rejected', reason: 'unknown_account' }); return; }
+    // A drop for an account this PC does not hold (never had it, or an earlier try already took it off
+    // config.json) has nothing left to do.
+    if (!account) { record({ ...base, ...(command.kind === 'login.drop' ? { result: 'done', reason: null } : { result: 'rejected', reason: 'unknown_account' }) }); return; }
     if (checked.expired) { record({ ...base, result: 'rejected', reason: 'expired' }); return; }
     const seqKey = `${command.provider}:${command.accountId}`;
     if (command.cmdSeq <= (store.cmdSeqs[seqKey] ?? 0)) { record({ ...base, result: 'rejected', reason: 'stale' }); return; }

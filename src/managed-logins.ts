@@ -139,11 +139,14 @@ async function putLogin(config: TeamAIConfig, login: ServerLogin, placed: Awaite
 export async function dropManaged(config: TeamAIConfig, account: StoredAccount, signal?: AbortSignal): Promise<boolean> {
   const answer = await cloudInternals.relayPost(config, '/managed', { action: 'drop', credentialId: account.credentialId }, signal);
   if (cloudInternals.answered(answer) && answer.status === 200) return true;
-  // A relay that is not running, or did not confirm: the account leaves config.json here, and a relay
-  // that is running is asked to take that in; the token goes at its next start if not before.
-  const forgotten = await forgetManagedAccount(account.credentialId);
-  if (cloudInternals.answered(answer) || !answer.down) await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal });
-  return forgotten || !(await loadConfig()).accounts.some((a) => a.credentialId === account.credentialId);
+  // The relay did not confirm: the account leaves config.json here, so no relay start loads it again.
+  await forgetManagedAccount(account.credentialId);
+  if (!cloudInternals.answered(answer) && answer.down) return true;
+  // A relay that is running counts as done only when its sync shows it no longer routes to the account
+  // (gone, or switched off while a request under way finishes); otherwise it is tried again.
+  const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal });
+  const accounts = cloudInternals.answered(sync) && sync.status === 200 && Array.isArray(sync.json?.accounts) ? sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; enabled?: unknown }> : null;
+  return accounts !== null && !accounts.some((a) => a.provider === account.provider && a.id === account.id && a.enabled !== false);
 }
 
 export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number }
@@ -255,7 +258,11 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
     // 1. The relay stops renewing it, lands any renewal under way and saves, before the token is read.
     // Held by an earlier upload whose result was not known: a refusal of this one does not show the
     // earlier one never reached the server, so the hold stays whatever this one gets.
-    const heldBefore = account.managed?.uploading === true;
+    // Read again inside the lock: another upload of the same account may have run in between.
+    const current = (await loadConfig()).accounts.find((a) => a.credentialId === account.credentialId);
+    if (!current) throw new Error(`"${selector}" 계정이 이 PC 에 없습니다. teamai accounts 로 이름을 확인합니다.`);
+    if (current.managed && !current.managed.uploading) throw new Error('이 계정은 이미 서버가 관리합니다.');
+    const heldBefore = current.managed?.uploading === true;
     await markUploading(account.credentialId, true);
     let handed = false; let held = heldBefore;
     try {
@@ -282,8 +289,18 @@ export async function uploadLogin(selector: string, deps: UploadDeps = {}): Prom
       // takes access tokens from the server from now on, starting with the one asked for right away.
       // From here the refresh token here is spent: if saving the hand-over fails, the account stays held.
       held = true;
-      await finishUpload(account.credentialId, { version: version as number, serverId, cloudId: cloudIdOf(account) }); handed = true;
-      await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal });
+      const managed = { version: version as number, serverId, cloudId: cloudIdOf(account) };
+      // A running relay takes the hand-over itself (memory, then files), so no save of its can write the
+      // spent refresh token back; with none running, or one that does not confirm, it is written here.
+      const relayed = await cloudInternals.relayPost(config, '/managed', { action: 'handed', credentialId: account.credentialId, ...managed }, deps.signal);
+      if (!cloudInternals.answered(relayed) || relayed.status !== 200) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await finishUpload(account.credentialId, managed);
+          await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal });
+          if (!(await loadCredentials())[account.credentialId]?.refreshToken) break;
+        }
+      }
+      handed = true;
       const view = await cloudInternals.readRelay(config, store.eventCursor, deps.signal);
       const got = await pollLogins(store, view, { force: true, signal: deps.signal }).catch(() => null);
       const kept = (await loadConfig()).accounts.some((a) => a.credentialId === account.credentialId);

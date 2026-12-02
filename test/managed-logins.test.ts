@@ -295,7 +295,7 @@ test('teamai cloud upload: the code comes from the prompt, the refresh token goe
     const upload = w.cloud.loginRequests.find((r) => r.kind === 'upload')!;
     assert.deepEqual(upload.body, { code: CODE, refreshToken: w.held[CAROL.credentialId]!.refreshToken }, 'no access token goes');
     // The relay stopped renewing it before the token was read, then took the server's token.
-    assert.deepEqual(w.relay.calls.filter((c) => c === 'POST /sync' || c === 'POST /managed'), ['POST /sync', 'POST /sync', 'POST /managed']);
+    assert.deepEqual(w.relay.calls.filter((c) => c === 'POST /sync' || c === 'POST /managed'), ['POST /sync', 'POST /managed', 'POST /managed'], 'stop renewing, hand over, take the server token');
     const stored = (await account(CAROL.credentialId))!;
     assert.deepEqual([stored.managed?.serverId, stored.managed?.version, stored.managed?.uploading], [serverId, 1, undefined]);
     const credential = (await loadCredentials())[CAROL.credentialId]!;
@@ -418,6 +418,25 @@ test('a login.drop that could not be carried out is not recorded, so the next se
   } finally { await done(w); }
 });
 
+test('a running relay that does not confirm a drop leaves it to be tried again; once it routes nothing there, it is done', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    const drop = w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) });
+    w.relay.managed = 503; w.relay.sync = 'reset';
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false, 'not recorded: tried again at the next send');
+    assert.equal(await account('codex:ws-new:user-7'), undefined, 'off config.json already, so no relay start loads it');
+    w.relay.managed = undefined; w.relay.sync = 'ok';
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal((await loadCloud())!.commands.find((c) => c.id === drop.id)?.result, 'done');
+  } finally { await done(w); }
+});
+
 test('a save between the relay writing a server token and its sync takes the new token, whatever its expiry', () => {
   const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => c };
   const managed: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created, managed: { version: 2, serverId: randomUUID(), cloudId: randomUUID() } };
@@ -425,6 +444,15 @@ test('a save between the relay writing a server token and its sync takes the new
   const pool = new AccountPool(provider, [managed], { 'codex:m': old }, { version: 1, accounts: {} });
   assert.equal(pool.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', expiresAt: old.expiresAt - 60_000 } }), 1);
   assert.equal(pool.accounts[0]!.credential.accessToken, 'new');
+  // A refresh token in memory never outlives the hand-over: the file without it wins.
+  pool.accounts[0]!.credential = { ...pool.accounts[0]!.credential, refreshToken: 'spent' };
+  assert.equal(pool.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', expiresAt: old.expiresAt - 60_000 } }), 1);
+  assert.equal(pool.accounts[0]!.credential.refreshToken, null);
+  // A login landing in memory before the files: the new token, no refresh token, server-managed.
+  const separate = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
+  assert.equal(separate.takeManaged('codex:m', { accessToken: 'landed', expiresAt: old.expiresAt - 60_000, managed: { version: 3, serverId: randomUUID(), cloudId: randomUUID() } }), true);
+  assert.deepEqual([separate.accounts[0]!.credential.accessToken, separate.accounts[0]!.credential.refreshToken, separate.accounts[0]!.managed?.version], ['landed', null, 3]);
+  assert.equal(separate.takeManaged('codex:other', { managed: { version: 1 } }), false);
   // An account renewed here keeps the rule it had: only a later expiry is taken.
   const local = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
   assert.equal(local.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', refreshToken: 'r2', expiresAt: old.expiresAt - 60_000 } }), 0);

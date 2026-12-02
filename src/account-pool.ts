@@ -484,6 +484,17 @@ export class AccountPool {
 
   // How many token refreshes are under way: a relay asked to stop while idle is not idle during one.
   get refreshesUnderWay(): number { return this.refreshes.size; }
+  // A server-managed login landing (POST /managed): the account in memory takes it before the files
+  // are written, so a save that runs in between already writes the new token, and never the refresh
+  // token it replaces. False when this pool does not hold the account (a new one comes in at the sync).
+  takeManaged(credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<StoredAccount['managed']> }): boolean {
+    const live = this.accounts.find((a) => a.credentialId === credentialId);
+    if (!live) return false;
+    live.credential = { ...live.credential, ...(change.accessToken ? { accessToken: change.accessToken, expiresAt: change.expiresAt ?? null } : {}), refreshToken: null };
+    live.managed = change.managed;
+    if (live.errorKind !== 'blocked') AccountPool.clearError(live);
+    return true;
+  }
   // Wait out any renewal still under way for a server-managed (or handed-over) account; true when the
   // pool holds one, so the caller saves before it answers.
   async settleManagedRefreshes(): Promise<boolean> {
@@ -828,7 +839,7 @@ export class AccountPool {
       // A server-managed account is never renewed here, so the token on disk (written by POST /managed)
       // is always the newer one, whatever its expiry: a save that ran between that write and the pool's
       // sync must take it, not write the old one back over it.
-      if (account.managed && !account.managed.uploading && fresh && fresh.accessToken !== account.credential.accessToken) { account.credential = fresh; AccountPool.clearError(account); adopted++; continue; }
+      if (account.managed && !account.managed.uploading && fresh && (fresh.accessToken !== account.credential.accessToken || account.credential.refreshToken)) { account.credential = { ...fresh, refreshToken: null }; AccountPool.clearError(account); adopted++; continue; }
       if (!fresh || fresh.expiresAt === null || fresh.accessToken === account.credential.accessToken) continue;
       if (account.credential.expiresAt !== null && fresh.expiresAt <= account.credential.expiresAt) continue;
       account.credential = fresh; AccountPool.clearError(account); this.signals?.relogged(account); adopted++;
