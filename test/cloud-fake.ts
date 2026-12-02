@@ -7,6 +7,7 @@ import { createHash, createHmac, createPublicKey, generateKeyPairSync, randomByt
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { serveManaged } from '../src/runtime.js';
 
 const sha256Hex = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -52,8 +53,14 @@ export interface FakeCloud {
   commands: unknown[];
   signCommand(command: { id: string; cmdSeq: number; kind: string; provider: string; accountId: string; expiresAt: string }, options?: { collectorId?: string; version?: 1 | 2; key?: KeyObject }): Record<string, unknown>;
   signUnlink(id: string, expiresAt: string): Record<string, unknown>;
+  // The login paths (server feature/261202-server-logins): every signed request that reached them, the
+  // list logins/access answers with by default, and answers for the next requests, in order.
+  loginRequests: ReceivedLogin[];
+  loginList: Array<Record<string, unknown>>; loginDrop: string[];
+  loginAnswers: Array<(request: ReceivedLogin) => Answer | undefined>;
   close(): Promise<void>;
 }
+export interface ReceivedLogin { kind: 'upload' | 'access'; text: string; body: Record<string, unknown>; timestamp: number }
 
 export async function fakeCloud(): Promise<FakeCloud> {
   const key = serverKeyPair();
@@ -62,7 +69,7 @@ export async function fakeCloud(): Promise<FakeCloud> {
   const enrollKey = createHash('sha256').update(`teamai-cloud-enroll-key-v1\n${codeId}\n${secret}`).digest();
   const collectorId = `col_${randomBytes(16).toString('hex')}`;
   let devicePublicKey: KeyObject | null = null;
-  const fake = { enrollRequests: [], reports: [], enrollMode: 'ok', answers: [], commands: [], announceValue: null, announces: [], announceAnswers: [], keys: new Map() } as unknown as FakeCloud;
+  const fake = { enrollRequests: [], reports: [], enrollMode: 'ok', answers: [], commands: [], announceValue: null, announces: [], announceAnswers: [], keys: new Map(), loginRequests: [], loginList: [], loginDrop: [], loginAnswers: [] } as unknown as FakeCloud;
   let origin = '';
   const responseText = (seq: number, requestBody: Buffer, status: number, responseBody: string) => ['teamai-cloud-response-v1', origin, collectorId, String(seq), sha256Hex(requestBody), String(status), sha256Hex(responseBody)].join('\n');
   const deviceKeyOf = (publicKey: string): KeyObject => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: publicKey }, format: 'jwk' });
@@ -149,6 +156,30 @@ export async function fakeCloud(): Promise<FakeCloud> {
       res.writeHead(201, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ collectorId, machineName: fake.machineName, serverPublicKey: served, mac: responseMac }));
       return;
     }
+    const login = /^\/api\/v1\/collectors\/(col_[0-9a-f]{32})\/logins\/(upload|access)$/.exec(req.url ?? '');
+    if (req.method === 'POST' && login) {
+      // Signed like a report, the path line naming the login path; answered with the login-response
+      // text, signed on 200, 403 and 409 only.
+      const path = req.url!; const timestamp = String(req.headers['teamai-timestamp']);
+      const signature = /^ed25519=([A-Za-z0-9_-]{86})$/.exec(String(req.headers['teamai-signature']))?.[1];
+      const text = ['teamai-cloud-request-v1', origin, 'POST', path, login[1], timestamp, sha256Hex(raw)].join('\n');
+      const signed = devicePublicKey !== null && signature !== undefined && req.headers['teamai-collector'] === login[1] && login[1] === collectorId && verify(null, Buffer.from(text), devicePublicKey, Buffer.from(signature, 'base64url'));
+      if (!signed) { res.writeHead(401).end(JSON.stringify({ error: 'unauthorized' })); return; }
+      const request: ReceivedLogin = { kind: login[2] as 'upload' | 'access', text: raw.toString('utf8'), body: JSON.parse(raw.toString('utf8')), timestamp: Number(timestamp) };
+      fake.loginRequests.push(request);
+      const answer = fake.loginAnswers.shift()?.(request)
+        ?? (request.kind === 'access' ? { status: 200, body: { logins: fake.loginList, drop: fake.loginDrop } } : { status: 403, body: { error: 'invalid_code' } });
+      const answerText = JSON.stringify(answer.body);
+      const headers: Record<string, string> = { 'content-type': 'application/json', ...(answer.headers ?? {}) };
+      const mode = answer.signature ?? 'good';
+      if (mode !== 'none' && [200, 403, 409].includes(answer.status)) {
+        const signingKey = mode === 'other-key' ? serverKeyPair().privateKey : key.privateKey;
+        const status = mode === 'wrong-status' ? answer.status + 1 : answer.status;
+        headers['teamai-response-signature'] = `es256=${es256(signingKey, ['teamai-cloud-login-response-v1', origin, collectorId, path, timestamp, sha256Hex(raw), String(status), sha256Hex(answerText)].join('\n'))}; kid=${key.fingerprint}`;
+      }
+      res.writeHead(answer.status, headers).end(answerText);
+      return;
+    }
     const match = /^\/api\/v1\/collectors\/(col_[0-9a-f]{32})\/reports$/.exec(req.url ?? '');
     if (req.method === 'POST' && match) {
       const timestamp = String(req.headers['teamai-timestamp']);
@@ -211,15 +242,23 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // sync 'stale' answers with every account still on, as a relay that did not take the change;
 // 'reset' drops the connection, as a relay that is there but does not answer.
 // `onSync` runs when /sync arrives, before it answers: what is on disk while a command is being carried out.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 404; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
+// `managed` set answers POST /managed with that status instead of the relay's own handler.
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 'old' | 404; managed?: number; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
   const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    // POST /managed is the relay's own handler, writing this test's TEAMAI_HOME (runtime.ts serveManaged).
+    if (url.pathname === '/managed' && req.method === 'POST' && req.headers.authorization === `Bearer ${token}`) {
+      relay.calls.push(`${req.method} ${req.url}`);
+      if (relay.managed !== undefined) { await body(req); return json(relay.managed, {}); }
+      const answer = await serveManaged(req).catch(() => ({ status: 500, body: { error: 'failed' } }));
+      return json(answer.status, answer.body);
+    }
     await body(req);
     relay.calls.push(`${req.method} ${req.url}`);
     if (req.headers.authorization !== `Bearer ${token}`) { res.writeHead(401).end('{}'); return; }
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (url.pathname === '/health') return json(200, { status: 'ok', pid: process.pid });
     if (url.pathname === '/usage') return relay.usage === null ? json(404, {}) : json(200, relay.usage);
     if (url.pathname === '/events') { if (!relay.events) return json(404, {}); const after = Number(url.searchParams.get('after')); return json(200, { next: relay.events.next, events: relay.events.events.filter((e) => (e as { id: number }).id > after) }); }
@@ -227,8 +266,9 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
       await relay.onSync?.();
       if (relay.sync === 404) return json(404, {});
       if (relay.sync === 'reset') { req.socket.destroy(); return; }
-      const config = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { accounts: Array<{ provider: string; id: string; enabled: boolean }> };
-      return json(200, { added: 0, removed: 0, accounts: config.accounts.map((a) => ({ provider: a.provider, id: a.id, enabled: relay.sync === 'stale' ? true : a.enabled })) });
+      const config = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { accounts: Array<{ provider: string; id: string; enabled: boolean; managed?: { uploading?: boolean } }> };
+      // 'old' answers as a relay older than server-managed logins: no `managed` on any account.
+      return json(200, { added: 0, removed: 0, accounts: config.accounts.map((a) => ({ provider: a.provider, id: a.id, enabled: relay.sync === 'stale' ? true : a.enabled, ...(a.managed && relay.sync !== 'old' ? { managed: a.managed.uploading ? 'uploading' : 'server' } : {}) })) });
     }
     if (url.pathname === '/probe') return json(200, { targets: 0, measured: 0 });
     json(404, {});

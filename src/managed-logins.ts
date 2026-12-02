@@ -1,0 +1,328 @@
+// Company accounts TeamAI Cloud signs in and renews (bs-teamai-cloud security design 4.18; the server's
+// login API, feature/261202-server-logins).
+//
+// The server holds the account's refresh token and is the only one that renews it: two refreshers of
+// one rotating refresh token sign each other out. This PC gets an access token and its expiry, keeps
+// no refresh token, and never asks the provider for a new token. Two parts live here:
+//
+// - pollLogins(), run after a signed report answer: POST logins/access every 5 minutes, and sooner
+//   when a held token is within 10 minutes of expiry or was refused upstream (sent back as `stale`).
+//   The answer's list is the whole truth: a company account it names is added, or a separate sign-in
+//   to the same account is taken over; a server-managed account it no longer names, or names in
+//   `drop`, is forgotten;
+// - uploadLogin(), `teamai cloud upload <account>`: an administrator hands an account this PC is
+//   signed in to over to the server, with a one-time code from the dashboard read from stdin.
+//
+// Both calls are signed like a report (only the path line differs) and their answers count only when
+// the pinned server key signed them for this very request (loginResponseSigningText).
+//
+// The relay alone writes credentials.json: the collector hands it each access token over the control
+// port (POST /managed) and never reads the file. The upload is a command the administrator runs, not
+// the collector, and reads the one account's refresh token it hands over.
+import { createInterface } from 'node:readline/promises';
+import { claudeIdentity, codexUserId, decodeJwt } from './auth.js';
+import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
+import { CLOUD_PROVIDERS, cloudAccountId, loginResponseSigningText, requestSigningTextAt, responseSignatureVerifies, serverKeyFromSpki, sha256Hex, signWithDeviceKey, UUID, type CloudProvider } from './cloud-protocol.js';
+import { withFileLock } from './process-identity.js';
+import { accountKey, finishUpload, forgetManagedAccount, loadConfig, loadCredentials, markUploading } from './storage.js';
+import type { OAuthCredential, StoredAccount, TeamAIConfig } from './types.js';
+
+export const LOGIN_PATHS = {
+  upload: (collector: string): string => `/api/v1/collectors/${collector}/logins/upload`,
+  access: (collector: string): string => `/api/v1/collectors/${collector}/logins/access`,
+};
+
+// How often the list is asked for, how long before expiry a held token is asked for again, and the
+// least time between two asks whatever is due (the server takes 30 a minute from a device).
+export const ACCESS_EVERY_MS = 5 * 60_000;
+export const REFETCH_BEFORE_MS = 10 * 60_000;
+export const ACCESS_MIN_GAP_MS = 60_000;
+// The error the relay sets on a server-managed account whose token expired or was refused upstream
+// (account-pool.ts ManagedTokenUnavailable).
+const STALE_ERROR = /^server-managed token/;
+// The dashboard's one-time code: `tlu_` and 22 base64url characters.
+const UPLOAD_CODE = /^tlu_[A-Za-z0-9_-]{22}$/;
+
+// The account id the reports and the commands use for a stored account: the one the server gave a
+// server-managed account, else the one derived from its key.
+export const cloudIdOf = (account: StoredAccount): string => account.managed?.cloudId ?? cloudAccountId(account.provider as CloudProvider, account.id);
+
+// ---------------------------------------------------------------------------
+// Signed calls
+
+type Signed = { status: number; answer: Record<string, unknown> | null; verified: boolean } | null;
+
+// One signed POST to a login path. The answer is kept only when the pinned server key signed it for
+// this request (path, timestamp and body); otherwise only its status is. Null when the server did not
+// answer at all.
+async function signedPost(store: CloudStore, path: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<Signed> {
+  const text = JSON.stringify(payload);
+  const timestamp = Math.floor(Date.now() / 1000); const requestSha = sha256Hex(text);
+  const signature = signWithDeviceKey(store.privateKey, requestSigningTextAt(store.origin, path, store.collectorId!, timestamp, requestSha));
+  let reply: Awaited<ReturnType<typeof cloudInternals.post>>;
+  try {
+    reply = await cloudInternals.post(`${store.origin}${path}`, { 'content-type': 'application/json', 'teamai-collector': store.collectorId!, 'teamai-timestamp': String(timestamp), 'teamai-signature': `ed25519=${signature}` }, text, signal);
+  } catch { return null; }
+  const serverKey = store.serverPublicKey ? serverKeyFromSpki(store.serverPublicKey) : null;
+  const signedText = loginResponseSigningText(store.origin, store.collectorId!, path, timestamp, requestSha, reply.status, sha256Hex(reply.bytes));
+  const verified = !!serverKey && !!store.serverFingerprint && responseSignatureVerifies(serverKey.key, store.serverFingerprint, reply.header('teamai-response-signature'), signedText);
+  return { status: reply.status, answer: verified ? cloudInternals.parseJson(reply.bytes) : null, verified };
+}
+
+// ---------------------------------------------------------------------------
+// The list (POST logins/access)
+
+export interface ServerLogin {
+  serverId: string; provider: CloudProvider; cloudId: string; name: string | null;
+  accessToken: string; expiresAt: number; expiresIso: string; version: number;
+}
+
+// The signed 200 of logins/access. The list is the whole truth, so it is taken whole or not at all:
+// one entry that is not well formed, a drop list that is not one, or more entries than any PC holds,
+// and the answer is null and nothing held changes.
+const MAX_LOGINS = 500;
+export function parseLogins(answer: Record<string, unknown> | null): { logins: ServerLogin[]; drop: Set<string> } | null {
+  if (!answer || !Array.isArray(answer.logins) || answer.logins.length > MAX_LOGINS) return null;
+  if (answer.drop !== undefined && (!Array.isArray(answer.drop) || answer.drop.length > MAX_LOGINS || !answer.drop.every((id) => typeof id === 'string' && UUID.test(id)))) return null;
+  const logins: ServerLogin[] = [];
+  for (const item of answer.logins) {
+    const v = item as Record<string, unknown> | null;
+    if (!v || typeof v !== 'object' || typeof v.accountId !== 'string' || !UUID.test(v.accountId) || !CLOUD_PROVIDERS.includes(v.provider as CloudProvider)) return null;
+    if (typeof v.providerAccountId !== 'string' || !UUID.test(v.providerAccountId) || typeof v.accessToken !== 'string' || !v.accessToken || v.accessToken.length > 16_384) return null;
+    const expiresAt = typeof v.expiresAt === 'string' ? Date.parse(v.expiresAt) : NaN;
+    if (!Number.isFinite(expiresAt) || !Number.isSafeInteger(v.version) || (v.version as number) < 1) return null;
+    if (v.name !== null && v.name !== undefined && typeof v.name !== 'string') return null;
+    const name = typeof v.name === 'string' && v.name.length > 0 && v.name.length <= 300 ? v.name : null;
+    logins.push({ serverId: v.accountId.toLowerCase(), provider: v.provider as CloudProvider, cloudId: v.providerAccountId.toLowerCase(), name, accessToken: v.accessToken, expiresAt, expiresIso: v.expiresAt as string, version: v.version as number });
+  }
+  const drop = new Set(((answer.drop ?? []) as string[]).map((id) => id.toLowerCase()));
+  return { logins, drop };
+}
+
+const matches = (account: StoredAccount, login: ServerLogin): boolean =>
+  account.provider === login.provider && (account.managed?.serverId === login.serverId || cloudIdOf(account) === login.cloudId);
+
+// The provider's own ids for a token the server handed out, so an account first met here gets the key
+// a sign-in on this PC would give it. Codex reads them from the token; Claude asks its profile. Tests
+// replace these.
+export const tokenIdentity: Record<CloudProvider, (accessToken: string) => Promise<Pick<OAuthCredential, 'accountId' | 'organizationId' | 'userId'> | null>> = {
+  claude: (accessToken) => claudeIdentity(accessToken),
+  codex: async (accessToken) => {
+    const auth = decodeJwt(accessToken)['https://api.openai.com/auth'] as Record<string, unknown> | undefined;
+    const accountId = typeof auth?.chatgpt_account_id === 'string' ? auth.chatgpt_account_id : typeof auth?.account_id === 'string' ? auth.account_id : null;
+    const userId = codexUserId(accessToken);
+    return accountId ? { accountId, ...(userId ? { userId } : {}) } : null;
+  },
+};
+
+// Where a login lands: the account this PC already holds for it (its key and provider ids stay), or a
+// new one under the key its token's ids give, when that key is the account the server named. A token
+// whose ids cannot be read or give another account still lands, under a key of its own.
+async function placeLogin(local: StoredAccount | undefined, login: ServerLogin): Promise<{ key: string; label: string; credential: OAuthCredential }> {
+  const label = login.name ?? `${login.provider} company account`;
+  const base = { accessToken: login.accessToken, refreshToken: null, expiresAt: login.expiresAt };
+  if (local) return { key: local.id, label, credential: { ...base, accountId: '' } };
+  const ids = await tokenIdentity[login.provider](login.accessToken).catch(() => null);
+  const key = ids ? accountKey({ ...base, ...ids }) : null;
+  return { key: key && cloudAccountId(login.provider, key) === login.cloudId ? key : `cloud:${login.cloudId}`, label, credential: { ...base, accountId: ids?.accountId ?? '', ...(ids?.organizationId ? { organizationId: ids.organizationId } : {}), ...(ids?.userId ? { userId: ids.userId } : {}) } };
+}
+
+// Hand a login to the relay, which writes credentials.json and takes the token into its pool.
+async function putLogin(config: TeamAIConfig, login: ServerLogin, placed: Awaited<ReturnType<typeof placeLogin>>, signal?: AbortSignal): Promise<boolean> {
+  const answer = await cloudInternals.relayPost(config, '/managed', { action: 'put', provider: login.provider, accountKey: placed.key, label: placed.label, version: login.version, serverId: login.serverId, cloudId: login.cloudId, expiresAt: login.expiresIso, credential: placed.credential }, signal);
+  return cloudInternals.answered(answer) && answer.status === 200;
+}
+
+// Tell the relay to forget a server-managed account. With no relay running there is no token in use:
+// the account leaves config.json here (this process never reads credentials.json), and the relay's
+// next start deletes the token it left.
+export async function dropManaged(config: TeamAIConfig, account: StoredAccount, signal?: AbortSignal): Promise<boolean> {
+  const answer = await cloudInternals.relayPost(config, '/managed', { action: 'drop', credentialId: account.credentialId }, signal);
+  if (cloudInternals.answered(answer) && answer.status === 200) return true;
+  // The relay did not confirm: the account leaves config.json here, so no relay start loads it again.
+  await forgetManagedAccount(account.credentialId);
+  return !(await relayRoutes(config, account.provider as CloudProvider, cloudIdOf(account), signal));
+}
+
+// Whether a relay still routes requests to the account with this cloud id: false when no relay runs,
+// or its sync shows the account gone or switched off (a request under way finishing); true when it
+// still serves it or did not answer, so a drop is tried again.
+export async function relayRoutes(config: TeamAIConfig, provider: CloudProvider, cloudId: string, signal?: AbortSignal): Promise<boolean> {
+  const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal });
+  if (!cloudInternals.answered(sync)) return !sync.down;
+  if (sync.status !== 200 || !Array.isArray(sync.json?.accounts)) return true;
+  return (sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; enabled?: unknown }>).some((a) => a.provider === provider && typeof a.id === 'string' && a.enabled !== false
+    && (cloudAccountId(provider, a.id) === cloudId || a.id === `cloud:${cloudId}`));
+}
+
+export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number }
+
+type Row = { id: string; error?: string | null; tokenExpiresAt?: string | null };
+function relayRows(view: RelayView): Map<string, Row> {
+  const rows = new Map<string, Row>();
+  for (const [provider, group] of Object.entries(view.report?.providers ?? {})) for (const row of (group as { accounts?: Row[] } | undefined)?.accounts ?? []) rows.set(`${provider}\n${row.id}`, row);
+  return rows;
+}
+
+// Ask for the list when it is due, and apply it. Runs only with a relay that answers: the relay alone
+// writes the tokens, and with none running there is nothing to serve them to (a PC linked to TeamAI
+// Cloud starts its relay with no account for this). Callers hold the cloud lock. Null when not due.
+export async function pollLogins(store: CloudStore, view: RelayView, options: { force?: boolean; signal?: AbortSignal } = {}): Promise<LoginsOutcome | null> {
+  if (!view.running || !store.collectorId) return null;
+  const now = Date.now(); const config = await loadConfig(); const rows = relayRows(view);
+  const held = config.accounts.filter((a) => a.managed && !a.managed.uploading && CLOUD_PROVIDERS.includes(a.provider as CloudProvider));
+  // Refused upstream or expired: asked for again, naming the version that failed.
+  const stale = held.filter((a) => a.managed!.serverId && STALE_ERROR.test(rows.get(`${a.provider}\n${a.id}`)?.error ?? '')).map((a) => ({ accountId: a.managed!.serverId!, version: a.managed!.version }));
+  const soon = held.some((a) => { const expiry = Date.parse(rows.get(`${a.provider}\n${a.id}`)?.tokenExpiresAt ?? a.managed!.expiresAt ?? ''); return !Number.isFinite(expiry) || expiry - now < REFETCH_BEFORE_MS; });
+  const last = Date.parse(store.logins?.at ?? '') || 0;
+  if (!options.force && now - last < ACCESS_EVERY_MS && !((stale.length > 0 || soon) && now - last >= ACCESS_MIN_GAP_MS)) return null;
+
+  const outcome: LoginsOutcome = { outcome: 'received', received: 0, dropped: 0, failed: 0 };
+  const finish = async (result: LoginsOutcome): Promise<LoginsOutcome> => {
+    store.logins = { at: new Date(now).toISOString(), outcome: result.outcome, ...(result.status !== undefined ? { status: result.status } : {}), held: (await loadConfig()).accounts.filter((a) => a.managed && !a.managed.uploading).length };
+    await cloudInternals.saveCloud(store); return result;
+  };
+  const reply = await signedPost(store, LOGIN_PATHS.access(store.collectorId), stale.length ? { stale } : {}, options.signal);
+  // No answer, or one this key did not sign: what is held is used until it expires, and asked for again.
+  if (!reply) return finish({ ...outcome, outcome: 'unreachable' });
+  if (reply.status !== 200) return finish({ ...outcome, outcome: 'refused', status: reply.status });
+  if (!reply.verified) return finish({ ...outcome, outcome: 'unverified', status: 200 });
+  const list = parseLogins(reply.answer);
+  if (!list) return finish({ ...outcome, outcome: 'malformed', status: 200 });
+
+  const staleIds = new Set(stale.map((s) => s.accountId));
+  for (const login of list.logins) {
+    if (list.drop.has(login.serverId)) continue;
+    // An account still marked as being uploaded is one whose upload result was not known (the upload
+    // itself holds the cloud lock): listed, the server has it, and it turns server-managed here.
+    const local = config.accounts.find((a) => matches(a, login));
+    // Nothing new: the same version and expiry, and not refused.
+    if (local?.managed && local.managed.serverId === login.serverId && local.managed.version === login.version && local.managed.expiresAt === login.expiresIso && !staleIds.has(login.serverId)) continue;
+    if (await putLogin(config, login, await placeLogin(local, login), options.signal)) outcome.received++; else outcome.failed++;
+  }
+  // The list is the whole truth: a server-managed account it does not name, or names in `drop`, goes.
+  for (const account of held) {
+    if (list.logins.some((login) => !list.drop.has(login.serverId) && matches(account, login))) continue;
+    if (await dropManaged(config, account, options.signal)) outcome.dropped++; else outcome.failed++;
+  }
+  return finish({ ...outcome, status: 200 });
+}
+
+// ---------------------------------------------------------------------------
+// Handing an account over (teamai cloud upload <account>)
+
+export type UploadDeps = { readCode?: () => Promise<string>; log?: (line: string) => void; signal?: AbortSignal };
+
+// The code from the dashboard, read from stdin: on the command line it would stay in the shell's
+// history and in the process list.
+async function promptCode(): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try { return (await rl.question('관리자 화면에서 받은 올리기 코드: ')).trim(); } finally { rl.close(); }
+}
+
+// What each refusal means for the person at the keyboard. 403 and 409 carry a signed reason.
+const KEEPS = ' 이 PC 는 이 계정을 예전처럼 씁니다.';
+const REASONS: Record<string, string> = {
+  invalid_code: '코드가 맞지 않거나, 이미 썼거나, 10분이 지났습니다. 관리자 화면에서 새 코드를 받습니다.' + KEEPS,
+  not_issuer_machine: '이 코드는 이 PC 에서 쓰도록 발급되지 않았습니다. 관리자 화면에서 이 PC 를 골라 새 코드를 받습니다.' + KEEPS,
+  forbidden: '이 PC 의 소유자인 관리자만 올릴 수 있습니다. 관리자 화면에서 이 PC 의 소유자를 확인합니다.' + KEEPS,
+  not_company: '이 계정은 회사 계정으로 등록되지 않았습니다. 관리자 화면에서 회사 계정으로 정한 뒤 새 코드로 올립니다.' + KEEPS,
+  refresh_refused: '공급사가 이 로그인을 거절했습니다. teamai login 으로 이 계정에 다시 로그인한 뒤 새 코드로 올립니다.',
+  account_mismatch: '이 로그인은 코드를 받은 계정이 아닙니다. 코드를 받은 계정을 골라 다시 올립니다.' + KEEPS,
+};
+// Answers that come before the server uses the token: the signature, the device, the rate, the
+// server not taking logins now, or a request it could not read.
+const NOT_USED = [400, 401, 404, 410, 413, 415, 429, 503];
+// The reason for a refusal: a signed 403 or 409, or one of NOT_USED.
+export function uploadRefusal(status: number, answer: Record<string, unknown> | null): string {
+  const reason = typeof answer?.error === 'string' ? answer.error : null;
+  if ((status === 403 || status === 409) && reason && REASONS[reason]) return REASONS[reason]!;
+  if (status === 401) return '서버가 이 PC 의 서명을 받지 않았습니다. teamai cloud status 로 연결을 확인합니다.' + KEEPS;
+  if (status === 410) return '이 PC 는 TeamAI Cloud 에서 해제됐습니다. 관리자에게 다시 연결을 요청합니다.' + KEEPS;
+  if (status === 429) return '요청이 많아 잠시 막혔습니다. 1분 뒤 다시 실행합니다.' + KEEPS;
+  if (status === 503) return 'TeamAI Cloud 가 지금 로그인을 받을 수 없습니다. 잠시 뒤 다시 실행합니다.' + KEEPS;
+  return `서버가 로그인을 받지 않았습니다 (HTTP ${status}).` + KEEPS;
+}
+
+const findBySelector = (config: TeamAIConfig, selector: string): StoredAccount[] =>
+  config.accounts.filter((a) => a.id === selector || a.label === selector || a.credentialId === selector);
+
+export async function uploadLogin(selector: string, deps: UploadDeps = {}): Promise<string> {
+  const log = deps.log ?? ((line: string) => console.error(line));
+  const linked = await loadCloud();
+  if (!linked?.collectorId || !linked.serverPublicKey) throw new Error('이 PC 는 TeamAI Cloud 에 연결되지 않았습니다. 관리자가 준 설치 한 줄(teamai setup)을 먼저 실행합니다.');
+  const config = await loadConfig();
+  const found = findBySelector(config, selector);
+  if (found.length !== 1) throw new Error(found.length ? `"${selector}" 와 맞는 계정이 여럿입니다. teamai accounts 가 보이는 id 로 지정합니다.` : `"${selector}" 계정이 이 PC 에 없습니다. teamai accounts 로 이름을 확인합니다.`);
+  const account = found[0]!;
+  if (!CLOUD_PROVIDERS.includes(account.provider as CloudProvider)) throw new Error('TeamAI Cloud 는 Claude 와 Codex 계정만 받습니다.');
+  if (account.managed && !account.managed.uploading) throw new Error('이 계정은 이미 서버가 관리합니다.');
+  const code = (await (deps.readCode ?? promptCode)()).trim();
+  if (!UPLOAD_CODE.test(code)) throw new Error('올리기 코드 모양이 맞지 않습니다. 관리자 화면에 보이는 tlu_ 로 시작하는 코드를 그대로 넣습니다.');
+
+  return withFileLock(cloudInternals.lockPath(), async () => {
+    // The store as it is now: a report may have saved numbers and results while the code was typed.
+    const store = await loadCloud();
+    if (!store?.collectorId || !store.serverPublicKey) throw new Error('이 PC 는 TeamAI Cloud 에 연결되지 않았습니다. 관리자가 준 설치 한 줄(teamai setup)을 먼저 실행합니다.');
+    // 1. The relay stops renewing it, lands any renewal under way and saves, before the token is read.
+    // Held by an earlier upload whose result was not known: a refusal of this one does not show the
+    // earlier one never reached the server, so the hold stays whatever this one gets.
+    // Read again inside the lock: another upload of the same account may have run in between.
+    const current = (await loadConfig()).accounts.find((a) => a.credentialId === account.credentialId);
+    if (!current) throw new Error(`"${selector}" 계정이 이 PC 에 없습니다. teamai accounts 로 이름을 확인합니다.`);
+    if (current.managed && !current.managed.uploading) throw new Error('이 계정은 이미 서버가 관리합니다.');
+    const heldBefore = current.managed?.uploading === true;
+    await markUploading(account.credentialId, true);
+    let handed = false; let held = heldBefore;
+    try {
+      // The relay must say it stopped renewing (a 200), or not be running at all: one that does not
+      // answer in time may still be renewing, and the token on disk would then be the one it replaces.
+      const sync = await cloudInternals.relayCall(config, '/sync', { method: 'POST', timeoutMs: 30_000, signal: deps.signal });
+      if (cloudInternals.answered(sync) ? sync.status !== 200 : !sync.down) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈췄는지 확인하지 못했습니다. 아무것도 보내지 않았습니다. teamai doctor 로 중계를 확인한 뒤 다시 실행합니다.');
+      // The relay must name this account as being handed over: one older than server-managed logins
+      // answers the sync too, but goes on renewing the account.
+      const named = cloudInternals.answered(sync) && Array.isArray(sync.json?.accounts) && (sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; managed?: unknown }>).some((a) => a.provider === account.provider && a.id === account.id && a.managed === 'uploading');
+      if (cloudInternals.answered(sync) && !named) throw new Error('실행 중인 중계가 이 계정의 갱신을 멈추지 않았습니다(서버 관리 로그인 전의 판일 수 있습니다). 아무것도 보내지 않았습니다. teamai restart 로 중계를 새 판으로 띄운 뒤 다시 실행합니다.');
+      const refreshToken = (await loadCredentials())[account.credentialId]?.refreshToken;
+      if (!refreshToken) throw new Error('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
+      // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.
+      const reply = await signedPost(store, LOGIN_PATHS.upload(store.collectorId!), { code, refreshToken }, deps.signal);
+      const serverId = typeof reply?.answer?.accountId === 'string' && UUID.test(reply.answer.accountId) ? reply.answer.accountId.toLowerCase() : null;
+      const version = reply?.answer?.version;
+      if (!reply || reply.status !== 200 || !reply.verified || !serverId || !Number.isSafeInteger(version) || (version as number) < 1) {
+        // Turned away before the token was used, or a reason the server signed: renewing here goes on.
+        if (reply && (NOT_USED.includes(reply.status) || (reply.verified && (reply.status === 403 || reply.status === 409)))) throw new Error(uploadRefusal(reply.status, reply.answer));
+        // Anything else may have reached the server, which renews the token at once: renewing the spent
+        // one here as well could sign the server's out. The account stays held (no renewal here) until
+        // the server's list names it, a new upload succeeds, or it is signed in to again.
+        held = true;
+        throw new Error(`올리기 결과를 확인하지 못했습니다${reply ? ` (HTTP ${reply.status}${reply.verified ? '' : ', 서명 없음'})` : ' (서버 응답 없음)'}. 서버가 받았을 수 있어 이 PC 는 이 계정의 갱신을 멈춰 둡니다. 관리자 화면에서 이 계정이 올라갔는지 확인합니다. 올라갔으면 teamai supervise 가 도는 동안 서버 관리 계정으로 바뀝니다. 올라가지 않았으면 새 코드로 다시 올리거나 teamai login 으로 다시 로그인합니다.`);
+      }
+      // 3. The server renewed the refresh token once, so the one here is spent: off this PC, which
+      // takes access tokens from the server from now on, starting with the one asked for right away.
+      // From here the refresh token here is spent: if saving the hand-over fails, the account stays held.
+      held = true;
+      const managed = { version: version as number, serverId, cloudId: cloudIdOf(account) };
+      // A running relay takes the hand-over itself (memory, then files), so no save of its can write the
+      // spent refresh token back; with none running, or one that does not confirm, it is written here.
+      const relayed = await cloudInternals.relayPost(config, '/managed', { action: 'handed', credentialId: account.credentialId, ...managed }, deps.signal);
+      if (!cloudInternals.answered(relayed) || relayed.status !== 200) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await finishUpload(account.credentialId, managed);
+          await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal });
+          if (!(await loadCredentials())[account.credentialId]?.refreshToken) break;
+        }
+      }
+      handed = true;
+      const view = await cloudInternals.readRelay(config, store.eventCursor, deps.signal);
+      const got = await pollLogins(store, view, { force: true, signal: deps.signal }).catch(() => null);
+      const kept = (await loadConfig()).accounts.some((a) => a.credentialId === account.credentialId);
+      log(got?.outcome !== 'received' ? '올렸습니다. 이제 서버가 이 계정을 갱신합니다. 이 PC 는 teamai supervise 가 돌 때 서버에서 접속 토큰을 받습니다.'
+        : kept ? '올렸습니다. 이제 서버가 이 계정을 갱신하고, 이 PC 는 서버가 주는 접속 토큰을 씁니다.'
+          : '올렸습니다. 이 PC 에는 이 계정이 배정되지 않아 이 PC 의 목록에서 뺐습니다. 관리자 화면에서 이 PC 에 배정하면 자동으로 들어옵니다.');
+      return account.label;
+    } finally {
+      if (!handed && !held) { await markUploading(account.credentialId, false); await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal: deps.signal }); }
+    }
+  }, cloudInternals.LOCK_WAIT_MS);
+}

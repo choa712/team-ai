@@ -176,6 +176,9 @@ async function upsertLocked(provider: ProviderId, label: string, credential: OAu
   // A sign-in or import now: the cloud reads it to see a re-login clear a refused refresh.
   account.loggedInAt = new Date().toISOString();
   if (options.personal) account.ownership = 'personal';
+  // A sign-in releases an account held by an upload whose result was not known: renewing it here is
+  // this sign-in's own login, not the refresh token the server may hold.
+  if (account.managed?.uploading) delete account.managed;
   if (!existing) config.accounts.push(account);
   credentials[credentialId] = credential;
   await saveCredentials(credentials);
@@ -189,5 +192,109 @@ export async function removeAccount(credentialId: string): Promise<boolean> {
     config.accounts = config.accounts.filter((account) => account.credentialId !== credentialId); delete credentials[credentialId];
     if (config.accounts.length === before) return false;
     await Promise.all([saveConfig(config), saveCredentials(credentials)]); return true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Server-managed company accounts (bs-teamai-cloud security design 4.18.8)
+
+export type ManagedInfo = { version: number; serverId: string; cloudId: string; expiresAt: string };
+
+// The token TeamAI Cloud handed out for an account it renews: an access token and its expiry, never a
+// refresh token. The account is added when this PC does not hold it yet, and an account this PC
+// signed in to separately is taken over: its refresh token is dropped, so this PC never renews it,
+// and the provider ids it was signed in with stay.
+export async function putManagedAccount(provider: ProviderId, accountKeyValue: string, label: string, credential: OAuthCredential, managed: ManagedInfo): Promise<StoredAccount> {
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const credentials = await loadCredentials();
+    const existing = config.accounts.find((a) => a.provider === provider && a.id === accountKeyValue);
+    const credentialId = existing?.credentialId ?? `${provider}:${accountKeyValue}`;
+    const account: StoredAccount = existing ?? { id: accountKeyValue, provider, label, enabled: true, priority: null, credentialId, createdAt: new Date().toISOString() };
+    if (!existing) config.accounts.push(account);
+    account.label = account.label || label;
+    // A company account: a personal declaration cannot stand on an account the server hands out.
+    delete account.ownership;
+    account.managed = { ...managed, receivedAt: new Date().toISOString() };
+    const held = credentials[credentialId];
+    credentials[credentialId] = held
+      ? { ...held, accessToken: credential.accessToken, expiresAt: credential.expiresAt, refreshToken: null, accountId: held.accountId || credential.accountId }
+      : { ...credential, refreshToken: null };
+    await saveCredentials(credentials);
+    // config.json not written: the login file goes back as it was, so a local login is never left
+    // without its refresh token on an account config.json does not mark server-managed.
+    try { await saveConfig(config); } catch (error) {
+      if (held) credentials[credentialId] = held; else delete credentials[credentialId];
+      await saveCredentials(credentials).catch(() => undefined);
+      throw error;
+    }
+    return account;
+  });
+}
+
+// Forget a server-managed account: off the fleet, and its access token off disk (login.drop, or the
+// account left the list the server gives this PC). A separately signed-in account is not touched.
+export async function dropManagedAccount(credentialId: string): Promise<boolean> {
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+    if (!account?.managed) return false;
+    const credentials = await loadCredentials();
+    config.accounts = config.accounts.filter((a) => a.credentialId !== credentialId); delete credentials[credentialId];
+    await Promise.all([saveConfig(config), saveCredentials(credentials)]);
+    return true;
+  });
+}
+
+// The same with no relay running, for the collector, which never reads credentials.json: the account
+// leaves config.json, so no relay start serves it again, and its access token goes when one starts
+// (pruneManagedLeftovers).
+export async function forgetManagedAccount(credentialId: string): Promise<boolean> {
+  return withConfigLock(async () => {
+    const config = await loadConfig();
+    if (!config.accounts.some((a) => a.credentialId === credentialId && a.managed)) return false;
+    config.accounts = config.accounts.filter((a) => a.credentialId !== credentialId);
+    await saveConfig(config);
+    return true;
+  });
+}
+
+// At the relay's start: an access token no account names and with no refresh token beside it is a
+// server-managed account forgotten while no relay ran. Nothing can use it; it is deleted.
+export async function pruneManagedLeftovers(): Promise<number> {
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const credentials = await loadCredentials();
+    const named = new Set(config.accounts.map((a) => a.credentialId));
+    const leftovers = Object.keys(credentials).filter((id) => !named.has(id) && !credentials[id]!.refreshToken);
+    for (const id of leftovers) delete credentials[id];
+    if (leftovers.length) await saveCredentials(credentials);
+    return leftovers.length;
+  });
+}
+
+// `teamai cloud upload` marks the account first, so a running relay stops renewing it before its
+// refresh token is read and sent; then either finishes the hand-over or takes the mark back.
+export async function markUploading(credentialId: string, on: boolean): Promise<StoredAccount | null> {
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+    if (!account) return null;
+    if (on) account.managed = { version: account.managed?.version ?? 0, uploading: true };
+    else if (account.managed?.uploading) delete account.managed;
+    await saveConfig(config);
+    return account;
+  });
+}
+
+// The server took the login: the refresh token is the server's alone now (it already renewed it once,
+// so the one here is spent) and is dropped. The account stays, as a server-managed one, with the
+// access token it holds until the server's next one arrives (the collector asks right after).
+export async function finishUpload(credentialId: string, managed: Omit<ManagedInfo, 'expiresAt'>): Promise<void> {
+  await withConfigLock(async () => {
+    const config = await loadConfig(); const credentials = await loadCredentials();
+    const account = config.accounts.find((a) => a.credentialId === credentialId); const held = credentials[credentialId];
+    if (!account || !held) return;
+    account.managed = { ...managed, receivedAt: new Date().toISOString() };
+    delete account.ownership;
+    credentials[credentialId] = { ...held, refreshToken: null };
+    await saveCredentials(credentials);
+    await saveConfig(config);
   });
 }

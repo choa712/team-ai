@@ -320,6 +320,8 @@ the steps.
 
 ## Accounts
 
+On a PC linked to [TeamAI Cloud](#teamai-cloud-teamai-cloud), company accounts come in on their own while `teamai supervise` runs; add only personal accounts (`a` in the dashboard, or `teamai login`).
+
 Codex uses its normal browser login flow. TeamAI does not require ChatGPT's optional device-code authentication setting to be enabled.
 
 Claude login opens the authorization page in the default browser (`open` on macOS, `xdg-open` on Linux, `rundll32` on Windows). The URL is always printed too, so on a headless box with no browser opener the login still goes ahead: open it on any machine and finish there.
@@ -569,11 +571,15 @@ the relay reads credentials.
 A TeamAI Cloud server collects the state of every enrolled TeamAI install for a
 team's dashboard: which accounts each machine has, their usage windows, errors
 and token expiry times, and typed events (a refused refresh and its recovery, a
-403, a quota 429 by window, a subscription status change). Phase 1 sends state
-up and takes block and unblock commands down. **No token, refresh token or API
-key is ever sent**: the collector reads the relay only through its control port
-(`GET /usage`, `GET /events`, `POST /sync`) and never opens `credentials.json`,
-and the report format has no field a token could go in.
+403, a quota 429 by window, a subscription status change). It sends state up,
+takes block and unblock commands down, and hands each PC the access tokens of
+the company accounts the server renews for it (see "Company accounts" below).
+**The report never carries a token, refresh token or API key**: the collector
+reads the relay only through its control port (`GET /usage`, `GET /events`,
+`POST /sync`, and `POST /managed` to hand a company access token over) and
+never opens `credentials.json`, and the report format has no field a token
+could go in. The one refresh token that ever leaves a PC is the one an
+administrator hands over with `teamai cloud upload`.
 
 ```bash
 teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
@@ -583,7 +589,54 @@ teamai cloud push       # send one report now
 teamai cloud status     # link or approval state, last report, device and server key fingerprints, commands received
 teamai cloud run        # report every minute in the foreground (teamai supervise does this too)
 teamai cloud unlink     # delete the enrollment and the device key on this machine
+teamai cloud upload <account>   # administrator: hand an account signed in here over to the server (asks for the code)
 ```
+
+- **Company accounts (server-managed).** Company accounts come in on their
+  own: a team member adds only personal accounts (`a` in the dashboard, or
+  `teamai login`). The server holds a company account's refresh token and is
+  the only one that renews it, because two refreshers of one rotating refresh
+  token sign each other out. While `teamai supervise` or `teamai cloud run`
+  runs, the PC asks for its list (`POST logins/access`) every 5 minutes, sooner
+  when a held token is within 10 minutes of expiry, and within the minute when
+  a token was refused upstream (it names that login's version as `stale`), never
+  twice in one minute. Only an answer the pinned server key signed for that very
+  request counts. The list is the whole truth: an account it names is added, or
+  a separate sign-in to the same account here is taken over (its refresh token
+  is deleted; its label, priority and switches stay); a server-managed account
+  it no longer names, or names in `drop`, is deleted with its token, and so is
+  one a signed `login.drop` command names. The relay never renews such an
+  account: it uses the access token until it expires or is refused, then rests
+  the account until the server's next one arrives. With no answer, an unsigned
+  one or a refusal, nothing held changes, and so with a list that has a single
+  entry not well formed. A PC linked to TeamAI Cloud starts its relay with no
+  account at all and listens for Claude and Codex from the start, so a member
+  who signed in to nothing still gets them; a relay start also deletes the
+  access token of an account forgotten while no relay ran. An account taken
+  off while a request is under way finishes that request and takes no new one. `teamai accounts`, `teamai usage` and the dashboard mark
+  these accounts `server-managed`, `teamai doctor` counts them and names one
+  that has no usable token, and `teamai cloud status` shows the last ask.
+- **Handing an account over (`teamai cloud upload <account>`).** An
+  administrator gets a one-time code (`tlu_...`, 10 minutes, one use) from the
+  dashboard for an account and this PC, then runs the command on the PC that
+  is signed in to it. The code is asked at a prompt, never taken from the
+  command line (shell history, process list). The relay first stops renewing
+  the account and saves any renewal under way; then the code and that account's
+  refresh token go in one signed request (no access token). The server renews
+  the token once and checks the account, so the token left here is spent: on a
+  signed `200` the refresh token is deleted here and the account turns
+  server-managed, and the PC asks for its token at once. A refusal that comes
+  before the server uses the token (a signed `403` or `409`, or `400`, `401`,
+  `404`, `410`, `429`, `503`) leaves the account renewing here as before and
+  prints the reason in Korean (wrong or used code, another PC's code, not this
+  PC's owner, not a company account, the provider refused the login, another
+  account, the server busy). Any other outcome (no answer, an unsigned `200`,
+  a `502`) may mean the server already renewed the token, and renewing the spent
+  one here too could sign the server's out, so the account is held: this PC
+  stops renewing it until the server's list names it (it then turns
+  server-managed), a new upload succeeds, or it is signed in to again.
+  `teamai doctor` names a held account. An agent cannot make a code; run it
+  only when the user asks.
 
 - **Team PCs announce themselves (`teamai setup`).** A team member does not
   enroll with a code. An administrator shares one install line from the
@@ -694,7 +747,9 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   and token expiry and events are left out. A block on a relay older than
   `POST /sync` is applied through its re-measure (`/probe`, the dashboard's `R`).
 - **Commands.** Only `account.disable` and `account.enable` (they flip `enabled`
-  exactly as `teamai disable/enable` do, then make the running relay take it)
+  exactly as `teamai disable/enable` do, then make the running relay take it),
+  `login.drop` (it deletes a server-managed account and its token at once and
+  leaves any other account as it is)
   and the server's cleanup after an administrator unlinks the device. Each must
   carry a valid server signature for this device, be unexpired and newer than
   the last one run for that account; anything else is refused and reported with
@@ -712,8 +767,7 @@ teamai cloud unlink     # delete the enrollment and the device key on this machi
   device until it is unlinked there. It leaves the Windows sign-in task: the
   supervise it starts also runs the relay (`teamai autostart off` removes it).
 
-Not in phase 1: token delivery (`teamai cloud pull`, `teamai cloud relogin`),
-policy sync beyond carrying out a block or unblock, skipping disabled accounts
+Not yet: policy sync beyond carrying out a block, unblock or `login.drop`, skipping disabled accounts
 in the refresh sweep, and keeping the device key in the macOS Keychain or
 Windows DPAPI (it is a `0600` file, like `credentials.json`).
 

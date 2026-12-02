@@ -14,6 +14,8 @@ function isUnreachable(error: unknown): boolean {
   const e = error as { name?: string; status?: number } | null;
   return error instanceof TypeError || e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.status === 429 || (e?.status ?? 0) >= 500;
 }
+// Why a server-managed account has no usable token right now (4.18.8); never a reason to re-login here.
+export class ManagedTokenUnavailable extends Error { override name = 'ManagedTokenUnavailable'; }
 function networkCause(error: unknown): string { const e = error as { message?: string; cause?: { code?: string } } | null; return e?.cause?.code || e?.message || String(error); }
 // Why a usage read failed, short enough for the dashboard's age column: the
 // HTTP status when upstream answered, otherwise what the network said.
@@ -446,6 +448,9 @@ export class AccountPool {
   // two apart — `retrying` and `error` — because both used to read as `error`
   // and a network blip had the user re-logging for nothing (2026-11-21).
   recordRefreshFailure(account: RuntimeAccount, error: unknown): RefreshErrorKind {
+    // A server-managed account has no refresh token here: its token comes from TeamAI Cloud, so it
+    // waits for the next one (the collector asks within the minute) rather than needing a re-login.
+    if (error instanceof ManagedTokenUnavailable) { account.error = error.message; account.errorKind = 'unreachable'; return 'unreachable'; }
     const kind: RefreshErrorKind = isUnreachable(error) ? 'unreachable' : 'refused';
     if (kind === 'refused') this.signals?.refused(this.provider.id, account, (error as { status?: number } | null)?.status);
     account.error = kind === 'unreachable' ? `token refresh unreachable (${networkCause(error)}); retrying` : `token refresh failed: ${(error as Error).message}`;
@@ -454,6 +459,13 @@ export class AccountPool {
   }
 
   async refresh(account: RuntimeAccount, force = false): Promise<void> {
+    // A server-managed account is never renewed here (4.18.8): the server is its only refresher, and
+    // two refreshers of one rotating refresh token sign each other out. Its token is used until it
+    // expires; a forced refresh (an upstream 401) or an expired token waits for the server's next one.
+    if (account.managed) {
+      if (!force && account.credential.expiresAt !== null && account.credential.expiresAt > Date.now()) return;
+      throw new ManagedTokenUnavailable(force ? 'server-managed token refused upstream; asking TeamAI Cloud for a new one' : 'server-managed token expired; waiting for TeamAI Cloud');
+    }
     if (!force && account.credential.expiresAt && account.credential.expiresAt > Date.now() + 5 * 60_000) return;
     const existing = this.refreshes.get(account.id);
     if (existing) return existing;
@@ -472,6 +484,38 @@ export class AccountPool {
 
   // How many token refreshes are under way: a relay asked to stop while idle is not idle during one.
   get refreshesUnderWay(): number { return this.refreshes.size; }
+  // A server-managed login landing (POST /managed): the account in memory takes it before the files
+  // are written, so a save that runs in between already writes the new token, and never the refresh
+  // token it replaces. Answers how to put it back if the files then fail to be written; null when this
+  // pool does not hold the account (a new one comes in at the sync).
+  takeManaged(credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<StoredAccount['managed']> }): (() => void) | null {
+    const live = this.accounts.find((a) => a.credentialId === credentialId);
+    if (!live) return null;
+    const before = { credential: live.credential, managed: live.managed, error: live.error, errorKind: live.errorKind };
+    const landed = { ...live.credential, ...(change.accessToken ? { accessToken: change.accessToken, expiresAt: change.expiresAt ?? null } : {}), refreshToken: null };
+    live.credential = landed;
+    live.managed = change.managed;
+    if (live.errorKind !== 'blocked') AccountPool.clearError(live);
+    return () => { if (live.credential === landed) Object.assign(live, before); };
+  }
+  // takeManaged once no renewal of the account is under way: a renewal that finished after the switch
+  // would be thrown away, and an undo would then put back the refresh token it spent. Once switched,
+  // refresh() starts no new one.
+  async takeManagedSettled(credentialId: string, change: Parameters<AccountPool['takeManaged']>[1]): Promise<(() => void) | null> {
+    for (;;) {
+      const live = this.accounts.find((a) => a.credentialId === credentialId);
+      const under = live ? this.refreshes.get(live.id) : undefined;
+      if (!under) return this.takeManaged(credentialId, change);
+      await under.catch(() => undefined);
+    }
+  }
+  // Wait out any renewal still under way for a server-managed (or handed-over) account; true when the
+  // pool holds one, so the caller saves before it answers.
+  async settleManagedRefreshes(): Promise<boolean> {
+    const managed = this.accounts.filter((a) => a.managed);
+    await Promise.allSettled(managed.map((a) => this.refreshes.get(a.id)).filter((p): p is Promise<void> => p !== undefined));
+    return managed.length > 0;
+  }
   // Keep idle accounts' refresh-token chains rotating. Ordinary traffic sticks
   // to a few accounts and warm-up deliberately never refreshes, so an account
   // no one has used can sit until its access token lapses — and once the
@@ -669,14 +713,26 @@ export class AccountPool {
       if (live) {
         // Config fields may have been edited (label, enabled, priority); runtime
         // fields and the possibly-refreshed credential stay as they are.
-        next.push(Object.assign(live, { id: account.id, label: account.label, enabled: account.enabled, priority: account.priority, fableOnly: account.fableOnly }));
+        next.push(Object.assign(live, { id: account.id, label: account.label, enabled: account.enabled, priority: account.priority, fableOnly: account.fableOnly, managed: account.managed, draining: false }));
+        // A server-managed account takes the token on disk whenever it differs: the collector writes
+        // each one the server hands out, and an account just handed over must drop the refresh
+        // token it held, so it can never renew it again.
+        const disk = credentials[account.credentialId]!;
+        // Not while `teamai cloud upload` is handing it over: memory may hold a newer renewal than disk,
+        // and that one is what gets uploaded (the relay saves it before answering this sync).
+        if (account.managed && !account.managed.uploading && (disk.accessToken !== live.credential.accessToken || live.credential.refreshToken)) {
+          live.credential = disk;
+          if (live.errorKind !== 'blocked') AccountPool.clearError(live);
+        }
       } else {
         added++;
         next.push({ ...account, credential: credentials[account.credentialId]!, usage: null, resetsAt: null, windows: {}, profile: null, measuredAt: null, cooldownUntil: null, cooldownReason: null, lastUsed: null, error: null, errorKind: null, inflight: 0 });
       }
     }
     const dropped = this.accounts.filter((a) => !keep.has(a.credentialId));
-    for (const account of dropped.filter((a) => a.inflight > 0)) next.push(account);
+    // One still serving a request stays until it ends, switched off so nothing new picks it, and marked
+    // so a save does not write its credential back (a removed or dropped login must not come back).
+    for (const account of dropped.filter((a) => a.inflight > 0)) next.push(Object.assign(account, { enabled: false, draining: true }));
     const removed = dropped.length - dropped.filter((a) => a.inflight > 0).length;
     this.accounts.length = 0; this.accounts.push(...next);
     for (const [session, id] of this.affinity) if (!this.accounts.some((a) => a.id === id)) this.affinity.delete(session);
@@ -794,6 +850,10 @@ export class AccountPool {
     let adopted = 0;
     for (const account of this.accounts) {
       const fresh = latest[account.credentialId];
+      // A server-managed account is never renewed here, so the token on disk (written by POST /managed)
+      // is always the newer one, whatever its expiry: a save that ran between that write and the pool's
+      // sync must take it, not write the old one back over it.
+      if (account.managed && !account.managed.uploading && fresh && (fresh.accessToken !== account.credential.accessToken || account.credential.refreshToken)) { account.credential = { ...fresh, refreshToken: null }; AccountPool.clearError(account); adopted++; continue; }
       if (!fresh || fresh.expiresAt === null || fresh.accessToken === account.credential.accessToken) continue;
       if (account.credential.expiresAt !== null && fresh.expiresAt <= account.credential.expiresAt) continue;
       account.credential = fresh; AccountPool.clearError(account); this.signals?.relogged(account); adopted++;

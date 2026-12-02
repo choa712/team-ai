@@ -1,0 +1,539 @@
+// Server-managed company logins (managed-logins.ts) against the stand-in TeamAI Cloud server and a
+// relay control port whose POST /managed is the relay's own handler. Every token, code and id here is
+// made up per test.
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { AccountPool, ManagedTokenUnavailable } from '../src/account-pool.js';
+import { cloudInternals, cloudStatus, linkCloud, loadCloud, reportCloud } from '../src/cloud.js';
+import { cloudAccountId, type CloudProvider } from '../src/cloud-protocol.js';
+import { pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
+import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, paths, pruneManagedLeftovers, saveConfig, saveCredentials } from '../src/storage.js';
+import { buildUsageReport } from '../src/usage.js';
+import type { OAuthCredential, Provider, StoredAccount, TeamAIConfig } from '../src/types.js';
+import { commandId, fakeCloud, fakeRelay, inSeconds, type FakeCloud, type FakeRelay } from './cloud-fake.js';
+
+const created = '2026-11-01T00:00:00.000Z';
+const TOKEN = `tai-${randomBytes(24).toString('base64url')}`;
+// Alice and Carol signed in on this PC; Dave is a personal account the server never names.
+const ALICE: StoredAccount = { id: 'acct-alice:org-1', provider: 'claude', label: 'alice@example.com', enabled: true, priority: null, credentialId: 'claude:alice', createdAt: created };
+const CAROL: StoredAccount = { id: 'ws-shared:user-2', provider: 'codex', label: 'carol@example.com', enabled: true, priority: 3, credentialId: 'codex:carol', createdAt: created, ownership: 'personal' };
+const DAVE: StoredAccount = { id: 'acct-dave', provider: 'claude', label: 'dave@example.com', enabled: true, priority: null, credentialId: 'claude:dave', createdAt: created, ownership: 'personal' };
+const CODE = `tlu_${randomBytes(16).toString('base64url').slice(0, 22)}`;
+
+interface World { dir: string; relay: FakeRelay; cloud: FakeCloud; held: Record<string, OAuthCredential> }
+
+async function world(): Promise<World> {
+  const dir = await mkdtemp(join(tmpdir(), 'teamai-logins-')); process.env.TEAMAI_HOME = dir;
+  const relay = await fakeRelay(dir, TOKEN);
+  const config: TeamAIConfig = { ...defaultConfig(), proxy: { ...defaultConfig().proxy, clientToken: TOKEN, controlPort: relay.port }, accounts: [ALICE, CAROL, DAVE].map((a) => ({ ...a })) };
+  await writeFile(join(dir, 'config.json'), JSON.stringify(config));
+  const held = Object.fromEntries([ALICE, CAROL, DAVE].map((a) => [a.credentialId, { accessToken: `access-${randomBytes(12).toString('hex')}`, refreshToken: `refresh-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 7_200_000, accountId: a.id.split(':')[0]! }]));
+  await writeFile(join(dir, 'credentials.json'), JSON.stringify(held));
+  await writeFile(join(dir, 'state.json'), JSON.stringify({ version: 1, accounts: {} }));
+  const cloud = await fakeCloud();
+  await linkCloud(cloud.registration, cloud.url);
+  return { dir, relay, cloud, held };
+}
+async function done(w: World): Promise<void> { await w.relay.close(); await w.cloud.close(); }
+
+// A Codex access token as the provider shapes it: the account and the user in its claims.
+const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url');
+const codexToken = (account: string, user: string): string => `${b64({ alg: 'none' })}.${b64({ 'https://api.openai.com/auth': { chatgpt_account_id: account, chatgpt_user_id: user }, nonce: randomBytes(6).toString('hex') })}.sig`;
+const claudeToken = (): string => `sk-ant-oat01-${randomBytes(24).toString('base64url')}`;
+
+// One entry of the logins/access list, as the server writes it.
+function login(provider: CloudProvider, key: string, options: { serverId?: string; token?: string; version?: number; name?: string | null; expiresInMs?: number } = {}) {
+  return { accountId: options.serverId ?? randomUUID(), provider, providerAccountId: cloudAccountId(provider, key), name: options.name === undefined ? `${key}@example.com` : options.name,
+    accessToken: options.token ?? (provider === 'codex' ? codexToken(...(key.split(':') as [string, string])) : claudeToken()), expiresAt: new Date(Date.now() + (options.expiresInMs ?? 3_600_000)).toISOString(), version: options.version ?? 1 };
+}
+
+// Move the last ask back in time, as minutes passing would.
+async function lastAskedAgo(ms: number): Promise<void> {
+  const store = JSON.parse(await readFile(paths().cloud, 'utf8')) as { logins?: { at: string } };
+  store.logins!.at = new Date(Date.now() - ms).toISOString();
+  await writeFile(paths().cloud, JSON.stringify(store));
+}
+const accessAsks = (w: World) => w.cloud.loginRequests.filter((r) => r.kind === 'access');
+const account = async (credentialId: string) => (await loadConfig()).accounts.find((a) => a.credentialId === credentialId);
+
+test('logins/access adds the company accounts it lists and takes over a separate sign-in; no refresh token is kept', async () => {
+  const w = await world();
+  const lookup = tokenIdentity.claude;
+  tokenIdentity.claude = async () => ({ accountId: 'acct-erin', organizationId: 'org-9' });
+  try {
+    const erin = login('claude', 'acct-erin:org-9', { name: 'erin@example.com' });
+    const carol = login('codex', CAROL.id, { version: 2 });
+    const fresh = login('codex', 'ws-new:user-7', { name: null });
+    w.cloud.loginList = [erin, carol, fresh];
+    assert.equal((await reportCloud()).outcome, 'sent');
+    // One signed ask with an empty body, after the report.
+    assert.deepEqual(accessAsks(w).map((r) => r.text), ['{}']);
+    const config = await loadConfig(); const credentials = await loadCredentials();
+    const erinAccount = config.accounts.find((a) => a.id === 'acct-erin:org-9')!;
+    assert.deepEqual([erinAccount.label, erinAccount.managed?.serverId, erinAccount.managed?.cloudId, erinAccount.managed?.version], ['erin@example.com', erin.accountId, erin.providerAccountId, 1]);
+    assert.deepEqual(credentials[erinAccount.credentialId], { accessToken: erin.accessToken, refreshToken: null, expiresAt: Date.parse(erin.expiresAt), accountId: 'acct-erin', organizationId: 'org-9' });
+    // Carol signed in here separately: the same row, now server-managed, its refresh token gone, its ids and settings kept.
+    const carolAccount = config.accounts.find((a) => a.credentialId === CAROL.credentialId)!;
+    assert.deepEqual([carolAccount.id, carolAccount.priority, carolAccount.ownership, carolAccount.managed?.version], [CAROL.id, 3, undefined, 2]);
+    assert.deepEqual(credentials[CAROL.credentialId], { ...w.held[CAROL.credentialId], accessToken: carol.accessToken, expiresAt: Date.parse(carol.expiresAt), refreshToken: null });
+    // A Codex account first met here gets the key its token's claims give, and a label without a name.
+    const freshAccount = config.accounts.find((a) => a.id === 'ws-new:user-7')!;
+    assert.equal(freshAccount.label, 'codex company account');
+    assert.deepEqual(credentials[freshAccount.credentialId], { accessToken: fresh.accessToken, refreshToken: null, expiresAt: Date.parse(fresh.expiresAt), accountId: 'ws-new', userId: 'user-7' });
+    // The accounts the server does not name are not touched.
+    for (const other of [ALICE, DAVE]) assert.deepEqual(credentials[other.credentialId], w.held[other.credentialId]);
+    assert.equal(w.relay.calls.filter((c) => c === 'POST /managed').length, 3);
+    assert.deepEqual([(await loadCloud())!.logins?.outcome, (await loadCloud())!.logins?.held], ['received', 3]);
+    assert.match(await cloudStatus(), /company logins 3 held from the server, last asked \S+ {2}received/);
+    // Not due again within the five minutes: the next report asks nothing.
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 1);
+    // The next report names the accounts by the server's ids and carries no token.
+    const last = w.cloud.reports.at(-1)!.text;
+    for (const entry of [erin, carol, fresh]) { assert.ok(last.includes(entry.providerAccountId)); assert.equal(last.includes(entry.accessToken), false); }
+  } finally { tokenIdentity.claude = lookup; await done(w); }
+});
+
+test('a token whose ids cannot be read lands under a key of its own, and the reports still name the server\'s account', async () => {
+  const w = await world();
+  const lookup = tokenIdentity.claude;
+  tokenIdentity.claude = async () => null;
+  try {
+    const entry = login('claude', 'acct-unknown:org-2');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    const stored = (await loadConfig()).accounts.find((a) => a.managed?.serverId === entry.accountId)!;
+    assert.equal(stored.id, `cloud:${entry.providerAccountId}`);
+    assert.equal((await loadCredentials())[stored.credentialId]!.accountId, '', 'no provider id is made up: the request goes without one');
+    await reportCloud();
+    const last = w.cloud.reports.at(-1)!.text;
+    assert.ok(last.includes(entry.providerAccountId));
+    assert.equal(last.includes(cloudAccountId('claude', stored.id)), false);
+  } finally { tokenIdentity.claude = lookup; await done(w); }
+});
+
+test('asked every five minutes, sooner within ten minutes of expiry, never twice in a minute', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginList = [login('codex', 'ws-new:user-7', { serverId, expiresInMs: 5 * 60_000 })];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 1);
+    // Due by expiry, but asked less than a minute ago.
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 1);
+    await lastAskedAgo(2 * 60_000);
+    const renewed = login('codex', 'ws-new:user-7', { serverId, expiresInMs: 2 * 3_600_000 });
+    w.cloud.loginList = [renewed];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 2);
+    const stored = (await loadConfig()).accounts.find((a) => a.id === 'ws-new:user-7')!;
+    assert.equal((await loadCredentials())[stored.credentialId]!.accessToken, renewed.accessToken, 'the renewed token replaces the one about to expire');
+    // Two hours left: not asked after two minutes, asked after five.
+    await lastAskedAgo(2 * 60_000);
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 2);
+    const puts = w.relay.calls.filter((c) => c === 'POST /managed').length;
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 3);
+    assert.equal(w.relay.calls.filter((c) => c === 'POST /managed').length, puts, 'the same token at the same version is not handed over again');
+  } finally { await done(w); }
+});
+
+test('the relay never renews a server-managed account: a 401 or an expired token waits for the server', async () => {
+  let refreshed = 0;
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null,
+    classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => { refreshed++; return c; } };
+  const stored: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created, managed: { version: 4, serverId: randomUUID(), cloudId: randomUUID() } };
+  const pool = new AccountPool(provider, [stored], { 'codex:m': { accessToken: 't', refreshToken: null, expiresAt: Date.now() + 3_600_000, accountId: 'm' } }, { version: 1, accounts: {} });
+  const live = pool.accounts[0]!;
+  await pool.refresh(live);
+  // An upstream 401 forces a refresh: refused here, marked for the collector, healing on its own.
+  const refused = await pool.refresh(live, true).then(() => null, (error: unknown) => error);
+  assert.ok(refused instanceof ManagedTokenUnavailable);
+  assert.equal(pool.recordRefreshFailure(live, refused), 'unreachable');
+  assert.match(live.error!, /^server-managed token refused upstream/);
+  live.credential = { ...live.credential, expiresAt: Date.now() - 1 };
+  await assert.rejects(pool.refresh(live), /^ManagedTokenUnavailable: server-managed token expired/);
+  assert.equal(refreshed, 0, 'the provider is never asked');
+});
+
+test('an account refused upstream is asked for again within the minute, naming the version that failed', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginList = [login('codex', 'ws-new:user-7', { serverId, version: 3 })];
+    await reportCloud();
+    const stored = (await account('codex:ws-new:user-7'))!;
+    // What the relay shows after an upstream 401 on it (account-pool.ts ManagedTokenUnavailable).
+    const usage = buildUsageReport(await loadConfig(), { version: 1, accounts: {} }, { source: 'live', level: 'none', live: [] });
+    const row = usage.providers.codex.accounts.find((a) => a.id === stored.id)! as unknown as Record<string, unknown>;
+    row.error = 'server-managed token refused upstream; asking TeamAI Cloud for a new one';
+    w.relay.usage = usage;
+    const again = login('codex', 'ws-new:user-7', { serverId, version: 3 });
+    w.cloud.loginList = [again];
+    await lastAskedAgo(61_000);
+    await reportCloud();
+    assert.deepEqual(accessAsks(w).at(-1)!.body, { stale: [{ accountId: serverId, version: 3 }] });
+    assert.equal((await loadCredentials())[stored.credentialId]!.accessToken, again.accessToken, 'taken even at the same version');
+  } finally { await done(w); }
+});
+
+test('no answer, an unsigned answer or a refusal changes nothing held: the token is used until it expires', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    const before = JSON.stringify([await loadConfig(), await loadCredentials()].map((v) => (Array.isArray((v as TeamAIConfig).accounts) ? (v as TeamAIConfig).accounts.map((a) => ({ ...a, managed: { ...a.managed, receivedAt: undefined } })) : v)));
+    const unchanged = async () => assert.equal(JSON.stringify([await loadConfig(), await loadCredentials()].map((v) => (Array.isArray((v as TeamAIConfig).accounts) ? (v as TeamAIConfig).accounts.map((a) => ({ ...a, managed: { ...a.managed, receivedAt: undefined } })) : v))), before);
+    const outcomes: string[] = [];
+    for (const answer of [
+      { status: 503, body: { error: 'unavailable' } },
+      { status: 200, body: { logins: [], drop: [] }, signature: 'none' as const },
+      { status: 200, body: { logins: [], drop: [] }, signature: 'other-key' as const },
+      { status: 200, body: { logins: [], drop: [] }, signature: 'wrong-status' as const },
+      { status: 200, body: { drop: [entry.accountId] } },
+      // One entry not well formed refuses the whole list: the account it names is not dropped for it.
+      { status: 200, body: { logins: [{ ...entry, version: 0 }], drop: [] } },
+      { status: 200, body: { logins: [entry], drop: 'all' } },
+    ]) {
+      w.cloud.loginAnswers.push(() => answer);
+      await lastAskedAgo(5 * 60_000 + 1_000);
+      await reportCloud();
+      outcomes.push(`${(await loadCloud())!.logins!.outcome}`);
+      await unchanged();
+    }
+    assert.deepEqual(outcomes, ['refused', 'unverified', 'unverified', 'unverified', 'malformed', 'malformed', 'malformed']);
+    // The server not answering at all.
+    const store = (await loadCloud())!; store.origin = 'http://127.0.0.1:9';
+    const view = await cloudInternals.readRelay(await loadConfig(), 0);
+    assert.equal((await pollLogins(store, view, { force: true }))?.outcome, 'unreachable');
+    await unchanged();
+  } finally { await done(w); }
+});
+
+test('the list is the whole truth: an account it stops naming or names in drop goes; one it never named stays', async () => {
+  const w = await world();
+  const lookup = tokenIdentity.claude;
+  tokenIdentity.claude = async () => ({ accountId: 'acct-erin', organizationId: 'org-9' });
+  try {
+    const kept = login('codex', 'ws-new:user-7'); const erin = login('claude', 'acct-erin:org-9'); const carol = login('codex', CAROL.id);
+    w.cloud.loginList = [kept, erin, carol];
+    await reportCloud();
+    assert.equal((await loadConfig()).accounts.filter((a) => a.managed).length, 3);
+    // Erin still listed but named in drop; Carol (taken over from a separate sign-in) no longer listed.
+    w.cloud.loginList = [kept, erin]; w.cloud.loginDrop = [erin.accountId];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    const config = await loadConfig(); const credentials = await loadCredentials();
+    assert.deepEqual(config.accounts.map((a) => a.credentialId).sort(), [ALICE.credentialId, DAVE.credentialId, 'codex:ws-new:user-7'].sort());
+    assert.deepEqual(Object.keys(credentials).sort(), [ALICE.credentialId, DAVE.credentialId, 'codex:ws-new:user-7'].sort(), 'their tokens leave the disk too');
+    for (const other of [ALICE, DAVE]) assert.deepEqual(credentials[other.credentialId], w.held[other.credentialId]);
+    assert.equal((await loadCloud())!.logins!.held, 1);
+  } finally { tokenIdentity.claude = lookup; await done(w); }
+});
+
+test('login.drop forgets a server-managed account at once; with no relay running its token goes at the next start', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    const id = commandId();
+    // An older disable for it still under way (config.json could not be written then).
+    const stopped = commandId();
+    const saved = JSON.parse(await readFile(paths().cloud, 'utf8')) as Record<string, unknown>;
+    saved.running = [{ id: stopped, kind: 'account.disable', provider: 'codex', accountId: entry.providerAccountId, localId: 'ws-new:user-7', expiresAt: inSeconds(600) }];
+    saved.cmdSeqs = { [`codex:${entry.providerAccountId}`]: 1 };
+    await writeFile(paths().cloud, JSON.stringify(saved));
+    // A relay that has not taken it yet keeps it under way.
+    w.relay.sync = 'stale';
+    w.cloud.loginList = [];
+    w.cloud.commands = [w.cloud.signCommand({ id, cmdSeq: 2, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) })];
+    await reportCloud();
+    assert.deepEqual((await loadCloud())!.running, [], 'the drop ends the older command under way');
+    assert.deepEqual((await loadCloud())!.commands.filter((c) => c.id === stopped).map((c) => [c.result, c.reason]), [['rejected', 'stale']]);
+    w.relay.sync = 'ok';
+    assert.equal((await account('codex:ws-new:user-7')), undefined);
+    assert.equal((await loadCredentials())['codex:ws-new:user-7'], undefined);
+    assert.deepEqual((await loadCloud())!.commands.filter((c) => c.id === id).map((c) => [c.kind, c.result]), [['login.drop', 'done']]);
+    // A separately signed-in account is not one to drop: nothing happens to it.
+    w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'claude', accountId: cloudAccountId('claude', DAVE.id), expiresAt: inSeconds(300) })];
+    await reportCloud();
+    assert.deepEqual((await loadCredentials())[DAVE.credentialId], w.held[DAVE.credentialId]);
+    // With the relay stopped: off config.json now, the token at the relay's next start.
+    const second = login('codex', 'ws-two:user-8');
+    w.cloud.loginList = [second];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.ok(await account('codex:ws-two:user-8'));
+    await w.relay.close();
+    w.cloud.loginList = [];
+    w.cloud.commands = [w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: second.providerAccountId, expiresAt: inSeconds(300) })];
+    await reportCloud();
+    assert.equal(await account('codex:ws-two:user-8'), undefined);
+    assert.equal((await loadCloud())!.commands.at(-1)!.result, 'done');
+    assert.equal(await pruneManagedLeftovers(), 1);
+    assert.equal((await loadCredentials())['codex:ws-two:user-8'], undefined);
+  } finally { await done(w); }
+  // No relay: the collector takes the account off config.json without reading credentials.json; the relay's start deletes the token.
+  const dir = await mkdtemp(join(tmpdir(), 'teamai-logins-')); process.env.TEAMAI_HOME = dir;
+  const managed: StoredAccount = { id: 'k', provider: 'codex', label: 'k', enabled: true, priority: null, credentialId: 'codex:k', createdAt: created, managed: { version: 1, serverId: randomUUID(), cloudId: randomUUID() } };
+  await saveConfig({ ...defaultConfig(), accounts: [managed] });
+  await saveCredentials({ 'codex:k': { accessToken: 'a', refreshToken: null, expiresAt: 1, accountId: 'k' }, 'codex:spare': { accessToken: 'b', refreshToken: 'r', expiresAt: 1, accountId: 's' } });
+  assert.equal(await forgetManagedAccount('codex:k'), true);
+  assert.equal((await loadConfig()).accounts.length, 0);
+  assert.equal(await pruneManagedLeftovers(), 1);
+  assert.deepEqual(Object.keys(await loadCredentials()), ['codex:spare'], 'a login with a refresh token is never pruned');
+});
+
+test('teamai cloud upload: the code comes from the prompt, the refresh token goes once and signed, and the account becomes server-managed', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    const served = login('codex', CAROL.id, { serverId, version: 1 });
+    const logs: string[] = [];
+    // A report goes out while the code is being typed: what it saved is not undone by the upload.
+    let reported = { seq: 0, at: '' };
+    const readCode = async (): Promise<string> => {
+      await reportCloud(); const after = (await loadCloud())!; reported = { seq: after.reportSeq, at: after.lastSent! };
+      w.cloud.loginList = [served];
+      w.cloud.loginAnswers.push((request) => (request.kind === 'upload' ? { status: 200, body: { accountId: serverId, version: 1 } } : undefined));
+      return ` ${CODE}\n`;
+    };
+    assert.equal(await uploadLogin('carol@example.com', { readCode, log: (line) => logs.push(line) }), CAROL.label);
+    assert.deepEqual([(await loadCloud())!.reportSeq >= reported.seq, (await loadCloud())!.lastSent], [true, reported.at]);
+    const upload = w.cloud.loginRequests.find((r) => r.kind === 'upload')!;
+    assert.deepEqual(upload.body, { code: CODE, refreshToken: w.held[CAROL.credentialId]!.refreshToken }, 'no access token goes');
+    // The relay stopped renewing it before the token was read, then took the server's token.
+    assert.deepEqual(w.relay.calls.filter((c) => c === 'POST /sync' || c === 'POST /managed'), ['POST /sync', 'POST /managed', 'POST /managed'], 'stop renewing, hand over, take the server token');
+    const stored = (await account(CAROL.credentialId))!;
+    assert.deepEqual([stored.managed?.serverId, stored.managed?.version, stored.managed?.uploading], [serverId, 1, undefined]);
+    const credential = (await loadCredentials())[CAROL.credentialId]!;
+    assert.deepEqual([credential.refreshToken, credential.accessToken], [null, served.accessToken]);
+    assert.match(logs.join('\n'), /서버가 주는 접속 토큰을 씁니다/);
+    // The code and the old refresh token are nowhere on disk.
+    for (const file of await readdir(w.dir)) {
+      const text = await readFile(join(w.dir, file), 'utf8').catch(() => '');
+      assert.equal(text.includes(CODE) || text.includes(w.held[CAROL.credentialId]!.refreshToken!), false, file);
+    }
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE }), /이미 서버가 관리합니다/);
+  } finally { await done(w); }
+});
+
+test('an upload the server refuses leaves the account renewing here as before, with the reason in Korean', async () => {
+  const w = await world();
+  try {
+    const cases: Array<[{ status: number; body: unknown; signature?: 'none' }, RegExp]> = [
+      [{ status: 403, body: { error: 'invalid_code' } }, /새 코드를 받습니다/],
+      [{ status: 409, body: { error: 'account_mismatch' } }, /코드를 받은 계정이 아닙니다/],
+      [{ status: 503, body: { error: 'unavailable' } }, /지금 로그인을 받을 수 없습니다/],
+      [{ status: 429, body: { error: 'rate_limited' } }, /1분 뒤/],
+    ];
+    for (const [answer, reason] of cases) {
+      w.cloud.loginAnswers.push(() => answer);
+      await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), reason);
+      assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+      assert.deepEqual((await loadCredentials())[CAROL.credentialId], w.held[CAROL.credentialId]);
+    }
+    const asked = w.cloud.loginRequests.length;
+    // A relay that does not confirm it stopped renewing: nothing is read or sent, nothing is held.
+    w.relay.sync = 'reset';
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE }), /아무것도 보내지 않았습니다/);
+    assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+    // A relay older than server-managed logins answers the sync but would go on renewing: nothing is sent.
+    w.relay.sync = 'old';
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE }), /새 판으로 띄운 뒤/);
+    assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+    w.relay.sync = 'ok';
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => 'tlu_short' }), /모양이 맞지 않습니다/);
+    await assert.rejects(uploadLogin('nobody@example.com', { readCode: async () => CODE }), /계정이 이 PC 에 없습니다/);
+    assert.equal(w.cloud.loginRequests.length, asked, 'nothing is sent for a bad code or an unknown account');
+    assert.equal(w.cloud.loginRequests.some((r) => r.kind === 'access'), false);
+    for (const [status, error, reason] of [[403, 'not_issuer_machine', /이 PC 에서 쓰도록/], [403, 'forbidden', /소유자인 관리자만/], [403, 'not_company', /회사 계정으로 등록되지/], [409, 'refresh_refused', /다시 로그인한 뒤/],
+      [401, null, /서명을 받지 않았습니다/], [410, null, /해제됐습니다/], [429, null, /1분 뒤/]] as const) {
+      assert.match(uploadRefusal(status, error ? { error } : null), reason);
+    }
+  } finally { await done(w); }
+});
+
+test('an upload whose result is not known holds the account: no renewal here until the list names it or it is signed in to again', async () => {
+  const w = await world();
+  try {
+    for (const answer of [
+      { status: 200, body: { accountId: randomUUID(), version: 1 }, signature: 'none' as const },
+      { status: 409, body: { error: 'refresh_refused' }, signature: 'none' as const },
+      { status: 502, body: { error: 'refresh_failed' } },
+    ]) {
+      w.cloud.loginAnswers.push(() => answer);
+      await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), /결과를 확인하지 못했습니다.*갱신을 멈춰 둡니다/);
+      assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true }, 'held: the relay does not renew it');
+      assert.deepEqual((await loadCredentials())[CAROL.credentialId], w.held[CAROL.credentialId]);
+    }
+    // A later upload the server refuses does not release it: the earlier one may still have landed.
+    w.cloud.loginAnswers.push(() => ({ status: 403, body: { error: 'invalid_code' } }));
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), /새 코드를 받습니다/);
+    assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true });
+    // A sign-in to it again releases it: that login is this PC's own.
+    const { upsertAccount } = await import('../src/storage.js');
+    await upsertAccount('codex', CAROL.label, { ...w.held[CAROL.credentialId]!, accessToken: 'access-relogged', refreshToken: 'refresh-relogged', userId: 'user-2' });
+    assert.equal((await account(CAROL.credentialId))!.managed, undefined);
+    // Held again, then the server's list names it: it turns server-managed and its refresh token goes.
+    w.cloud.loginAnswers.push(() => ({ status: 502, body: { error: 'refresh_failed' } }));
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }), /결과를 확인하지 못했습니다/);
+    // A held account the list does not name is left as it is: it is not server-managed yet.
+    w.cloud.loginList = [];
+    await reportCloud();
+    assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true });
+    const entry = login('codex', CAROL.id, { version: 1 });
+    w.cloud.loginList = [entry];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    const stored = (await account(CAROL.credentialId))!;
+    assert.deepEqual([stored.managed?.serverId, stored.managed?.uploading], [entry.accountId, undefined]);
+    assert.deepEqual([(await loadCredentials())[CAROL.credentialId]!.refreshToken, (await loadCredentials())[CAROL.credentialId]!.accessToken], [null, entry.accessToken]);
+    // Once server-managed, a list without it drops it.
+    w.cloud.loginList = [];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(await account(CAROL.credentialId), undefined);
+  } finally { await done(w); }
+});
+
+test('a server answer that took the login holds the account even when saving the hand-over fails', async () => {
+  const w = await world();
+  try {
+    // The server takes it, and this PC cannot read its login file back the moment the answer is in.
+    w.cloud.loginAnswers.push(() => { writeFileSync(paths().credentials, '{ not json'); return { status: 200, body: { accountId: randomUUID(), version: 1 } }; });
+    await assert.rejects(uploadLogin('carol@example.com', { readCode: async () => CODE, log: () => undefined }));
+    assert.deepEqual((await account(CAROL.credentialId))!.managed, { version: 0, uploading: true }, 'held: the spent refresh token is not renewed here');
+  } finally { await done(w); }
+});
+
+test('a login.drop that could not be carried out is not recorded, so the next send of it tries again', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    await w.relay.close();
+    const drop = w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) });
+    w.cloud.commands = [drop];
+    // config.json cannot be locked for writing while the command arrives (its lock directory is a file).
+    const lock = `${paths().config}.lock.d`;
+    w.cloud.answers.push((report) => { rmSync(lock, { recursive: true, force: true }); writeFileSync(lock, ''); return { status: 200, body: { seqAccepted: true, eventsAckedTo: 0, eventsRenumber: [], commandResultsAcked: report.body.commandResults.map((r) => r.id), commands: [drop] } }; });
+    await reportCloud();
+    rmSync(lock, { force: true });
+    assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false);
+    assert.ok(await account('codex:ws-new:user-7'));
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal(await account('codex:ws-new:user-7'), undefined);
+    assert.equal((await loadCloud())!.commands.find((c) => c.id === drop.id)?.result, 'done');
+  } finally { await done(w); }
+});
+
+test('a running relay that does not confirm a drop leaves it to be tried again; once it routes nothing there, it is done', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    const drop = w.cloud.signCommand({ id: commandId(), cmdSeq: 1, kind: 'login.drop', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) });
+    w.relay.managed = 503; w.relay.sync = 'reset';
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false, 'not recorded: tried again at the next send');
+    assert.equal(await account('codex:ws-new:user-7'), undefined, 'off config.json already, so no relay start loads it');
+    // Sent again while the relay still does not answer its sync: still not done.
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal((await loadCloud())!.commands.some((c) => c.id === drop.id), false);
+    w.relay.managed = undefined; w.relay.sync = 'ok';
+    w.cloud.commands = [drop];
+    await reportCloud();
+    assert.equal((await loadCloud())!.commands.find((c) => c.id === drop.id)?.result, 'done');
+    // The drop's number is kept: an older command for the account, sent late, is stale.
+    w.cloud.loginList = [entry];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.ok(await account('codex:ws-new:user-7'));
+    const older = w.cloud.signCommand({ id: commandId(), cmdSeq: 0 + 1, kind: 'account.disable', provider: 'codex', accountId: entry.providerAccountId, expiresAt: inSeconds(300) });
+    w.cloud.commands = [older];
+    await reportCloud();
+    assert.deepEqual([(await loadCloud())!.commands.find((c) => c.id === older.id)?.reason, (await account('codex:ws-new:user-7'))!.enabled], ['stale', true]);
+  } finally { await done(w); }
+});
+
+test('a save between the relay writing a server token and its sync takes the new token, whatever its expiry', () => {
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => c };
+  const managed: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created, managed: { version: 2, serverId: randomUUID(), cloudId: randomUUID() } };
+  const old = { accessToken: 'old', refreshToken: null, expiresAt: Date.now() + 3_600_000, accountId: 'm' };
+  const pool = new AccountPool(provider, [managed], { 'codex:m': old }, { version: 1, accounts: {} });
+  assert.equal(pool.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', expiresAt: old.expiresAt - 60_000 } }), 1);
+  assert.equal(pool.accounts[0]!.credential.accessToken, 'new');
+  // A refresh token in memory never outlives the hand-over: the file without it wins.
+  pool.accounts[0]!.credential = { ...pool.accounts[0]!.credential, refreshToken: 'spent' };
+  assert.equal(pool.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', expiresAt: old.expiresAt - 60_000 } }), 1);
+  assert.equal(pool.accounts[0]!.credential.refreshToken, null);
+  // A login landing in memory before the files: the new token, no refresh token, server-managed.
+  const separate = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
+  const back = separate.takeManaged('codex:m', { accessToken: 'landed', expiresAt: old.expiresAt - 60_000, managed: { version: 3, serverId: randomUUID(), cloudId: randomUUID() } });
+  assert.deepEqual([separate.accounts[0]!.credential.accessToken, separate.accounts[0]!.credential.refreshToken, separate.accounts[0]!.managed?.version], ['landed', null, 3]);
+  // The files could not be written: memory goes back, the refresh token with it.
+  back!();
+  assert.deepEqual([separate.accounts[0]!.credential.accessToken, separate.accounts[0]!.credential.refreshToken, separate.accounts[0]!.managed], [old.accessToken, 'r', undefined]);
+  assert.equal(separate.takeManaged('codex:other', { managed: { version: 1 } }), null);
+  // An account renewed here keeps the rule it had: only a later expiry is taken.
+  const local = new AccountPool(provider, [{ ...managed, managed: undefined }], { 'codex:m': { ...old, refreshToken: 'r' } }, { version: 1, accounts: {} });
+  assert.equal(local.adoptCredentials({ 'codex:m': { ...old, accessToken: 'new', refreshToken: 'r2', expiresAt: old.expiresAt - 60_000 } }), 0);
+});
+
+test('a login lands only after a renewal under way has finished, so undoing it keeps the renewed refresh token', async () => {
+  let release!: (credential: OAuthCredential) => void;
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }),
+    refresh: () => new Promise<OAuthCredential>((resolve) => { release = resolve; }) };
+  const stored: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created };
+  const pool = new AccountPool(provider, [stored], { 'codex:m': { accessToken: 'a0', refreshToken: 'r0', expiresAt: Date.now() - 1, accountId: 'm' } }, { version: 1, accounts: {} });
+  const live = pool.accounts[0]!;
+  const renewing = pool.refresh(live, true);
+  const landing = pool.takeManagedSettled('codex:m', { accessToken: 'landed', expiresAt: Date.now() + 3_600_000, managed: { version: 1 } });
+  release({ accessToken: 'a1', refreshToken: 'r1', expiresAt: Date.now() + 3_600_000, accountId: 'm' });
+  await renewing; const back = await landing;
+  assert.deepEqual([live.credential.accessToken, live.credential.refreshToken], ['landed', null]);
+  back!();
+  assert.deepEqual([live.credential.accessToken, live.credential.refreshToken], ['a1', 'r1'], 'the renewal, not the spent token');
+});
+
+test('an account taken off the fleet mid-request finishes that request only and is not saved back', () => {
+  const provider: Provider = { id: 'codex', label: 'Codex', upstreamBase: 'https://example.test', normalizePath: (p) => p, buildHeaders: (h) => h, rewriteBody: (b) => b, readQuota: () => null, classifyFailure: () => ({ kind: 'fatal', retryAfterMs: 0 }), refresh: async (c) => c };
+  const stored: StoredAccount = { id: 'm', provider: 'codex', label: 'm', enabled: true, priority: null, credentialId: 'codex:m', createdAt: created };
+  const credentials = { 'codex:m': { accessToken: 't', refreshToken: null, expiresAt: Date.now() + 3_600_000, accountId: 'm' } };
+  const pool = new AccountPool(provider, [stored], credentials, { version: 1, accounts: {} });
+  pool.accounts[0]!.inflight = 1;
+  pool.sync([], credentials);
+  assert.deepEqual([pool.accounts.length, pool.accounts[0]!.enabled, pool.accounts[0]!.draining], [1, false, true]);
+  // Back on the fleet: it serves again.
+  pool.sync([stored], credentials);
+  assert.deepEqual([pool.accounts[0]!.enabled, pool.accounts[0]!.draining], [true, false]);
+});
+
+test('the relay checks what it is handed on POST /managed', async () => {
+  const w = await world();
+  try {
+    const post = (body: unknown) => fetch(`http://127.0.0.1:${w.relay.port}/managed`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const good = { action: 'put', provider: 'codex', accountKey: 'ws-new:user-7', label: 'x', version: 1, serverId: randomUUID(), cloudId: randomUUID(), expiresAt: new Date().toISOString(), credential: { accessToken: 'a', accountId: '', expiresAt: Date.now() } };
+    for (const bad of [null, [], 'put', { ...good, serverId: 'nope' }, { ...good, version: 0 }, { ...good, credential: { ...good.credential, expiresAt: 'soon' } }, { ...good, credential: null }, { ...good, provider: 'other' }, { action: 'drop' }]) {
+      assert.equal((await post(bad)).status, 400);
+    }
+    assert.equal((await post(good)).status, 200);
+    assert.equal((await loadCredentials())['codex:ws-new:user-7']!.refreshToken, null);
+  } finally { await done(w); }
+});

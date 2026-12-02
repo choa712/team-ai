@@ -27,6 +27,14 @@ export interface StoredAccount {
   // When this account was last signed in or imported (ISO). The cloud report
   // carries it so a re-login is seen to clear a refused refresh.
   loggedInAt?: string;
+  // A company account TeamAI Cloud signs in and renews (bs-teamai-cloud security design 4.18): this
+  // PC holds only an access token the server hands out, never a refresh token, and never asks the
+  // provider for a new one. `version` is the server's login version the token came from, `serverId`
+  // the server's id for the login, `cloudId` the account id the reports use (cloudAccountId of the key,
+  // kept because an account first met as a server login may have no key of this PC's form) and
+  // `expiresAt` the token's expiry as the server gave it. `uploading` marks an account
+  // `teamai cloud upload` is handing over, which the relay already stops renewing.
+  managed?: { version: number; serverId?: string; cloudId?: string; expiresAt?: string; receivedAt?: string; uploading?: boolean };
   credentialId: string;
   createdAt: string;
 }
@@ -195,6 +203,9 @@ export interface RefreshSweep {
 
 export interface RuntimeAccount extends StoredAccount {
   credential: OAuthCredential;
+  // Taken off config.json while a request was under way: kept until that request ends, never picked
+  // again, and its credential is not written back to credentials.json.
+  draining?: boolean;
   usage: number | null;
   resetsAt: number | null;
   cooldownUntil: number | null;

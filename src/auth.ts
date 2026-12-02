@@ -116,6 +116,12 @@ async function claudeProfile(accessToken: string): Promise<{ id: string; label: 
   return { id: value.account.uuid, label: kind ? `${label} (${kind})` : label, organizationId: value.organization?.uuid ?? null };
 }
 
+// The Claude account and organization an access token belongs to, for a server-managed account first
+// met as a token (4.18.8): null when the profile could not be read.
+export async function claudeIdentity(accessToken: string): Promise<{ accountId: string; organizationId?: string } | null> {
+  try { const profile = await claudeProfile(accessToken); return { accountId: profile.id, ...(profile.organizationId ? { organizationId: profile.organizationId } : {}) }; } catch { return null; }
+}
+
 // Upstream turned the token down, as opposed to not answering at all.
 const refused = (error: unknown): boolean => [400, 401, 403].includes((error as { status?: number } | null)?.status ?? 0);
 
