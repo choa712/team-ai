@@ -725,8 +725,14 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   PC. It prints `서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지
   않고 teamai-cloud.released-<time>.json 로 옮겨 둔 뒤 같은 설치 한 줄로 다시
   알립니다.`. The 410s are unsigned, so nothing is deleted: that file is the old
-  `teamai-cloud.json` whole (device key, queued events and results), and moving
-  it back undoes this. It does that once per run, and only while the file still
+  `teamai-cloud.json` whole (device key, queued events and results). The new key
+  replaces it only on an approval the pinned server key signed in that run;
+  waiting past the 10 minutes, a refusal or Ctrl-C puts the old enrollment back
+  (`이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다…`), so 410s
+  from something in between cannot leave the PC unlinked once they stop. The
+  new key then waits in `teamai-cloud.waiting.json`, and the next run of the
+  line, once the administrator approved it, links with that key instead of
+  making a third. It does that once per run, and only while the file still
   holds the enrollment it asked about. A server it cannot reach, a report the
   server still takes, another server or another server key moves nothing. A report that fails there does not fail `setup`; it prints `teamai
   cloud push` to send it again. Last, `setup` says whether anything goes on

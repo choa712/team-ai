@@ -489,7 +489,15 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
         const aside = confirmed && !options.signal?.aborted ? await setAsideReleased(store) : null;
         if (aside) {
           log(`서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지 않고 ${basename(aside)} 로 옮겨 둔 뒤 같은 설치 한 줄로 다시 알립니다.`);
-          return setupCloud({ ...options, healed: true });
+          const result = await setupCloud({ ...options, healed: true });
+          // The new key replaces the old enrollment only on an approval the pinned server key signed. Anything else
+          // (waiting, refused, stopped) puts the old enrollment back, so 410s from something in between cannot leave
+          // this PC without its link once they stop; the new key waits beside it and the next run of this line goes on with it.
+          if (result.outcome !== 'approved' && await restoreReleased(aside)) {
+            log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
+            return { ok: false, outcome: result.outcome };
+          }
+          return result;
         }
       }
       const advice = announceAdvice(again, groupedFingerprint(deviceFingerprint(store)));
@@ -539,7 +547,9 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     const step = nextAnnounceIn({ outcome: record.outcome, foreground: true, sinceMs: started, now: now(), failures, retryAfterSec: record.retryAfterSec ?? null, random });
     failures = step.failures;
     if (now() + step.delayMs > until) {
-      log(record.outcome === 'pending'
+      // After a set-aside (healed) the outer run puts the old enrollment back and says what comes next.
+      if (options.healed) log(record.outcome === 'pending' ? '10분 안에 승인되지 않았습니다.' : '여기서 기다리기를 멈춥니다.');
+      else log(record.outcome === 'pending'
         ? '10분 안에 승인되지 않았습니다. 이 PC 는 teamai supervise 나 teamai cloud run 이 도는 동안 10분마다 다시 묻습니다. 승인된 뒤 teamai setup 을 다시 실행해도 됩니다.'
         : '여기서 기다리기를 멈춥니다. 이 PC 는 teamai supervise 나 teamai cloud run 이 도는 동안 다시 묻습니다. teamai doctor 로 지금 상태를 다시 볼 수 있습니다.');
       return { ok: record.outcome === 'pending', outcome: 'waiting' };
@@ -1105,22 +1115,43 @@ export async function cloudStatus(): Promise<string> {
   return lines.join('\n');
 }
 
+// Files beside teamai-cloud.json: an enrollment setup set aside, and a new key waiting for approval.
+const besideCloud = (suffix: string): string => `${paths().cloud.replace(/\.json$/i, '')}.${suffix}.json`;
+
 // setupCloud's recovery once the announce and a report both answered 410. Those answers are unsigned (4.7), so
 // nothing is deleted on them: the enrollment file is moved aside whole (device key, queued events and results, its
-// 0600 mode) beside itself, and moving it back undoes this. Under the lock, and only while the file still holds the
-// very enrollment that was asked about with the report's 410 recorded: an enrollment another run made meanwhile, or
-// one a later report found taken again, is left alone. Returns the file it moved to, or null when nothing moved.
+// 0600 mode) beside itself, and restoreReleased moves it back unless the new key is approved in that run. Under the
+// lock, and only while the file still holds the very enrollment that was asked about with the report's 410
+// recorded: an enrollment another run made meanwhile, or one a later report found taken again, is left alone. A
+// key an earlier run left waiting for this server comes back in its place, so an approval of it is not lost.
+// Returns the file the enrollment moved to, or null when nothing moved.
 export async function setAsideReleased(asked: CloudStore): Promise<string | null> {
   try {
     return await withFileLock(lockPath(), async () => {
       const store = await loadCloud();
       const same = store?.collectorId !== undefined && store.collectorId === asked.collectorId && store.publicKey === asked.publicKey && store.origin === asked.origin && store.serverFingerprint === asked.serverFingerprint;
       if (!same || !store?.gone) return null;
-      const aside = `${paths().cloud.replace(/\.json$/i, '')}.released-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+      const aside = besideCloud(`released-${new Date().toISOString().replace(/[:.]/g, '-')}`);
       await rename(paths().cloud, aside);
+      const waiting = await readFile(besideCloud('waiting'), 'utf8').then((text) => JSON.parse(text) as CloudStore, () => null);
+      if (waiting && !waiting.collectorId && waiting.origin === asked.origin && waiting.announce?.serverKey === asked.serverFingerprint) await rename(besideCloud('waiting'), paths().cloud);
       return aside;
     }, LOCK_WAIT_MS);
   } catch { return null; }
+}
+
+// Puts an enrollment setAsideReleased moved back, with the new key that was not approved set beside it as the
+// waiting key. Under the lock; nothing moves once a signed approval linked the new key (by setup or a loop).
+export async function restoreReleased(aside: string): Promise<boolean> {
+  try {
+    return await withFileLock(lockPath(), async () => {
+      const current = await loadCloud();
+      if (current?.collectorId) return false;
+      if (current) await rename(paths().cloud, besideCloud('waiting'));
+      await rename(aside, paths().cloud);
+      return true;
+    }, LOCK_WAIT_MS);
+  } catch { return false; }
 }
 
 // Deletes the enrollment and the device key here. In phase 1 the server has

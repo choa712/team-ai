@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, runCloudLoop, setAsideReleased, setupCloud, unlinkCloud, type CloudStore, type SetupOptions } from '../src/cloud.js';
+import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, restoreReleased, runCloudLoop, setAsideReleased, setupCloud, unlinkCloud, type CloudStore, type SetupOptions } from '../src/cloud.js';
 import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
 import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
@@ -726,5 +726,45 @@ test('setAsideReleased moves only the enrollment that was asked about, and only 
     assert.equal(await loadCloud(), null);
     assert.equal((JSON.parse(await readFile(moved, 'utf8')) as CloudStore).privateKey, asked.privateKey);
     assert.deepEqual(await aside(), [moved.slice(dirname(paths().cloud).length + 1)]);
+  } finally { await done(w); }
+});
+
+test('setup puts the old enrollment back unless the new key is approved in that run, and the next run goes on with that key', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    const folder = dirname(paths().cloud);
+    // Two 410s, then no approval in the ten minutes (as when something in between answers 410): the old enrollment comes back.
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const unanswered = setupWith(w);
+    assert.deepEqual(await unanswered.run(), { ok: false, outcome: 'waiting' });
+    assert.ok(unanswered.lines.includes('10분 안에 승인되지 않았습니다.'), unanswered.lines.join('\n'));
+    assert.equal(unanswered.lines.at(-1), '이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
+    assert.ok(!unanswered.lines.some((l) => l.includes('10분마다 다시 묻습니다')), 'no promise the background loop keeps asking with a key it does not hold');
+    const restored = (await loadCloud())!;
+    assert.equal(restored.publicKey, before.publicKey);
+    assert.equal(restored.collectorId, before.collectorId);
+    assert.deepEqual((await readdir(folder)).filter((f) => f.startsWith('teamai-cloud.released-')), []);
+    const waiting = JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore;
+    assert.notEqual(waiting.publicKey, before.publicKey);
+    assert.equal(waiting.collectorId, undefined);
+    // The administrator approves that key; the same line again sets the old enrollment aside and links with it, no third key.
+    w.cloud.approve(waiting.publicKey);
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const linked = setupWith(w);
+    assert.deepEqual(await linked.run(), { ok: true, outcome: 'approved' });
+    assert.ok(linked.lines.includes('장비 키: 이 서버에 쓰던 키를 그대로 씁니다.'), linked.lines.join('\n'));
+    const after = (await loadCloud())!;
+    assert.equal(after.publicKey, waiting.publicKey);
+    assert.ok(after.collectorId);
+    const files = await readdir(folder);
+    assert.equal(files.includes('teamai-cloud.waiting.json'), false);
+    assert.equal(files.filter((f) => f.startsWith('teamai-cloud.released-')).length, 1, 'the old enrollment stays beside it');
+    // Linked meanwhile (a loop took the approval): nothing is put back.
+    assert.equal(await restoreReleased(join(folder, files.find((f) => f.startsWith('teamai-cloud.released-'))!)), false);
+    assert.equal((await loadCloud())!.publicKey, waiting.publicKey);
   } finally { await done(w); }
 });

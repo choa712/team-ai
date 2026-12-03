@@ -170,8 +170,10 @@ dashboard needs only the same install line again: when the announce and a
 report sent at once both answer 410 and `--url` and `--server-key` match what is
 stored, `setup` moves the old enrollment aside whole (to
 `teamai-cloud.released-<time>.json` beside it; nothing is deleted on unsigned
-410s, and moving it back undoes it), prints `서버에서 이 PC 의 장비 등록이 해제돼
-있어 …`, and announces with a new key in the same run. An unreachable server, a
+410s), prints `서버에서 이 PC 의 장비 등록이 해제돼 있어 …`, and announces with a
+new key in the same run. The new key replaces it only on a signed approval in
+that run; otherwise the old enrollment is put back and the new key waits in
+`teamai-cloud.waiting.json` for the next run of the line. An unreachable server, a
 report that goes through, or another server key moves nothing; do not run
 `teamai cloud unlink` first.
 
