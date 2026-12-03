@@ -173,7 +173,9 @@ stored, `setup` moves the old enrollment aside whole (to
 410s), prints `서버에서 이 PC 의 장비 등록이 해제돼 있어 …`, and announces with a
 new key in the same run. The new key replaces it only on a signed approval in
 that run; otherwise the old enrollment is put back and the new key waits in
-`teamai-cloud.waiting.json` for the next run of the line. An unreachable server, a
+`teamai-cloud.waiting.json` for the next run of the line. A `setup` killed while
+it waits leaves `teamai-cloud.healing.json`; the next `setup` or report loop puts
+the old enrollment back from it. Do not move these files by hand. An unreachable server, a
 report that goes through, or another server key moves nothing; do not run
 `teamai cloud unlink` first.
 

@@ -730,6 +730,9 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   waiting past the 10 minutes, a refusal or Ctrl-C puts the old enrollment back
   (`이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다…`), so 410s
   from something in between cannot leave the PC unlinked once they stop. The
+  move is written down first (`teamai-cloud.healing.json`): a `setup` killed
+  while it waits, or a PC restarted then, is put back the same way when `setup`
+  or the report loop (`teamai supervise`, `teamai cloud run`) runs next. The
   new key then waits in `teamai-cloud.waiting.json`, and the next run of the
   line, once the administrator approved it, links with that key instead of
   making a third. It does that once per run, and only while the file still

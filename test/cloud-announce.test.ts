@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, restoreReleased, runCloudLoop, setAsideReleased, setupCloud, unlinkCloud, type CloudStore, type SetupOptions } from '../src/cloud.js';
+import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, recoverHealing, reportCloud, restoreReleased, runCloudLoop, setAsideReleased, setupCloud, unlinkCloud, type CloudStore, type SetupOptions } from '../src/cloud.js';
 import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
 import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
@@ -699,6 +699,7 @@ test('setup sets aside a link the server released only when the announce and a r
     const old = JSON.parse(await readFile(join(dirname(paths().cloud), kept[0]!), 'utf8')) as CloudStore;
     assert.equal(old.publicKey, before.publicKey, 'the old device key is kept beside it');
     assert.equal(old.collectorId, before.collectorId);
+    assert.equal((await readdir(dirname(paths().cloud))).includes('teamai-cloud.healing.json'), false, 'approved: the transaction is over');
     assert.equal((await readFile(paths().cloud, 'utf8')).includes(VALUE), false);
     for (const secret of w.secrets) assert.equal(healed.lines.join('\n').includes(secret), false);
   } finally { await done(w); }
@@ -805,5 +806,70 @@ test('setup puts the old enrollment back on every path but its own approval, and
     assert.ok(!unlinked.lines.some((l) => l.startsWith('이번 실행에서 승인을 받지 못해')), unlinked.lines.join('\n'));
     assert.equal(await loadCloud(), null);
     assert.equal((await released()).length, 1, 'the old enrollment stays beside it, not back in place');
+  } finally { await done(w); }
+});
+
+test('a setup killed while it waits leaves a journal; setup and the report loop put the old enrollment back from it', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    const folder = dirname(paths().cloud);
+    // The state at the moment the run would be killed: the new key in place, the old enrollment aside, the journal naming both.
+    let killed: { store: string; asideName: string; aside: string; journal: { pid: number; startedAt: string; aside: string; key?: string } } | null = null;
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    await setupWith(w, { onSleep: async (count) => {
+      if (count !== 1) return;
+      const asideName = (await readdir(folder)).find((f) => f.startsWith('teamai-cloud.released-'))!;
+      const journal = JSON.parse(await readFile(join(folder, 'teamai-cloud.healing.json'), 'utf8')) as { pid: number; startedAt: string; aside: string; key?: string };
+      killed = { store: await readFile(paths().cloud, 'utf8'), asideName, aside: await readFile(join(folder, asideName), 'utf8'), journal };
+    } }).run();
+    assert.ok(killed);
+    const state = killed as { store: string; asideName: string; aside: string; journal: { pid: number; startedAt: string; aside: string; key?: string } };
+    assert.equal(state.journal.pid, process.pid);
+    assert.equal(state.journal.aside, join(folder, state.asideName));
+    const newKey = (JSON.parse(state.store) as CloudStore).publicKey;
+    assert.equal(state.journal.key, newKey, 'the journal names the key the run announced');
+    const deadPid = await new Promise<number>((resolve) => { const child = spawn(process.execPath, ['-e', '']); child.on('exit', () => resolve(child.pid!)); });
+    const leaveKilled = async (pid: number): Promise<void> => {
+      await rm(join(folder, 'teamai-cloud.waiting.json'), { force: true });
+      await writeFile(join(folder, state.asideName), state.aside, { mode: 0o600 });
+      await writeFile(paths().cloud, state.store, { mode: 0o600 });
+      await writeFile(join(folder, 'teamai-cloud.healing.json'), JSON.stringify({ ...state.journal, pid }));
+    };
+    const putBack = async (): Promise<void> => {
+      assert.equal((await loadCloud())!.publicKey, before.publicKey);
+      assert.equal((JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey, newKey);
+      const files = await readdir(folder);
+      assert.equal(files.includes('teamai-cloud.healing.json'), false);
+      assert.equal(files.includes(state.asideName), false);
+    };
+    // A setup that still runs (here, this very process) is left alone.
+    await leaveKilled(process.pid);
+    assert.equal(await recoverHealing(), false);
+    assert.equal((await loadCloud())!.publicKey, newKey);
+    // Its owner gone: put back.
+    await leaveKilled(deadPid);
+    assert.equal(await recoverHealing(), true);
+    await putBack();
+    assert.equal(await recoverHealing(), false, 'nothing left to do');
+    // The next setup puts it back before it looks, then finds the old link as it was.
+    await leaveKilled(deadPid);
+    const next = setupWith(w);
+    assert.deepEqual(await next.run(), { ok: true, outcome: 'already-linked' });
+    await putBack();
+    // After a restart only the report loop runs: it puts it back and reports with the old enrollment.
+    await leaveKilled(deadPid);
+    const stop = new AbortController(); const said: string[] = [];
+    await runCloudLoop({ signal: stop.signal, log: (line) => { said.push(line); if (line.startsWith('a setup that stopped half way')) stop.abort(); } });
+    assert.ok(said.some((l) => l.startsWith('a setup that stopped half way')), said.join('\n'));
+    await putBack();
+    // Approved before it was killed: the replacement stands and only the journal goes.
+    await leaveKilled(deadPid);
+    await writeFile(paths().cloud, JSON.stringify({ ...(JSON.parse(state.store) as CloudStore), collectorId: 'c-new' }), { mode: 0o600 });
+    assert.equal(await recoverHealing(), false);
+    assert.equal((await loadCloud())!.collectorId, 'c-new');
+    assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
   } finally { await done(w); }
 });

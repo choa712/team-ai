@@ -13,7 +13,7 @@
 // every answer and every command with the key pinned at enrollment. Only a
 // signed answer changes anything here: deleting acknowledged events and
 // results, carrying out commands, setting events aside.
-import { readdir, readFile, rename, rm } from 'node:fs/promises';
+import { access, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
@@ -438,6 +438,8 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
   const serverKey = options.serverKey.toLowerCase();
   if (!SERVER_KEY_FINGERPRINT.test(serverKey)) throw new Error('--server-key 는 16진수 20자리여야 합니다. 관리자가 알린 설치 한 줄을 그대로 붙여 넣습니다.');
   if (!ANNOUNCE_VALUE.test(options.announce)) throw new Error('--announce 는 ABCD-EFGH-JKMN-PQRS 처럼 영문 대문자와 숫자 16글자를 넷씩 붙임표로 이은 값이어야 합니다. 설치 한 줄을 그대로 붙여 넣습니다.');
+  // A set-aside a setup that was killed left half done is put back first (recoverHealing); this run's own is left alone.
+  await recoverHealing();
   const host = await (options.readHost ?? readHostIdentity)();
   const readHost: HostReader = () => Promise.resolve(host);
   // Once linked, a report right away, as `teamai cloud push` sends it, so the
@@ -467,6 +469,7 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     const store = existing ?? newStore(origin);
     store.announce = { ...store.announce, value: options.announce, serverKey, firstAt: store.announce?.firstAt ?? iso(now()) };
     await saveCloud(store);
+    if (options.healed) await noteHealingKey(store.publicKey);
     return { linked: false as const, store, reused: existing !== null };
   }, LOCK_WAIT_MS);
   if (options.healed && !prepared.linked) options.healed.publicKey = prepared.store.publicKey;
@@ -498,7 +501,8 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
           const healing: { publicKey?: string } = { ...(set.waitingKey ? { publicKey: set.waitingKey } : {}) };
           let result: { ok: boolean; outcome: SetupOutcome } | undefined; let restored = false;
           try { result = await setupCloud({ ...options, healed: healing }); } finally {
-            if (result?.outcome !== 'approved') restored = await restoreReleased(set.aside, healing.publicKey);
+            if (result?.outcome === 'approved') await endHealing();
+            else restored = await restoreReleased(set.aside, healing.publicKey);
             if (restored) log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
           }
           return restored ? { ok: false, outcome: result.outcome } : result;
@@ -1124,46 +1128,86 @@ const besideCloud = (suffix: string): string => `${paths().cloud.replace(/\.json
 
 // setupCloud's recovery once the announce and a report both answered 410. Those answers are unsigned (4.7), so
 // nothing is deleted on them: the enrollment file is moved aside whole (device key, queued events and results, its
-// 0600 mode) beside itself, and restoreReleased moves it back unless the new key is approved in that run. Under the
-// lock, and only while the file still holds the very enrollment that was asked about with the report's 410
-// recorded: an enrollment another run made meanwhile, or one a later report found taken again, is left alone. A
-// key an earlier run left waiting for this server (read and checked before anything moves) comes back in its
-// place, so an approval of it is not lost. Returns where the enrollment went and the waiting key that took its
-// place, or null when nothing moved; nothing after the move can fail the call.
+// 0600 mode) beside itself, and it comes back unless the new key is approved in that run (restoreReleased), or, when
+// that run is killed, as soon as setup or the report loop runs again (recoverHealing, from the journal written
+// before anything moves). Under the lock, and only while the file still holds the very enrollment that was asked
+// about with the report's 410 recorded: an enrollment another run made meanwhile, or one a later report found taken
+// again, is left alone. A key an earlier run left waiting for this server (read and checked before anything moves)
+// comes back in its place, so an approval of it is not lost. Returns where the enrollment went and the waiting key
+// that took its place, or null when nothing moved.
 export async function setAsideReleased(asked: CloudStore): Promise<{ aside: string; waitingKey?: string } | null> {
   try {
     return await withFileLock(lockPath(), async () => {
       const store = await loadCloud();
       const same = store?.collectorId !== undefined && store.collectorId === asked.collectorId && store.publicKey === asked.publicKey && store.origin === asked.origin && store.serverFingerprint === asked.serverFingerprint;
-      if (!same || !store?.gone) return null;
+      if (!same || !store?.gone || await readHealing()) return null;
       let waiting: CloudStore | null = null;
       try { waiting = JSON.parse(await readFile(besideCloud('waiting'), 'utf8')) as CloudStore; } catch { /* none, or unreadable: a new key instead */ }
       const reuse = waiting !== null && typeof waiting.publicKey === 'string' && typeof waiting.privateKey === 'string' && !waiting.collectorId && waiting.origin === asked.origin && waiting.announce?.serverKey === asked.serverFingerprint;
       const aside = besideCloud(`released-${new Date().toISOString().replace(/[:.]/g, '-')}`);
-      await rename(paths().cloud, aside);
+      const journal: Healing = { pid: process.pid, startedAt: new Date().toISOString(), aside };
+      await atomicWrite(besideCloud('healing'), reuse ? { ...journal, key: waiting!.publicKey } : journal);
+      try { await rename(paths().cloud, aside); } catch (error) { await rm(besideCloud('healing'), { force: true }); throw error; }
       if (reuse) {
-        try { await rename(besideCloud('waiting'), paths().cloud); return { aside, waitingKey: waiting!.publicKey }; } catch { /* a new key instead */ }
+        try { await rename(besideCloud('waiting'), paths().cloud); return { aside, waitingKey: waiting!.publicKey }; } catch { await atomicWrite(besideCloud('healing'), journal); }
       }
       return { aside };
     }, LOCK_WAIT_MS);
   } catch { return null; }
 }
 
-// Puts an enrollment setAsideReleased moved back, and sets the new key that was not approved beside it as the
-// waiting key. Under the lock, and only while the state is still the recovery's own: the key it announced, not
-// linked (`key`), or nothing at all when that run never got as far as writing one. A key a loop linked meanwhile,
-// an unlink, or another setup's key is left as it is.
+// The set-aside as a transaction on disk (teamai-cloud.healing.json): which setup moved the enrollment where, and
+// the key it announces in its place. Approval or a put-back removes it; a run killed in between leaves it.
+interface Healing { pid: number; startedAt: string; aside: string; key?: string }
+async function readHealing(): Promise<Healing | null> {
+  try {
+    const value = JSON.parse(await readFile(besideCloud('healing'), 'utf8')) as Partial<Healing>;
+    return typeof value.pid === 'number' && typeof value.startedAt === 'string' && typeof value.aside === 'string' ? { pid: value.pid, startedAt: value.startedAt, aside: value.aside, ...(typeof value.key === 'string' ? { key: value.key } : {}) } : null;
+  } catch { return null; }
+}
+// The healed run's key, written under the lock it saves the store with, so a later recovery knows that key as the run's own.
+async function noteHealingKey(key: string): Promise<void> {
+  const journal = await readHealing();
+  if (journal?.pid === process.pid) await atomicWrite(besideCloud('healing'), { ...journal, key });
+}
+// The new key was approved with a signature: the replacement stands, and the old enrollment stays beside it as a record.
+async function endHealing(): Promise<void> {
+  try { await withFileLock(lockPath(), () => rm(besideCloud('healing'), { force: true }), LOCK_WAIT_MS); } catch { /* recoverHealing finds it linked and only removes it */ }
+}
+
+// Under the lock: the enrollment back from `aside` and the key that was not approved beside it as the waiting key,
+// only while the state is still the recovery's own (the key it announced, not linked, or nothing written yet when
+// `key` is undefined). A key a loop linked meanwhile, an unlink, or another setup's key is left as it is. The
+// journal goes either way, except when a move fails, so it is tried again.
+async function putBack(aside: string, key: string | undefined): Promise<boolean> {
+  const current = await loadCloud();
+  const ours = key === undefined ? current === null : current !== null && !current.collectorId && current.publicKey === key;
+  let restored = false;
+  if (ours && await access(aside).then(() => true, () => false)) {
+    if (current) await rename(paths().cloud, besideCloud('waiting'));
+    try { await rename(aside, paths().cloud); restored = true; } catch (error) {
+      if (current) await rename(besideCloud('waiting'), paths().cloud).catch(() => undefined);
+      throw error;
+    }
+  }
+  await rm(besideCloud('healing'), { force: true });
+  return restored;
+}
 export async function restoreReleased(aside: string, key: string | undefined): Promise<boolean> {
+  try { return await withFileLock(lockPath(), () => putBack(aside, key), LOCK_WAIT_MS); } catch { return false; }
+}
+
+// Finishes the put-back for a setup that set the enrollment aside and was killed (or the PC restarted) before its
+// new key was approved. Runs when setup starts and on every turn of the report loop; without a journal it is one
+// file check. A journal of a setup that still runs is left alone. True when the old enrollment came back.
+export async function recoverHealing(): Promise<boolean> {
+  if (!await access(besideCloud('healing')).then(() => true, () => false)) return false;
   try {
     return await withFileLock(lockPath(), async () => {
-      const current = await loadCloud();
-      if (key === undefined ? current !== null : current?.collectorId !== undefined || current?.publicKey !== key) return false;
-      if (current) await rename(paths().cloud, besideCloud('waiting'));
-      try { await rename(aside, paths().cloud); } catch (error) {
-        if (current) await rename(besideCloud('waiting'), paths().cloud).catch(() => undefined);
-        throw error;
-      }
-      return true;
+      const journal = await readHealing();
+      if (!journal) return false;
+      const running = journal.pid === process.pid || (processAlive(journal.pid) && (startedBy(journal.pid, journal.startedAt) ?? /\ssetup(?:\s|$)/.test(processCommandLine(journal.pid) ?? '')));
+      return running ? false : putBack(journal.aside, journal.key);
     }, LOCK_WAIT_MS);
   } catch { return false; }
 }
@@ -1248,6 +1292,8 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
   // The identification values are looked at once a day (announceIdentity keeps the day); the loop checks that every 10 minutes, the first a minute in.
   let identityAt = Date.now() + PERIOD_MS;
   while (!stopped()) {
+    // A setup killed while it waited for its new key (or a reboot then) left the old enrollment set aside: put it back.
+    if (await recoverHealing()) log('a setup that stopped half way had set this device\'s enrollment aside; it is back and reporting goes on');
     let store: CloudStore | null = null;
     try { store = await loadCloud(); } catch (error) { log((error as Error).message); }
     // Waiting for approval (teamai setup): ask when the stored time comes; nothing is reported until then.
