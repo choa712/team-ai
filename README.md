@@ -801,8 +801,9 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   same restart as `teamai update` (only once the relay says it relays no request
   and renews no token, and only what the login item or sign-in task brings back;
   a relay nothing supervises is left running and named, since sessions open on
-  it would find no relay), and on Windows a missing sign-in task is registered
-  and started (`teamai autostart on`). Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
+  it would find no relay), and on a linked Windows PC a missing sign-in task is
+  registered and started (`teamai autostart on`); a task you switched off in Task
+  Scheduler stays off. Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
   (for you): a PC the server released gets `[할 일]` with the install line to run
   again, since the announce value is deleted once approved and doctor cannot
   announce without it. It exits with 1 when a problem is left.

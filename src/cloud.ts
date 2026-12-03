@@ -64,6 +64,8 @@ export interface CloudStore {
   serverPublicKey?: string;
   serverFingerprint?: string;
   linkedAt?: string;
+  // When setup put this enrollment back after a set-aside; the report loop then starts it on a schedule of its own.
+  restoredAt?: string;
   // Report and event numbers: max(last + 1, now in ms), so a number is never reused (plan 13 rules 2, 4).
   reportSeq: number;
   eventSeq: number;
@@ -1209,6 +1211,7 @@ async function putBack(owner?: number): Promise<boolean> {
     else if (current) await rename(paths().cloud, besideCloud('waiting'));
     await rename(journal.aside, paths().cloud);
     restored = true;
+    try { const back = await loadCloud(); if (back) await saveCloud({ ...back, restoredAt: new Date().toISOString() }); } catch { /* back in place; only the loop's fresh start is missed */ }
   }
   await rm(besideCloud('healing'), { force: true });
   return restored;
@@ -1346,7 +1349,7 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
     }
     // Another enrollment than the one this loop reported for (a setup's new key approved, or an enrollment put back):
     // its own schedule from now, not the old one's day-long wait after 410s or its failure count.
-    const identity = `${store.collectorId}\n${store.publicKey}`;
+    const identity = `${store.collectorId}\n${store.publicKey}\n${store.restoredAt ?? ''}`;
     if (identity !== lastIdentity) {
       if (lastIdentity !== null) { log('the enrollment changed; reporting for it now'); nextAt = 0; failures = 0; lastDigest = null; }
       lastIdentity = identity;

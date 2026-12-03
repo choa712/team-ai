@@ -7,7 +7,7 @@
 // values are counted, and only the device key's fingerprint is shown.
 import { access, constants, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
-import { autostartOn, autostartPresent, type AutostartResult } from './autostart.js';
+import { autostartOn, autostartPresent, autostartTaskState, type AutostartResult, type TaskState } from './autostart.js';
 import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, pollAnnounce, printable, RELEASED_FIX, REPORT_LOOP_FIX, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
 import { groupedFingerprint, type AnnounceOutcome } from './cloud-protocol.js';
 import { refreshErrorKind } from './frame.js';
@@ -131,6 +131,8 @@ function announceLine(record: AnnounceRecord, fingerprint: string, looping: bool
 
 // Every way a report can end other than taken ('sent'); the type makes a new outcome fail to compile until it has a line.
 // `persist` is what to do when the result has lasted ten minutes past the last report the server took.
+// doctor's line for a linked Windows PC whose sign-in task is missing or switched off; fixDoctor finds it by this.
+const NO_AUTOSTART = '로그인할 때 TeamAI 가 저절로 뜨지 않습니다';
 // Both ways doctor says the server released this PC (the announce answered 410, or a report did); fixDoctor finds them by this.
 const RELEASED = /장비 등록이 해제됐습니다|장비를 해제됐다고 답했습니다/;
 type ReportResult = { level: DoctorLevel; text: string; fix: string; fixLabel?: DoctorLine['fixLabel']; persist?: string };
@@ -202,7 +204,7 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
   // Linked, and the one report setup sent may be the last: nothing goes on reporting.
   if (!looping && !goneTold) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (${sentAt ? `서버가 받아들인 마지막 보고 ${minutesSince(sentAt)}분 전` : '서버가 받아들인 보고 없음'})`, fix: REPORT_LOOP_FIX });
   // Windows: without the sign-in task nothing reports once the terminal is closed (autostart.ts). Only asked, never changed.
-  if (!goneTold && await (options.autostart ?? autostartPresent)() === false) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: '로그인할 때 TeamAI 가 저절로 뜨지 않습니다', fix: 'teamai autostart on' });
+  if (!goneTold && await (options.autostart ?? autostartPresent)() === false) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: NO_AUTOSTART, fix: 'teamai autostart on' });
   if (!lines.some((l) => l.level === 'problem' || l.level === 'wait')) lines.unshift({ level: 'ok', area: 'TeamAI Cloud', text: `연결됨. 장비 이름 ${name}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}${sentAt ? `, 서버가 받아들인 마지막 보고 ${sentAt}` : ''}` });
   lines.push({ level: 'info', area: 'TeamAI Cloud', text: `알린 식별값: ${describeHost(host)}` });
   return lines;
@@ -235,8 +237,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
 // - A relay or supervise on another build: restartStale, as after `teamai update`. It restarts only what the sign-in
 //   task or login item brings back and only once the relay says it relays no request and renews no token; a relay
 //   nothing supervises is left running and named, since sessions open on it would find no relay before the next prompt.
-// - Windows without the sign-in task: `teamai autostart on`; a task an elevated window made is used as it is only when
-//   it runs exactly what `on` would write.
+// - Windows, a linked PC (doctor printed that line) whose sign-in task is missing: `teamai autostart on`; a task an
+//   elevated window made is used as it is only when it runs exactly what `on` would write. A task the person
+//   switched off stays off: that is their choice, and the line says how to switch it on.
 // - A link the server released: doctor has no announce value (it is deleted once approved), so it says to run the
 //   administrator's setup line again; setup then sets the old link aside and announces in the same run.
 // Nothing else is changed. Plain `teamai doctor` stays read-only.
@@ -244,7 +247,7 @@ export interface FixOptions {
   installed?: string;
   restart?: (installed: string) => Promise<string[]>;
   platform?: NodeJS.Platform;
-  autostartPresent?: () => Promise<boolean | null>;
+  autostartState?: () => Promise<TaskState | null>;
   autostartOn?: () => Promise<AutostartResult>;
 }
 export async function fixDoctor(found: DoctorLine[], options: FixOptions = {}): Promise<string[]> {
@@ -252,7 +255,9 @@ export async function fixDoctor(found: DoctorLine[], options: FixOptions = {}): 
   const installed = options.installed ?? await installedVersion(await installRoot());
   for (const line of await (options.restart ?? ((v: string) => restartStale({ installed: v, changed: false })))(installed)) out.push(`[중계] ${line}`);
   const platform = options.platform ?? process.platform;
-  if (platform === 'win32' && await (options.autostartPresent ?? autostartPresent)() === false) {
+  const state = platform === 'win32' && found.some((line) => line.area === 'TeamAI Cloud' && line.text === NO_AUTOSTART) ? await (options.autostartState ?? autostartTaskState)() : null;
+  if (state === 'off') out.push('[그대로] 로그인 작업: 작업 스케줄러에서 꺼 둔 작업은 켜지 않았습니다. 다시 쓰려면 teamai autostart on 을 실행합니다');
+  if (state === 'absent') {
     try {
       const result = await (options.autostartOn ?? (() => autostartOn({ start: true })))();
       for (const line of result.lines) out.push(`${result.ok ? '[고침]' : '[그대로]'} 로그인 작업: ${line}`);

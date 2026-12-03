@@ -184,8 +184,8 @@ report that goes through, or another server key moves nothing; do not run
 `teamai doctor` only reads. `teamai doctor --fix` then fixes what needs no
 person and runs the checks again: a relay or supervise on another build goes
 through the same restart as `teamai update` (in-flight 0 only; a relay nothing
-supervises is left running and named); on Windows a missing sign-in task is
-registered and started. A released PC gets `[할 일]` with the install line, since doctor has
+supervises is left running and named); on a linked Windows PC a missing sign-in
+task is registered and started, while one the user switched off stays off. A released PC gets `[할 일]` with the install line, since doctor has
 no announce value once approved. Lines read `[고침]`, `[그대로]` (left, with why)
 or `[할 일]`. It is safe to run for the user when they ask why reports stopped.
 

@@ -191,7 +191,7 @@ async function windowsTarget(options: AutostartOptions, env: NodeJS.ProcessEnv, 
 // full list, which only fails in the second case, tells them apart. Anything
 // else throws. The XML is read only for its ASCII markup, whatever code page or
 // UTF-16 it comes in (NULs dropped); the paths in it are never read back.
-type TaskState = 'on' | 'off' | 'absent';
+export type TaskState = 'on' | 'off' | 'absent';
 async function taskState(run: Runner, env: NodeJS.ProcessEnv, name: string): Promise<TaskState> {
   const schtasks = system32(env, 'schtasks.exe');
   const queried = await run(schtasks, ['/Query', '/TN', name, '/XML']);
@@ -199,6 +199,14 @@ async function taskState(run: Runner, env: NodeJS.ProcessEnv, name: string): Pro
   const listed = await run(schtasks, ['/Query', '/FO', 'CSV', '/NH']);
   if (listed.code === 0 && !listed.out.includes(name)) return 'absent';
   throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 가 있는지 묻지 못했습니다 (schtasks 종료 코드 ${listed.code}${detail(listed)})`);
+}
+
+// For doctor --fix: whether this user's task is there and on, switched off (the person's choice), or missing; null off
+// Windows, or when it cannot be told.
+export async function autostartTaskState(options: AutostartOptions = {}): Promise<TaskState | null> {
+  if ((options.platform ?? process.platform) !== 'win32') return null;
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  try { return await taskState(run, env, taskName(await userSid(run, env))); } catch { return null; }
 }
 
 // For doctor: whether this user's task will start TeamAI at sign-in (false when it is missing or switched off); null off Windows, or when it cannot be told.

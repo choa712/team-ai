@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { AutostartResult, RunResult } from '../src/autostart.js';
-import { fixDoctor, formatDoctorLine, runDoctor, type FixOptions } from '../src/doctor.js';
+import { fixDoctor, formatDoctorLine, runDoctor, type DoctorLine, type FixOptions } from '../src/doctor.js';
 import { createServer } from 'node:http';
 import { writeFile } from 'node:fs/promises';
 import { isStale, restartStale, staleLines, stopRelayIfIdle, type RestartOptions, type Running } from '../src/restart.js';
@@ -244,15 +244,22 @@ test('doctor --fix: a relay on another build goes through restartStale; the sign
   assert.equal(standalone.length, 1);
   assert.match(standalone[0]!, /^\[중계\] 실행 중인 중계\(pid 4321\)는 .*teamai supervise 가 맡은 중계가 아니라 다시 시작하지 않았습니다/);
   assert.deepEqual(stops, []);
-  // Windows with the sign-in task missing: put back and started; a refusal is passed on, not thrown.
+  // Windows, a linked PC doctor found without the task: put back and started; a refusal is passed on, not thrown.
+  const noTask: DoctorLine[] = [{ level: 'problem', area: 'TeamAI Cloud', text: '로그인할 때 TeamAI 가 저절로 뜨지 않습니다', fix: 'teamai autostart on' }];
   let ons = 0;
   const on = async (): Promise<AutostartResult> => { ons++; return { ok: true, lines: ['로그인할 때 TeamAI 가 저절로 뜨도록 등록했습니다'] }; };
-  assert.deepEqual(await fix([], { platform: 'win32', autostartPresent: async () => false, autostartOn: on }), ['[고침] 로그인 작업: 로그인할 때 TeamAI 가 저절로 뜨도록 등록했습니다']);
-  assert.deepEqual(await fix([], { platform: 'win32', autostartPresent: async () => true, autostartOn: on }), ['[안내] 저절로 고칠 것이 없습니다']);
-  assert.deepEqual(await fix([], { platform: 'win32', autostartPresent: async () => null, autostartOn: on }), ['[안내] 저절로 고칠 것이 없습니다'], 'not when it cannot be told');
+  const win = (found: DoctorLine[], extra: Partial<FixOptions>): Promise<string[]> => fixDoctor(found, { installed: NEW, platform: 'win32', restart: async () => [], ...extra });
+  assert.deepEqual(await win(noTask, { autostartState: async () => 'absent', autostartOn: on }), ['[고침] 로그인 작업: 로그인할 때 TeamAI 가 저절로 뜨도록 등록했습니다']);
+  // Switched off by the person: left off, and the line says how to switch it on.
+  assert.deepEqual(await win(noTask, { autostartState: async () => 'off', autostartOn: on }), ['[그대로] 로그인 작업: 작업 스케줄러에서 꺼 둔 작업은 켜지 않았습니다. 다시 쓰려면 teamai autostart on 을 실행합니다']);
+  assert.deepEqual(await win(noTask, { autostartState: async () => null, autostartOn: on }), ['[안내] 저절로 고칠 것이 없습니다'], 'not when it cannot be told');
+  // Doctor did not ask for it (a PC not linked to TeamAI Cloud): nothing is registered.
+  let asked = 0;
+  assert.deepEqual(await win([], { autostartState: async () => { asked++; return 'absent'; }, autostartOn: on }), ['[안내] 저절로 고칠 것이 없습니다']);
+  assert.equal(asked, 0);
   assert.equal(ons, 1);
-  assert.deepEqual(await fix([], { platform: 'win32', autostartPresent: async () => false, autostartOn: async () => ({ ok: false, lines: ['등록했습니다. 지금 띄우지는 못했습니다'] }) }), ['[그대로] 로그인 작업: 등록했습니다. 지금 띄우지는 못했습니다']);
-  assert.deepEqual(await fix([], { platform: 'win32', autostartPresent: async () => false, autostartOn: async () => { throw new Error('작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다'); } }), ['[그대로] 로그인 작업: 작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다. 관리자에게 이 줄을 전합니다']);
+  assert.deepEqual(await win(noTask, { autostartState: async () => 'absent', autostartOn: async () => ({ ok: false, lines: ['등록했습니다. 지금 띄우지는 못했습니다'] }) }), ['[그대로] 로그인 작업: 등록했습니다. 지금 띄우지는 못했습니다']);
+  assert.deepEqual(await win(noTask, { autostartState: async () => 'absent', autostartOn: async () => { throw new Error('작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다'); } }), ['[그대로] 로그인 작업: 작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다. 관리자에게 이 줄을 전합니다']);
   // A link the server released: doctor cannot announce again (the value is gone once approved), so it names the setup line.
   const todo = '[할 일] TeamAI Cloud: 서버에서 이 PC 의 등록이 해제돼 있습니다. 관리자가 알린 teamai setup 한 줄을 다시 실행하면 이 PC 의 예전 등록을 옆에 옮겨 두고 같은 줄로 다시 알립니다';
   // Both lines doctor prints for it: the announce answered 410, or the last report did.

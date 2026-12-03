@@ -985,6 +985,7 @@ test('a waiting key that does not read as an enrollment is not put in place, and
     await writeFile(paths().cloud, '{ not json', { mode: 0o600 });
     assert.equal(await restoreReleased(), true);
     assert.equal((await loadCloud())!.publicKey, linked.publicKey);
+    assert.ok((await loadCloud())!.restoredAt, 'marked, so a running report loop starts it on its own schedule');
     const files = await readdir(folder);
     assert.equal(files.filter((f) => f.startsWith('teamai-cloud.unreadable-')).length, 1);
     assert.equal(files.includes('teamai-cloud.healing.json'), false);
