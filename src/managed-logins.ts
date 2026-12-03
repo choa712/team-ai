@@ -259,10 +259,13 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   }
   // The list is the whole truth: a server-managed account it does not name, or names in `drop`, goes.
   for (const account of held) {
-    if (list.logins.some((login) => !list.drop.has(login.serverId) && !named(login) && matches(account, login))) continue;
-    if (await dropManaged(config, account, options.signal)) { outcome.dropped++; if (named({ provider: account.provider, cloudId: cloudIdOf(account) })) removalCount.removed++; } else outcome.failed++;
+    // One `remove` names goes below, with its guards (a server-managed account can be marked personal).
+    if (named({ provider: account.provider, cloudId: cloudIdOf(account) })) continue;
+    if (list.logins.some((login) => !list.drop.has(login.serverId) && matches(account, login))) continue;
+    if (await dropManaged(config, account, options.signal)) outcome.dropped++; else outcome.failed++;
   }
-  // What `remove` names and is still here: a sign-in on this PC, or an account held by a hand-over.
+  // What `remove` names, whoever put it here: a sign-in on this PC, a server-managed account, or one
+  // held by a hand-over.
   if (removal?.length) await removeNamed(config, removal, removalCount, options);
   if (removal) outcome.removal = removalCount;
   if (options.offers === false) return finish({ ...outcome, status: 200 });

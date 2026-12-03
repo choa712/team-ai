@@ -974,6 +974,20 @@ test('remove leaves an account marked personal on this PC and counts it apart', 
     const asked = await serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove', credentialId: DAVE.credentialId }))]) as unknown as IncomingMessage);
     assert.deepEqual([asked.status, asked.body], [409, { error: 'personal' }]);
     assert.ok(await account(DAVE.credentialId));
+    // A server-managed account marked personal here afterwards stays too, listed or not.
+    const serverId = randomUUID(); const entry = login('codex', 'ws-new:user-7', { serverId });
+    w.cloud.loginList = [entry];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    const config = await loadConfig(); config.accounts.find((a) => a.credentialId === 'codex:ws-new:user-7')!.ownership = 'personal'; await saveConfig(config);
+    for (const list of [[entry], []]) {
+      w.cloud.loginList = list; w.cloud.loginRemove = [offerOf(randomUUID(), 'claude', DAVE.id), offerOf(serverId, 'codex', 'ws-new:user-7')];
+      await lastAskedAgo(5 * 60_000 + 1_000);
+      await reportCloud();
+      assert.ok((await loadCredentials())['codex:ws-new:user-7'], `kept while the list ${list.length ? 'names' : 'no longer names'} it`);
+      assert.equal((await account('codex:ws-new:user-7'))?.ownership, 'personal');
+      assert.deepEqual(await removedOf(), { total: 0, personalKept: 2 });
+    }
   } finally { await done(w); }
 });
 
