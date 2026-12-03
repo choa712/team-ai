@@ -357,6 +357,10 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     const refreshToken = await withConfigLock(async () => {
       const now = (await loadConfig()).accounts.find((a) => a.credentialId === account.credentialId);
       if (!now?.managed?.uploading || !now.managed.handing || ('auto' in claim && now.ownership === 'personal')) return null;
+      // Still the account that was chosen (for an offer: the one whose provider and provider account id
+      // the offer names). A sign-in to another organization may have taken over this row's credential id
+      // before the mark; then its token is not this account's and nothing goes.
+      if (now.provider !== account.provider || now.id !== account.id || cloudIdOf(now) !== cloudIdOf(account)) return null;
       return (await loadCredentials())[account.credentialId]?.refreshToken ?? undefined;
     });
     if (refreshToken === null) throw new HandOverError('넘기는 동안 이 계정이 바뀌었습니다(다시 로그인, 개인 표시). 아무것도 보내지 않았습니다.');

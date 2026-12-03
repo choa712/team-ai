@@ -763,3 +763,20 @@ test('a hand-over finishes only on the login that went: one replaced meanwhile k
     assert.equal((await loadCredentials())[ALICE.credentialId]!.refreshToken, fresh, 'the new login is not spent');
   } finally { await done(w); }
 });
+
+test('an offer goes only with the account it names: a row taken over by another login before the mark sends nothing', async () => {
+  const w = await world();
+  try {
+    w.cloud.loginOffer = [offerOf(randomUUID(), 'claude', ALICE.id)];
+    // While the relay is asked to stop renewing (after the choice), Alice's row now holds another organization's login.
+    w.relay.onSync = async () => {
+      if (!w.relay.onSync) return; w.relay.onSync = undefined;
+      const config = JSON.parse(rawRead(join(w.dir, 'config.json'), 'utf8')) as TeamAIConfig;
+      config.accounts.find((a) => a.credentialId === ALICE.credentialId)!.id = 'acct-alice:org-other';
+      writeFileSync(join(w.dir, 'config.json'), JSON.stringify(config));
+    };
+    await reportCloud();
+    assert.equal(uploads(w).length, 0, 'nothing is sent for a row that is no longer the offered account');
+    assert.match(String((await loadCloud())!.logins?.handOver?.last), /local/);
+  } finally { await done(w); }
+});
