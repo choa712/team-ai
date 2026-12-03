@@ -159,17 +159,28 @@ async function legacyClaudeAccount(config: TeamAIConfig, credentials: Record<str
 
 // `personal` marks the account the user's own for TeamAI Cloud (`--private`);
 // without it a re-login keeps whatever ownership the account already had.
+//
+// A hand-over to TeamAI Cloud under way reads one of this provider's refresh tokens and may send it.
+// Which account a sign-in lands on is known only after the legacy lookups, which may renew a stored
+// token; so while any of this provider's accounts is being handed over (seconds, 5 minutes at most), a
+// sign-in or import waits for it to end before anything is looked up, renewed or written. It waits
+// rather than fails: the credential it carries may be one a finished OAuth sign-in cannot give again.
 export async function upsertAccount(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean } = {}): Promise<StoredAccount> {
-  return withConfigLock(() => upsertLocked(provider, label, credential, options));
+  for (;;) {
+    const done = await withConfigLock(async () => {
+      if ((await loadConfig()).accounts.some((a) => a.provider === provider && handingNow(a))) return null;
+      return upsertLocked(provider, label, credential, options);
+    });
+    if (done) return done;
+    await new Promise((resolve) => setTimeout(resolve, HANDING_POLL_MS));
+  }
 }
+// How often a sign-in looks again while a hand-over is under way (tests make it shorter).
+export let HANDING_POLL_MS = 1_000;
+export const setHandingPollMs = (ms: number): void => { HANDING_POLL_MS = ms; };
 
 async function upsertLocked(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean }): Promise<StoredAccount> {
   const config = await loadConfig();
-  // A hand-over under way reads one of this provider's refresh tokens and may send it. Which account a
-  // sign-in lands on is known only after the legacy lookups, which may renew a stored token; so while
-  // any of this provider's accounts is being handed over (seconds, 5 minutes at most), a sign-in or
-  // import of that provider waits for it to end, before anything is looked up or renewed.
-  if (config.accounts.some((a) => a.provider === provider && handingNow(a))) throw new Error('TeamAI Cloud 로 이 공급사의 계정을 넘기는 중입니다. 1분 뒤 다시 로그인합니다.');
   const credentials = await loadCredentials();
   const key = accountKey(credential);
   const existing = config.accounts.find((a) => a.provider === provider && a.id === key) || await legacyAccount(config, credentials, provider, label, credential);

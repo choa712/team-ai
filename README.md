@@ -632,9 +632,10 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   asked for again at once, and it decides whether this PC keeps the account.
   While an account is being handed over (or held after an unknown outcome),
   `teamai ownership ... personal` and the dashboard's `m` refuse to mark it
-  personal, and while a hand-over is under way (seconds, at most 5 minutes)
-  a sign-in or import for that provider, and deleting the account, are
-  refused too, so a personal or new login is never read for an offer.
+  personal; while a hand-over is under way (seconds, at most 5 minutes)
+  deleting the account is refused, and a sign-in or import for that provider
+  waits for it to end before it writes anything, so a personal or new login
+  is never read for an offer and never lost.
   `teamai cloud status` shows how many of the last offer went over and the
   last refusal (`handed over 1 of 2 offered at ..., last not handed: 409
   already_used`).
