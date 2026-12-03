@@ -682,9 +682,10 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   showed as a second account). The collector reads that account and user from
   the stored access token (locally, never renewed) and moves the key and the
   login's account id together; a token that names no ChatGPT account, or
-  another user than the key, waits. The login file is corrected only while no
-  relay runs or the running relay takes the correction from disk (it says so
-  on `/health`), so an older relay cannot write the organization id back. When
+  another user than the key, waits. The running relay makes that move itself,
+  in the same turn as its own saves, rewriting only the ids from the files as
+  they are then, since it writes the login file from memory; with no relay
+  answering, or an older one, the record waits. When
   the corrected key is already a server-managed account's, the old record is
   the same login kept twice: the running relay removes it the way `remove`
   removes one (under the config lock, waiting while it is renewed or handed

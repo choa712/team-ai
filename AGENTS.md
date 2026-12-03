@@ -218,10 +218,12 @@ access token is decoded locally, with no request and no renewal, for the
 `chatgpt_account_id` (else `account_id`) and user of its auth claim, as TeamAI
 Cloud derives them; the key and the credential's `accountId` move together and
 nothing else on the entry changes. A token that names no ChatGPT account, or
-another user than the key, waits. The credential is written to
-`credentials.json` only while no relay runs or the running relay answers
-`takesIdentity: true` on `/health` (it takes the correction from disk; an older
-relay would write the organization id back). When the corrected key is a
+another user than the key, waits. The collector never writes that move: the
+relay writes `credentials.json` from memory without the config lock, so the
+running relay makes it (`POST /managed` `{action: 'rekey'}`) in the turn its own
+saves take, rewriting only the ids from the files as they are then; with no
+relay answering, or one older than that action, the record waits. When the
+corrected key is a
 server-managed account's, the old record is the same login the server already
 manages: only the running relay removes it (`POST /managed`
 `{action: 'remove-copy'}`), the way `remove` does, after checking again under the

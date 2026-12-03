@@ -1119,27 +1119,27 @@ test('an organization-keyed copy of a server-managed account that is marked pers
   } finally { await done(w); }
 });
 
-test('an organization-keyed record is never handed over, and moves, credential and all, only once the running relay takes the correction', async () => {
+test('an organization-keyed record is never handed over, and moves, credential and all, only through a relay that makes the move', async () => {
   const w = await world();
   try {
     const { local } = await orgKeyedErin();
-    // The server offers the id the old record was reported under; an older relay runs.
+    // The server offers the id the old record was reported under; a relay older than `rekey` runs.
     w.cloud.loginOffer = [offerOf(randomUUID(), 'codex', ORG_KEY)];
-    w.relay.takesIdentity = false;
+    w.relay.managed = 400;
     await reportCloud();
     assert.equal(uploads(w).length, 0, 'the server would refuse it (account_mismatch)');
     assert.equal((await account('codex:erin-old'))!.id, ORG_KEY);
-    assert.deepEqual((await loadCredentials())['codex:erin-old'], local, 'an older relay would write the organization id back');
+    assert.deepEqual((await loadCredentials())['codex:erin-old'], local, 'nothing is written past the relay');
     // Erin, and Dave (personal, Claude, old form, no profile here), who waits throughout.
     assert.match(await cloudStatus(), /old-form keys {2}0 moved to the current key, 2 waiting for identity/);
-    // A relay that takes it: the key and the credential's account move together, and the relay syncs.
-    w.relay.takesIdentity = true; w.cloud.loginOffer = [];
-    const syncs = w.relay.calls.filter((c) => c === 'POST /sync').length;
+    // A relay that makes the move: the key and the credential's account move together.
+    delete w.relay.managed; w.cloud.loginOffer = [];
+    const asked = w.relay.calls.filter((c) => c === 'POST /managed').length;
     await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
     const moved = (await account('codex:erin-old'))!;
     assert.deepEqual([moved.id, moved.priority, moved.createdAt, moved.label], [CHATGPT_KEY, 1, earlier, 'erin@example.com']);
     assert.deepEqual((await loadCredentials())['codex:erin-old'], { ...local, accountId: CHATGPT, userId: 'user-erin' });
-    assert.ok(w.relay.calls.filter((c) => c === 'POST /sync').length > syncs);
+    assert.ok(w.relay.calls.filter((c) => c === 'POST /managed').length > asked, 'moved by the relay');
     const ids = reportedCodexIds(w);
     assert.ok(ids.includes(cloudAccountId('codex', CHATGPT_KEY)) && !ids.includes(cloudAccountId('codex', ORG_KEY)));
     assert.ok(!w.cloud.reports.at(-1)!.text.includes('org-'));

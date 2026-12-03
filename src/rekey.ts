@@ -19,9 +19,10 @@
 // derives the key from the token's ChatGPT account (bs-teamai-cloud src/server/logins/provider.ts
 // codexAccountId), so it refused that record's hand-over (account_mismatch) and listed it as a second
 // account. Its key and its credential's accountId (also the `chatgpt-account-id` header) move together
-// to what the stored access token names, read locally. The credential is written in credentials.json,
-// which a running relay writes back over from memory: only a relay that takes the correction from disk
-// (account-pool.ts, `takesIdentity` on /health) lets it stand, so with an older one the record waits.
+// to what the stored access token names, read locally. The relay writes credentials.json from memory
+// without the config lock, so this module never writes such a record itself: the running relay moves it
+// in the turn its saves take (moveOrganizationKeyed, POST /managed `rekey`), and with no relay answering,
+// or an older one, the record waits.
 // When the corrected key is a server-managed account's, this record is the very login the server
 // already manages and handed this PC: the caller asks the running relay to remove it (cloud.ts, the
 // relay's `remove-copy`, which checks that again under the config lock), never this file; one marked
@@ -55,8 +56,9 @@ export function legacyKey(account: StoredAccount): boolean {
 }
 
 // `sameAsManaged`: records whose corrected key a server-managed account holds, for the caller to remove
-// the guarded way; `personalKept`: such records left because they are marked personal here.
-export type RekeyResult = { rekeyed: number; merged: number; checked: number; waiting: number; duplicates: number; dropped: string[]; sameAsManaged: string[]; personalKept: number };
+// the guarded way; `personalKept`: such records left because they are marked personal here;
+// `relayMoves`: organization-keyed records ready to move, for the caller to have the running relay move.
+export type RekeyResult = { rekeyed: number; merged: number; checked: number; waiting: number; duplicates: number; dropped: string[]; sameAsManaged: string[]; personalKept: number; relayMoves: string[] };
 
 type CodexIds = { accountId: string; userId?: string };
 // What a record moves to: its new key (null when the old form is already the current one), and for an
@@ -114,6 +116,32 @@ export function sameAsManagedNow(config: TeamAIConfig, credentials: Record<strin
   const target = credential ? organizationTarget(account, credential) : undefined;
   return !!target?.key && !!managedHolder(config.accounts, account, target.key);
 }
+
+// The move of one organization-keyed Codex record: its key and its credential's ids together, nothing
+// else. Made by the running relay (runtime.ts, POST /managed `rekey`) in the turn its own saves take, so
+// no save of its falls between the read and the write here, and under the config lock, so no other
+// process does: the files are read as they are then, and only the ids are rewritten. Moved only while the
+// record is still organization-keyed and not being handed over, its stored token still names the account
+// (the same check as the pass), and no other record holds the corrected key.
+export async function moveOrganizationKeyed(credentialId: string, now = Date.now()): Promise<'moved' | 'changed' | 'busy' | 'missing'> {
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+    if (!account) return 'missing';
+    if (handingNow(account)) return 'busy';
+    const credentials = await loadCredentials(); const credential = credentials[credentialId];
+    const target = credential && organizationKeyed(account) && legacyKey(account) ? organizationTarget(account, credential) : undefined;
+    const key = target?.key;
+    if (!key || !target.ids || managedHolder(config.accounts, account, key) || config.accounts.some((a) => a !== account && a.provider === account.provider && a.id === key)) return 'changed';
+    const at = new Date(now).toISOString();
+    // The login first: cut short after it, the record is still organization-keyed and the next pass
+    // finishes the move (organizationTarget takes a credential already naming the account).
+    credentials[credentialId] = withIds(credential!, target.ids);
+    await saveCredentials(credentials);
+    account.id = key; account.keyChecked = at; account.rekeyedAt = at;
+    await saveConfig(config);
+    return 'moved';
+  });
+}
 // The login entry with the corrected ids; tokens, expiry and everything else as they are on disk now.
 const withIds = (credential: OAuthCredential, ids: CodexIds): OAuthCredential => ({ ...credential, accountId: ids.accountId, ...(ids.userId ? { userId: ids.userId } : {}) });
 
@@ -126,12 +154,12 @@ const expiryOf = (credential: OAuthCredential | undefined): number => credential
 // can be under way) does the copy with the later token stay and the other go, with no token logged;
 // otherwise both stay as they are and are counted, since a renewal finishing on a copy just removed
 // would lose the token that replaced the spent one.
-// `correctCredentials`: credentials.json may take an organization-keyed Codex record's corrected ids
-// (no relay runs, or the one running takes them from disk); without it such a record waits, unless its
-// corrected key is a server-managed account's, which needs no write here.
-export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: string) => void; mergeDuplicates?: boolean; correctCredentials?: boolean } = {}): Promise<RekeyResult> {
-  const now = options.now ?? Date.now(); const log = options.log ?? (() => undefined); const correct = options.correctCredentials ?? true;
-  const result: RekeyResult = { rekeyed: 0, merged: 0, checked: 0, waiting: 0, duplicates: 0, dropped: [], sameAsManaged: [], personalKept: 0 };
+// An organization-keyed Codex record is never moved here: its credential changes with its key, and the
+// relay writes credentials.json from memory without this lock. It is handed back (`relayMoves`) for the
+// running relay to move in its own turn (moveOrganizationKeyed).
+export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: string) => void; mergeDuplicates?: boolean } = {}): Promise<RekeyResult> {
+  const now = options.now ?? Date.now(); const log = options.log ?? (() => undefined);
+  const result: RekeyResult = { rekeyed: 0, merged: 0, checked: 0, waiting: 0, duplicates: 0, dropped: [], sameAsManaged: [], personalKept: 0, relayMoves: [] };
   const old = (await loadConfig()).accounts.filter((a) => legacyKey(a) && !handingNow(a));
   if (old.length === 0) return result;
   const credentials = await loadCredentials(); const budget = { calls: 0 };
@@ -156,10 +184,7 @@ export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: 
       // For a corrected Codex key, a server-managed copy may also be keyed by the server's id alone.
       const other = (plan.ids ? managedHolder(config.accounts, account, to) : undefined) ?? config.accounts.find((a) => a !== account && a.provider === account.provider && a.id === to);
       if (!other) {
-        if (plan.ids) {
-          if (!correct) { result.waiting++; continue; }
-          held[account.credentialId] = withIds(held[account.credentialId]!, plan.ids); credentialsChanged = true;
-        }
+        if (plan.ids) { result.relayMoves.push(account.credentialId); continue; }
         account.id = to; account.keyChecked = at; account.rekeyedAt = at; configChanged = true; result.rekeyed++; continue;
       }
       // The corrected key is a login the server already manages and handed this PC: this record is the

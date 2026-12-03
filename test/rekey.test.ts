@@ -5,9 +5,9 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { forgetDroppedCredentials, legacyKey, rekeyIdentity, rekeyLegacyAccounts, resetRekeyMemory, CLAUDE_CHECK_EVERY_MS } from '../src/rekey.js';
+import { forgetDroppedCredentials, legacyKey, moveOrganizationKeyed, rekeyIdentity, rekeyLegacyAccounts, resetRekeyMemory, CLAUDE_CHECK_EVERY_MS } from '../src/rekey.js';
 import { cloudAccountId } from '../src/cloud-protocol.js';
-import { defaultConfig, loadConfig, loadCredentials, paths, saveCredentials } from '../src/storage.js';
+import { defaultConfig, loadConfig, loadCredentials, paths, saveConfig, saveCredentials } from '../src/storage.js';
 import type { OAuthCredential, StoredAccount } from '../src/types.js';
 
 const created = '2026-09-27T00:00:00.000Z';
@@ -174,9 +174,14 @@ test('a Codex record keyed by a bare organization id moves to the ChatGPT accoun
   const token = codexToken(CHATGPT, 'user-a');
   await home([stored(ORG, 'codex', 'codex:org', { ownership: 'personal', priority: 4 })], { 'codex:org': cred(ORG, token, 100) });
   const before = (await loadCredentials())['codex:org']!;
+  const [config, credentials] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8')];
   assert.equal(legacyKey((await byCredential('codex:org'))!), true);
+  // The pass only finds it ready: the running relay makes the move (it writes credentials.json from memory).
   const result = await rekeyLegacyAccounts();
-  assert.deepEqual([result.rekeyed, result.waiting, result.sameAsManaged], [1, 0, []]);
+  assert.deepEqual([result.rekeyed, result.waiting, result.sameAsManaged, result.relayMoves], [0, 0, [], ['codex:org']]);
+  assert.equal(await readFile(paths().config, 'utf8'), config);
+  assert.equal(await readFile(paths().credentials, 'utf8'), credentials);
+  assert.equal(await moveOrganizationKeyed('codex:org'), 'moved');
   const account = (await byCredential('codex:org'))!;
   assert.equal(account.id, `${CHATGPT}:user-a`);
   assert.deepEqual([account.credentialId, account.createdAt, account.priority, account.ownership, account.label], ['codex:org', created, 4, 'personal', 'codex:org@example.com']);
@@ -186,14 +191,16 @@ test('a Codex record keyed by a bare organization id moves to the ChatGPT accoun
   assert.deepEqual((await loadCredentials())['codex:org'], { ...before, accountId: CHATGPT, userId: 'user-a' });
   // Settled: a later pass has nothing to do.
   const again = await rekeyLegacyAccounts();
-  assert.deepEqual([again.rekeyed, again.waiting, again.checked], [0, 0, 0]);
+  assert.deepEqual([again.rekeyed, again.waiting, again.checked, again.relayMoves], [0, 0, 0, []]);
+  assert.equal(await moveOrganizationKeyed('codex:org'), 'changed', 'nothing left to move');
 });
 
 test('an org-…:user-… record an earlier pass already marked checked and moved is moved again', async () => {
   const earlier = '2026-09-27T01:00:00.000Z';
   await home([stored(`${ORG}:user-b`, 'codex', 'codex:b', { keyChecked: earlier, rekeyedAt: earlier })], { 'codex:b': cred(ORG, codexToken(CHATGPT, 'user-b'), 100) });
   assert.equal(legacyKey((await byCredential('codex:b'))!), true, 'old whatever keyChecked says');
-  assert.equal((await rekeyLegacyAccounts()).rekeyed, 1);
+  assert.deepEqual((await rekeyLegacyAccounts()).relayMoves, ['codex:b']);
+  assert.equal(await moveOrganizationKeyed('codex:b'), 'moved');
   const account = (await byCredential('codex:b'))!;
   assert.equal(account.id, `${CHATGPT}:user-b`);
   assert.notEqual(account.rekeyedAt, earlier);
@@ -208,19 +215,27 @@ test('an organization-keyed record whose token cannot be read waits, files untou
   });
   const [config, credentials] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8')];
   const result = await rekeyLegacyAccounts();
-  assert.deepEqual([result.rekeyed, result.checked, result.waiting], [0, 0, 3]);
+  assert.deepEqual([result.rekeyed, result.checked, result.waiting, result.relayMoves], [0, 0, 3, []]);
+  for (const id of ['codex:opaque', 'codex:org-only', 'codex:other-user']) assert.equal(await moveOrganizationKeyed(id), 'changed');
   assert.equal(await readFile(paths().config, 'utf8'), config);
   assert.equal(await readFile(paths().credentials, 'utf8'), credentials);
   for (const id of ['codex:opaque', 'codex:org-only', 'codex:other-user']) assert.equal(legacyKey((await byCredential(id))!), true);
 });
 
-test('while a relay that would write the organization id back runs, the record waits and nothing is written', async () => {
-  await home([stored(ORG, 'codex', 'codex:org')], { 'codex:org': cred(ORG, codexToken(CHATGPT, 'user-a'), 100) });
-  const [config, credentials] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8')];
-  const result = await rekeyLegacyAccounts({ correctCredentials: false });
-  assert.deepEqual([result.rekeyed, result.waiting], [0, 1]);
-  assert.equal(await readFile(paths().config, 'utf8'), config);
-  assert.equal(await readFile(paths().credentials, 'utf8'), credentials);
+test('the relay\'s move reads the files as they are then: a renewal saved since keeps its tokens, and a key taken meanwhile is refused', async () => {
+  await home([stored(ORG, 'codex', 'codex:org'), stored(ORG, 'codex', 'codex:late')], { 'codex:org': cred(ORG, codexToken(CHATGPT, 'user-a'), 100), 'codex:late': cred(ORG, codexToken(CHATGPT, 'user-g'), 100) });
+  assert.deepEqual((await rekeyLegacyAccounts()).relayMoves, ['codex:org', 'codex:late']);
+  // The relay renews and saves Erin's login after the pass read it (and other logins with it).
+  const renewed = cred(ORG, codexToken(CHATGPT, 'user-a'), 900);
+  await saveCredentials({ ...(await loadCredentials()), 'codex:org': renewed });
+  assert.equal(await moveOrganizationKeyed('codex:org'), 'moved');
+  assert.deepEqual((await loadCredentials())['codex:org'], { ...renewed, accountId: CHATGPT, userId: 'user-a' }, 'the renewed tokens stay; only the ids change');
+  // A sign-in under the corrected key landed meanwhile: refused, nothing written.
+  const config = await loadConfig(); config.accounts.push(stored(`${CHATGPT}:user-g`, 'codex', 'codex:signed-in')); await saveConfig(config);
+  const [configText, credentialsText] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8')];
+  assert.equal(await moveOrganizationKeyed('codex:late'), 'changed');
+  assert.equal(await readFile(paths().config, 'utf8'), configText);
+  assert.equal(await readFile(paths().credentials, 'utf8'), credentialsText);
 });
 
 test('a corrected key a server-managed account holds is handed back for the guarded removal, never edited here; a personal copy is counted and kept', async () => {
@@ -236,7 +251,7 @@ test('a corrected key a server-managed account holds is handed back for the guar
   });
   const [config, credentials] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8')];
   const result = await rekeyLegacyAccounts({ mergeDuplicates: true });
-  assert.deepEqual([result.sameAsManaged, result.personalKept, result.rekeyed, result.merged, result.waiting], [['codex:local-d'], 1, 0, 0, 0]);
+  assert.deepEqual([result.sameAsManaged, result.personalKept, result.rekeyed, result.merged, result.waiting, result.relayMoves], [['codex:local-d'], 1, 0, 0, 0, []]);
   assert.equal(await readFile(paths().config, 'utf8'), config);
   assert.equal(await readFile(paths().credentials, 'utf8'), credentials);
 });

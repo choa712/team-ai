@@ -963,16 +963,21 @@ function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number,
   for (const event of again) store.events.push({ ...event, seq: nextEventSeq(store, now) });
 }
 
-// Codex records keyed by an organization id whose corrected key a server-managed account holds
-// (rekey.ts): the same login, which the server manages and already handed this PC. Each goes the way
-// the access answer's `remove` takes one off (#27), through the running relay only (`remove-copy`): it
-// removes the record under the config lock, after checking under that lock that the server's copy is
-// still there and the record is still the same login (sameAsManagedNow), and refuses while it renews or
-// hands the record over, or while it is marked personal. With no relay answering (none running, or one
-// still starting), or one older than `remove-copy`, nothing is removed and the record waits.
-async function removeSameAsManaged(config: TeamAIConfig, credentialIds: string[], signal?: AbortSignal): Promise<{ removed: number; personalKept: number; waiting: number }> {
-  const count = { removed: 0, personalKept: 0, waiting: 0 };
-  for (const credentialId of credentialIds) {
+// Codex records keyed by an organization id (rekey.ts) change through the running relay only: it writes
+// credentials.json from memory, so a write from here could fall between its reads and its saves. Each
+// ready record moves (`rekey`: key and credential ids together); each whose corrected key a
+// server-managed account holds is the same login kept twice and goes the way the access answer's
+// `remove` takes one off (#27, `remove-copy`), after the relay checks under the config lock that the
+// server's copy is still there. The relay refuses while it renews or hands the record over, and keeps one
+// marked personal. With no relay answering (none running, or one still starting), or one older than these
+// actions, nothing changes and the records wait.
+async function relayOrganizationMoves(config: TeamAIConfig, moves: string[], copies: string[], signal?: AbortSignal): Promise<{ moved: number; removed: number; personalKept: number; waiting: number }> {
+  const count = { moved: 0, removed: 0, personalKept: 0, waiting: 0 };
+  for (const credentialId of moves) {
+    const answer = await relayPost(config, '/managed', { action: 'rekey', credentialId }, signal);
+    if (answered(answer) && answer.status === 200 && answer.json?.moved === true) count.moved++; else count.waiting++;
+  }
+  for (const credentialId of copies) {
     const answer = await relayPost(config, '/managed', { action: 'remove-copy', credentialId }, signal);
     if (answered(answer) && answer.status === 200) { if (answer.json?.removed === true) count.removed++; }
     else if (answered(answer) && answer.status === 409 && answer.json?.error === 'personal') count.personalKept++;
@@ -996,19 +1001,16 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     try {
       // Duplicates are merged only while no relay runs: none can then be renewing the copy that goes.
       const probe = await relayCall(await loadConfig(), '/health', { timeoutMs: 2_000, signal: options.signal });
-      const down = !answered(probe) && probe.down;
-      // A Codex login keyed by an organization id takes its corrected ids in credentials.json, which a
-      // running relay writes back over from memory unless it takes them from disk (`takesIdentity`).
-      const moved = await rekeyLegacyAccounts({ mergeDuplicates: down, correctCredentials: down || (answered(probe) && probe.json?.takesIdentity === true) });
-      const removal = await removeSameAsManaged(await loadConfig(), moved.sameAsManaged, options.signal);
+      const moved = await rekeyLegacyAccounts({ mergeDuplicates: !answered(probe) && probe.down });
+      const relayed = await relayOrganizationMoves(await loadConfig(), moved.relayMoves, moved.sameAsManaged, options.signal);
       if (moved.rekeyed || moved.merged) {
         await relayCall(await loadConfig(), '/sync', { method: 'POST', signal: options.signal });
         await forgetDroppedCredentials(moved.dropped);
       }
-      const personalKept = moved.personalKept + removal.personalKept;
-      if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || removal.removed || personalKept || store.rekey) {
-        const removed = removal.removed + (store.rekey?.removed ?? 0);
-        store.rekey = { at: iso(Date.now()), moved: moved.rekeyed + (store.rekey?.moved ?? 0), merged: moved.merged + (store.rekey?.merged ?? 0), waiting: moved.waiting + removal.waiting, duplicates: moved.duplicates, ...(removed ? { removed } : {}), ...(personalKept ? { personalKept } : {}) };
+      const personalKept = moved.personalKept + relayed.personalKept;
+      if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || relayed.moved || relayed.removed || relayed.waiting || personalKept || store.rekey) {
+        const removed = relayed.removed + (store.rekey?.removed ?? 0);
+        store.rekey = { at: iso(Date.now()), moved: moved.rekeyed + relayed.moved + (store.rekey?.moved ?? 0), merged: moved.merged + (store.rekey?.merged ?? 0), waiting: moved.waiting + relayed.waiting, duplicates: moved.duplicates, ...(removed ? { removed } : {}), ...(personalKept ? { personalKept } : {}) };
       }
     } catch { /* tried again with the next report */ }
     const config = await loadConfig(); const now = Date.now();

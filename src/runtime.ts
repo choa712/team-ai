@@ -11,7 +11,7 @@ import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderI
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
 import { packageVersion, SERVER_VERSION } from './version.js';
-import { sameAsManagedNow } from './rekey.js';
+import { moveOrganizationKeyed, sameAsManagedNow } from './rekey.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
@@ -236,9 +236,7 @@ export async function runServer(): Promise<void> {
       const healthy = listenersHealthy(servers);
       res.writeHead(healthy ? 200 : 503, { 'content-type': 'application/json' });
       // version: the build this process runs, so doctor and `teamai update` can tell a relay that outlived an update (restart.ts).
-      // takesIdentity: this relay takes a Codex account rekey.ts corrected from disk (AccountPool.takeCorrectedAccount);
-      // an older one writes the organization id back, so the collector does not correct one while it runs.
-      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid, version: await packageVersion(), takesIdentity: true }));
+      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid, version: await packageVersion() }));
       return;
     }
     // Read-only usage report for other sessions and scripts. Answered before
@@ -494,7 +492,8 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // credential }, { action: 'drop', credentialId }, or { action: 'handed', credentialId, version,
 // serverId, cloudId } from `teamai cloud upload` once the server took the login, or { action: 'remove',
 // credentialId } for an account the access answer's `remove` names, or { action: 'remove-copy',
-// credentialId } for an old Codex record of an account the server manages (rekey.ts). The values are checked
+// credentialId } for an old Codex record of an account the server manages, or { action: 'rekey',
+// credentialId } for an organization-keyed Codex record to move (both rekey.ts). The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
 // server answer, but a shape is cheap to check. `land` updates the pools' memory before the files;
 // `renewing` says whether a pool is renewing an account's token now.
@@ -542,6 +541,18 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
     const done = await removeAccountForCloud(value.credentialId, sameAsManagedNow);
     if (done === 'personal' || done === 'busy' || done === 'changed') return { status: 409, body: { error: done }, note: '' };
     return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An old Codex record of an account TeamAI Cloud manages was removed from this PC' : '' };
+  }
+  // rekey.ts: a Codex record keyed by an organization id moves to the ChatGPT account its token names,
+  // key and credential ids together. Made here because this relay writes credentials.json from memory:
+  // landManaged runs it in the turn its saves take, and the pools take it from the files right after
+  // (AccountPool.takeCorrectedAccount). A renewal under way lands first; asked again next cycle. A relay
+  // older than this action answers 400 and the record waits.
+  if (value.action === 'rekey') {
+    if (!text(value.credentialId, 300)) return bad;
+    if (renewing(value.credentialId)) return { status: 409, body: { error: 'busy' }, note: '' };
+    const done = await moveOrganizationKeyed(value.credentialId);
+    if (done !== 'moved') return { status: 409, body: { error: done }, note: '' };
+    return { status: 200, body: { moved: true }, note: 'A Codex account stored under an organization id moved to its ChatGPT account (TeamAI Cloud)' };
   }
   const credential = value.credential && typeof value.credential === 'object' && !Array.isArray(value.credential) ? value.credential as Record<string, unknown> : undefined;
   if (value.action !== 'put' || !(PROVIDER_IDS as readonly unknown[]).includes(value.provider) || !text(value.accountKey, 300) || typeof value.label !== 'string' || value.label.length > 300
