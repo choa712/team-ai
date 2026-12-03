@@ -143,7 +143,7 @@ export async function runTui(): Promise<void> {
     if (key === '' || (mode === 'normal' && key === 'q')) { closed = true; resolve(); return; }
     if (key === '\x1b') mode = 'normal';
     else if (mode === 'add') { if (key === 'm') addPrivate = !addPrivate; else if (key === '1' || key === 'c') await add('claude'); else if (key === '2' || key === 'x') await add('codex'); else if (key === '3' || key === 'g') await add('grok'); }
-    else if (mode === 'delete') { if (key === 'y' || key === '\r') { const account = selected(await rows()); if (account) { await removeAccount(account.credentialId); selectedId = null; message = `Deleted ${account.label}`; await restartDaemon(); } mode = 'normal'; } }
+    else if (mode === 'delete') { if (key === 'y' || key === '\r') { const account = selected(await rows()); if (account) { if (await removeAccount(account.credentialId)) { selectedId = null; message = `Deleted ${account.label}`; await restartDaemon(); } else message = `${account.label} is being handed over to TeamAI Cloud; not deleted`; } mode = 'normal'; } }
     else if (mode === 'view') {
       if (key === '\x1b[A' || key === 'k') viewCursor = Math.max(0, viewCursor - 1);
       else if (key === '\x1b[B' || key === 'j') viewCursor = Math.min(DISPLAY_ITEMS.length - 1, viewCursor + 1);

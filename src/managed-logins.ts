@@ -29,7 +29,7 @@ import { maskLabel } from './redact.js';
 import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
 import { CLOUD_PROVIDERS, cloudAccountId, loginResponseSigningText, requestSigningTextAt, responseSignatureVerifies, serverKeyFromSpki, sha256Hex, signWithDeviceKey, UUID, type CloudProvider } from './cloud-protocol.js';
 import { withFileLock } from './process-identity.js';
-import { accountKey, endHanding, finishUpload, forgetManagedAccount, loadConfig, loadCredentials, markUploading, withConfigLock } from './storage.js';
+import { accountKey, endHanding, finishUpload, forgetManagedAccount, loadConfig, loadCredentials, markUploading, tokenGeneration, withConfigLock } from './storage.js';
 import type { OAuthCredential, StoredAccount, TeamAIConfig } from './types.js';
 
 export const LOGIN_PATHS = {
@@ -382,10 +382,13 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     const managed = { version: version as number, serverId, cloudId: cloudIdOf(account) };
     // A running relay takes the hand-over itself (memory, then files), so no save of its can write the
     // spent refresh token back; with none running, or one that does not confirm, it is written here.
-    const relayed = await cloudInternals.relayPost(config, '/managed', { action: 'handed', credentialId: account.credentialId, ...managed }, signal);
-    if (!cloudInternals.answered(relayed) || relayed.status !== 200) {
+    // `sent` names the token that went, so the finish touches the account only while it is still that
+    // login (not deleted and added again, or signed in to again, meanwhile).
+    const sent = tokenGeneration(refreshToken);
+    const relayed = await cloudInternals.relayPost(config, '/managed', { action: 'handed', credentialId: account.credentialId, ...managed, sent }, signal);
+    if (!cloudInternals.answered(relayed) || (relayed.status !== 200 && relayed.status !== 409)) {
       for (let attempt = 0; attempt < 3; attempt++) {
-        await finishUpload(account.credentialId, managed);
+        if (!(await finishUpload(account.credentialId, managed, sent))) break;
         await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal });
         if (!(await loadCredentials())[account.credentialId]?.refreshToken) break;
       }

@@ -3,7 +3,7 @@
 // made up per test.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync as rawRead, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -718,5 +718,34 @@ test('a sign-in or import of an account being handed over is refused until the h
     // Once it ended, a sign-in goes through as usual.
     await upsertAccount('claude', ALICE.label, fresh);
     assert.equal((await loadCredentials())[ALICE.credentialId]!.refreshToken, fresh.refreshToken);
+  } finally { await done(w); }
+});
+
+test('a hand-over finishes only on the login that went: one replaced meanwhile keeps its token and its personal mark', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    // A delete is refused while it is under way.
+    w.relay.onSync = async () => { if (!w.relay.onSync) return; w.relay.onSync = undefined; const { removeAccount } = await import('../src/storage.js'); assert.equal(await removeAccount(ALICE.credentialId), false); };
+    const fresh = `refresh-${randomBytes(12).toString('hex')}`;
+    // After the token went and before the finish, the account is replaced by a new personal login
+    // (a path that wrote the files directly, as a delete and add again would).
+    w.cloud.loginAnswers.push(() => undefined, (request) => {
+      if (request.kind !== 'upload') return undefined;
+      const config = JSON.parse(rawRead(join(w.dir, 'config.json'), 'utf8')) as TeamAIConfig;
+      const credentials = JSON.parse(rawRead(join(w.dir, 'credentials.json'), 'utf8')) as Record<string, OAuthCredential>;
+      const alice = config.accounts.find((a) => a.credentialId === ALICE.credentialId)!;
+      delete alice.managed; alice.ownership = 'personal';
+      credentials[ALICE.credentialId] = { ...credentials[ALICE.credentialId]!, refreshToken: fresh };
+      writeFileSync(join(w.dir, 'config.json'), JSON.stringify(config)); writeFileSync(join(w.dir, 'credentials.json'), JSON.stringify(credentials));
+      w.cloud.loginOffer = [];
+      return { status: 200, body: { accountId: serverId, version: 1 } };
+    });
+    await reportCloud();
+    assert.equal(uploads(w).length, 1);
+    const stored = (await account(ALICE.credentialId))!;
+    assert.deepEqual([stored.ownership, stored.managed], ['personal', undefined]);
+    assert.equal((await loadCredentials())[ALICE.credentialId]!.refreshToken, fresh, 'the new login is not spent');
   } finally { await done(w); }
 });

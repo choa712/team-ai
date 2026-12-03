@@ -6,7 +6,7 @@ import { AccountPool } from './account-pool.js';
 import { createProxy, secureEqual } from './proxy.js';
 import { createServer } from 'node:http';
 import { providers } from './providers.js';
-import { appendLog, defaultConfig, dropManagedAccount, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, saveCredentialsIfUnchanged, saveState } from './storage.js';
+import { appendLog, defaultConfig, dropManagedAccount, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, saveCredentialsIfUnchanged, saveState, stillHandingOver } from './storage.js';
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
@@ -504,9 +504,13 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
   const bad = { status: 400, body: { error: 'bad_request' }, note: '' };
   if (value.action === 'handed') {
     if (!text(value.credentialId, 300) || !Number.isSafeInteger(value.version) || (value.version as number) < 1 || !uuid(value.serverId) || !uuid(value.cloudId)) return bad;
+    // `sent` names the refresh token that went: an account deleted and added again, or signed in to
+    // again, since then is a new login, which this hand-over must not take or spend.
+    if (value.sent !== undefined && (typeof value.sent !== 'string' || !/^[0-9a-f]{64}$/.test(value.sent))) return bad;
+    if (typeof value.sent === 'string' && !(await stillHandingOver(value.credentialId, value.sent))) return { status: 409, body: { error: 'changed' }, note: '' };
     const managed = { version: value.version as number, serverId: value.serverId, cloudId: value.cloudId };
     await land(value.credentialId, { managed });
-    await finishUpload(value.credentialId, managed);
+    await finishUpload(value.credentialId, managed, typeof value.sent === 'string' ? value.sent : undefined);
     return { status: 200, body: { handed: true }, note: 'An account was handed over to TeamAI Cloud' };
   }
   if (value.action === 'drop') {
