@@ -21,6 +21,7 @@ import { uploadLogin } from './managed-logins.js';
 import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
 import { hasServableAccount, ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
 import { dataDir, loadConfig, loadCredentials, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
+import { legacyKey } from './rekey.js';
 import { recordedSupervisorPid, reportingPid, runSupervisor } from './supervisor.js';
 import { runTui } from './tui.js';
 import { resolveInvocation } from './invocation.js';
@@ -98,7 +99,7 @@ async function selectProvider(promptLabel: string): Promise<ProviderId> {
 async function accounts(filter?: ProviderId): Promise<void> {
   const config = await loadConfig(); const state = await loadState();
   const list = config.accounts.filter((x) => !filter || x.provider === filter);
-  list.forEach((a, i) => { const s = state.accounts[a.credentialId]; const usage = s?.usage == null ? 'unknown' : `${Math.round(s.usage * 100)}%`; console.log(`${String(i + 1).padStart(2)}. ${a.provider.padEnd(7)} ${a.enabled ? 'on ' : 'off'} ${usage.padStart(7)} ${a.priority === null ? 'auto' : `#${a.priority}`} ${a.label}${a.fableOnly ? ' (fable only)' : ''}${a.ownership === 'personal' ? ' (personal)' : ''}${a.managed && !a.managed.uploading ? ' (server-managed)' : ''}${a.managed?.uploading ? ' (upload result unknown: not renewed here)' : ''}${resetTicketsNote(s?.resetCredits)}${a.managed ? managedNote(s) : errorNote(s)}`); });
+  list.forEach((a, i) => { const s = state.accounts[a.credentialId]; const usage = s?.usage == null ? 'unknown' : `${Math.round(s.usage * 100)}%`; console.log(`${String(i + 1).padStart(2)}. ${a.provider.padEnd(7)} ${a.enabled ? 'on ' : 'off'} ${usage.padStart(7)} ${a.priority === null ? 'auto' : `#${a.priority}`} ${a.label}${a.fableOnly ? ' (fable only)' : ''}${a.ownership === 'personal' ? ' (personal)' : ''}${a.managed && !a.managed.uploading ? ' (server-managed)' : ''}${a.managed?.uploading ? ' (upload result unknown: not renewed here)' : ''}${legacyKey(a) ? ' (old key form: not handed to TeamAI Cloud until moved)' : a.rekeyedAt ? ` (key moved ${a.rekeyedAt.slice(0, 10)})` : ''}${resetTicketsNote(s?.resetCredits)}${a.managed ? managedNote(s) : errorNote(s)}`); });
 }
 // A server-managed account never needs a re-login here: its token comes from TeamAI Cloud (4.18.8).
 function managedNote(saved: Parameters<typeof refreshErrorKind>[0]): string { return refreshErrorKind(saved) ? '  [waiting for TeamAI Cloud: token expired or refused]' : ''; }

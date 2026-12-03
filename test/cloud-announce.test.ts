@@ -15,6 +15,9 @@ import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
 import type { PersistedState, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { fakeCloud, fakeRelay, type AnnounceAnswer, type FakeCloud, type FakeRelay } from './cloud-fake.js';
+import { rekeyIdentity } from '../src/rekey.js';
+// A report moves old-form keys first (rekey.ts); no test asks the real Claude profile endpoint.
+rekeyIdentity.claude = async () => null;
 
 const HOST: AnnounceHost = { name: 'test-pc', osFamily: 'macos', osVersion: '15.2', macs: ['10:20:30:40:50:01', '20:30:40:50:60:02'] };
 const readHost = (): Promise<AnnounceHost> => Promise.resolve(HOST);

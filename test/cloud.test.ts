@@ -11,6 +11,9 @@ import { defaultConfig, loadConfig, paths, saveConfig, withConfigLock } from '..
 import { buildUsageReport, type UsageReport } from '../src/usage.js';
 import type { PersistedState, StoredAccount, SubscriptionProfile, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, serverKeyPair, type FakeCloud, type FakeRelay } from './cloud-fake.js';
+import { rekeyIdentity } from '../src/rekey.js';
+// A report moves old-form keys first (rekey.ts); no test asks the real Claude profile endpoint.
+rekeyIdentity.claude = async () => null;
 
 const NOW = Date.now();
 const created = '2026-11-01T00:00:00.000Z';

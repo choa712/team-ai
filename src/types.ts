@@ -27,6 +27,12 @@ export interface StoredAccount {
   // When this account was last signed in or imported (ISO). The cloud report
   // carries it so a re-login is seen to clear a refused refresh.
   loggedInAt?: string;
+  // An account keyed by the account id alone, from before the key carried the organization (Claude) or
+  // the user (Codex): `keyChecked` is when its key was confirmed in the current form (moved, or found
+  // to be current already) and `rekeyedAt` when it was moved (rekey.ts). Until then it is reported
+  // under its old id and never handed over to TeamAI Cloud.
+  keyChecked?: string;
+  rekeyedAt?: string;
   // A company account TeamAI Cloud signs in and renews (bs-teamai-cloud security design 4.18): this
   // PC holds only an access token the server hands out, never a refresh token, and never asks the
   // provider for a new one. `version` is the server's login version the token came from, `serverId`

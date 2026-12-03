@@ -779,3 +779,20 @@ test('a relay that agreed to stop while idle starts no token refresh, and counts
   await pool.refresh(pool.accounts.find((a) => a.id === 'b')!, true);
   assert.deepEqual(started, ['a'], 'and nothing else starts a refresh');
 });
+
+test('a refresh under way stays one refresh when the account\'s key moves meanwhile (rekey.ts)', async () => {
+  let calls = 0; let release: () => void = () => undefined;
+  const p: Provider = { ...provider, refresh: async (c) => { calls++; await new Promise<void>((r) => { release = r; }); return { ...c, accessToken: 'renewed' }; } };
+  const stored = { ...account('a'), id: 'ws-a' };
+  const pool = new AccountPool(p, [stored], { 'codex:a': { ...credential('a'), expiresAt: Date.now() - 1 } }, state);
+  const first = pool.refresh(pool.accounts[0]!);
+  // The key moves (config.json, then POST /sync) while the renewal is under way.
+  pool.sync([{ ...stored, id: 'ws-a:user-a' }], { 'codex:a': { ...credential('a'), expiresAt: Date.now() - 1 } });
+  assert.equal(pool.accounts[0]!.id, 'ws-a:user-a');
+  const second = pool.refresh(pool.accounts[0]!);
+  assert.equal(pool.refreshesUnderWay, 1);
+  release(); await Promise.all([first, second]);
+  assert.equal(calls, 1, 'the spent refresh token is not sent twice');
+  assert.equal(pool.refreshesUnderWay, 0, 'and the finished one is not left counted as under way');
+  assert.equal(pool.accounts[0]!.credential.accessToken, 'renewed');
+});

@@ -17,6 +17,9 @@ setHandingPollMs(20);
 import { buildUsageReport } from '../src/usage.js';
 import type { OAuthCredential, Provider, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, type FakeCloud, type FakeRelay } from './cloud-fake.js';
+import { rekeyIdentity, resetRekeyMemory } from '../src/rekey.js';
+// A report moves old-form keys first (rekey.ts); no test asks the real Claude profile endpoint.
+rekeyIdentity.claude = async () => null;
 
 const created = '2026-11-01T00:00:00.000Z';
 const TOKEN = `tai-${randomBytes(24).toString('base64url')}`;
@@ -646,6 +649,42 @@ test('a refused hand-over leaves the account renewing here, and it goes again on
     await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
     assert.deepEqual([(await account(ALICE.credentialId))!.managed?.serverId, (await account(ALICE.credentialId))!.managed?.uploading], [serverId, undefined]);
   } finally { await done(w); }
+});
+
+test('an account still keyed in the old form is never handed over; once its key moves, the offer for the new id goes', async () => {
+  const w = await world();
+  const lookup = rekeyIdentity.claude;
+  try {
+    // Erin: a company Claude login stored before the organization joined the key.
+    const erin: StoredAccount = { id: 'acct-erin', provider: 'claude', label: 'erin@example.com', enabled: true, priority: null, credentialId: 'claude:erin', createdAt: created };
+    const config = await loadConfig(); config.accounts.push(erin); await saveConfig(config);
+    const held = { ...(await loadCredentials()), [erin.credentialId]: { accessToken: claudeToken(), refreshToken: `refresh-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 3_600_000, accountId: 'acct-erin' } };
+    await saveCredentials(held);
+    resetRekeyMemory();
+    // Its identity cannot be read yet: offered under its old id, nothing goes. (Dave, personal and in
+    // the old form too, waits as well.)
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', erin.id)];
+    await reportCloud();
+    assert.equal(uploads(w).length, 0);
+    assert.deepEqual([(await account(erin.credentialId))!.id, (await account(erin.credentialId))!.managed], ['acct-erin', undefined]);
+    assert.match(await cloudStatus(), /old-form keys {2}0 moved to the current key, 2 waiting for identity/);
+    // The profile names the organization: the key moves before the next report is built, and the
+    // offer for the new id goes.
+    rekeyIdentity.claude = async () => ({ accountId: 'acct-erin', organizationId: 'org-7' });
+    resetRekeyMemory();
+    const served = login('claude', 'acct-erin:org-7', { serverId, version: 1 });
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', 'acct-erin:org-7')];
+    w.cloud.loginAnswers.push(
+      () => undefined,
+      (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [served]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; },
+    );
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal((await account(erin.credentialId))!.id, 'acct-erin:org-7');
+    assert.equal(uploads(w).length, 1);
+    assert.deepEqual(uploads(w)[0]!.body, { auto: true, accountId: serverId, refreshToken: held[erin.credentialId]!.refreshToken });
+    assert.match(await cloudStatus(), /old-form keys {2}1 moved to the current key, 1 waiting for identity/);
+  } finally { rekeyIdentity.claude = lookup; await done(w); }
 });
 
 test('logins.sync asks for the list at once, whatever the five minutes say, and is answered done', async () => {

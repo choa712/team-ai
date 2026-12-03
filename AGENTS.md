@@ -203,6 +203,11 @@ refresh token of a company account the server's signed access answer offers
 (`offer`) and this PC is signed in to itself, which it hands over with
 `"auto": true` (choa 2026-12-03). It never reads or sends a personal account
 (`teamai ownership ... personal`) or one not offered; keep it that way.
+It also reads the stored access token of an account still keyed in the old
+form (the account id alone), only to ask the Claude profile which organization
+it belongs to, so the record moves to the current key (`src/rekey.ts`); it never
+renews that token or sends it anywhere else, and an old-form record is never
+handed over.
 Company accounts the server renews reach this PC as access tokens only: the
 collector hands each to the relay's `POST /managed`, and the relay alone writes
 it. The relay never renews such an account (`managed` in `config.json`).
@@ -281,6 +286,7 @@ before speculating; a port conflict is the common cause.
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
 | `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask, its list and its `offer`, `logins/upload` (`teamai cloud upload`, and the offered accounts with `auto`) |
+| `src/rekey.ts` | Accounts keyed in the old form (account id alone) moved to the current key once their identity is known; checked before each report |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
 | `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |
