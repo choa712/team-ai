@@ -29,7 +29,7 @@ import { maskLabel } from './redact.js';
 import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
 import { CLOUD_PROVIDERS, cloudAccountId, loginResponseSigningText, requestSigningTextAt, responseSignatureVerifies, serverKeyFromSpki, sha256Hex, signWithDeviceKey, UUID, type CloudProvider } from './cloud-protocol.js';
 import { withFileLock } from './process-identity.js';
-import { accountKey, finishUpload, forgetManagedAccount, loadConfig, loadCredentials, markUploading } from './storage.js';
+import { accountKey, endHanding, finishUpload, forgetManagedAccount, loadConfig, loadCredentials, markUploading, withConfigLock } from './storage.js';
 import type { OAuthCredential, StoredAccount, TeamAIConfig } from './types.js';
 
 export const LOGIN_PATHS = {
@@ -352,7 +352,14 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     // answers the sync too, but goes on renewing the account.
     const named = cloudInternals.answered(sync) && Array.isArray(sync.json?.accounts) && (sync.json!.accounts as Array<{ provider?: unknown; id?: unknown; managed?: unknown }>).some((a) => a.provider === account.provider && a.id === account.id && a.managed === 'uploading');
     if (cloudInternals.answered(sync) && !named) throw new HandOverError('실행 중인 중계가 이 계정의 갱신을 멈추지 않았습니다(서버 관리 로그인 전의 판일 수 있습니다). 아무것도 보내지 않았습니다. teamai restart 로 중계를 새 판으로 띄운 뒤 다시 실행합니다.');
-    const refreshToken = (await loadCredentials())[account.credentialId]?.refreshToken;
+    // Read under the config lock, with the account still marked by this hand-over and (for an offer)
+    // not personal: a sign-in, an import or a mark as personal is refused while it is marked.
+    const refreshToken = await withConfigLock(async () => {
+      const now = (await loadConfig()).accounts.find((a) => a.credentialId === account.credentialId);
+      if (!now?.managed?.uploading || !now.managed.handing || ('auto' in claim && now.ownership === 'personal')) return null;
+      return (await loadCredentials())[account.credentialId]?.refreshToken ?? undefined;
+    });
+    if (refreshToken === null) throw new HandOverError('넘기는 동안 이 계정이 바뀌었습니다(다시 로그인, 개인 표시). 아무것도 보내지 않았습니다.');
     if (!refreshToken) throw new HandOverError('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
     // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.
     const reply = await signedPost(store, LOGIN_PATHS.upload(store.collectorId!), { ...claim, refreshToken }, signal);
@@ -386,6 +393,9 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     handed = true;
   } finally {
     if (!handed && !held) { await markUploading(account.credentialId, false); await cloudInternals.relayCall(config, '/sync', { method: 'POST', signal }); }
+    // Held (the outcome was not known, or an earlier hold): no longer under way, so a sign-in may
+    // release it again.
+    else if (!handed) await endHanding(account.credentialId);
   }
 }
 

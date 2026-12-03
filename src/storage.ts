@@ -175,6 +175,9 @@ async function upsertLocked(provider: ProviderId, label: string, credential: OAu
   account.label = label || account.label;
   // A sign-in or import now: the cloud reads it to see a re-login clear a refused refresh.
   account.loggedInAt = new Date().toISOString();
+  // A hand-over under way reads this account's refresh token and may send it: a new login now would be
+  // read and sent in its place, or spent by its finish. Refused until it ends.
+  if (handingNow(existing)) throw new Error('이 계정은 지금 TeamAI Cloud 로 넘기는 중입니다. 1분 뒤 다시 로그인합니다.');
   if (options.personal) account.ownership = 'personal';
   // A sign-in releases an account held by an upload whose result was not known: renewing it here is
   // this sign-in's own login, not the refresh token the server may hold.
@@ -281,10 +284,27 @@ export async function markUploading(credentialId: string, on: boolean, options: 
     const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
     if (!account) return null;
     if (on && options.skipPersonal && account.ownership === 'personal') return null;
-    if (on) account.managed = { version: account.managed?.version ?? 0, uploading: true };
+    if (on) account.managed = { version: account.managed?.version ?? 0, uploading: true, handing: new Date().toISOString() };
     else if (account.managed?.uploading) delete account.managed;
     await saveConfig(config);
     return account;
+  });
+}
+
+// A hand-over under way, started less than 5 minutes ago (one older is a process that stopped mid-way).
+export const HANDING_MAX_MS = 5 * 60_000;
+export const handingNow = (account: StoredAccount | undefined): boolean => {
+  const since = Date.parse(account?.managed?.handing ?? '');
+  return !!account?.managed?.uploading && Number.isFinite(since) && Date.now() - since < HANDING_MAX_MS;
+};
+
+// The hand-over ended without the account turning server-managed but it stays held (the outcome was
+// not known): a sign-in may release it again.
+export async function endHanding(credentialId: string): Promise<void> {
+  await withConfigLock(async () => {
+    const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+    if (!account?.managed?.handing) return;
+    delete account.managed.handing; await saveConfig(config);
   });
 }
 

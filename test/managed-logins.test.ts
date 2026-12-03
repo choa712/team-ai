@@ -12,7 +12,7 @@ import { AccountPool, ManagedTokenUnavailable } from '../src/account-pool.js';
 import { cloudInternals, cloudStatus, linkCloud, loadCloud, reportCloud } from '../src/cloud.js';
 import { cloudAccountId, type CloudProvider } from '../src/cloud-protocol.js';
 import { pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
-import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, markUploading, paths, pruneManagedLeftovers, saveConfig, saveCredentials } from '../src/storage.js';
+import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, markUploading, paths, pruneManagedLeftovers, saveConfig, saveCredentials, upsertAccount } from '../src/storage.js';
 import { buildUsageReport } from '../src/usage.js';
 import type { OAuthCredential, Provider, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, type FakeCloud, type FakeRelay } from './cloud-fake.js';
@@ -696,5 +696,27 @@ test('an offered account is checked for personal and marked as being handed over
     assert.equal((await markUploading(ALICE.credentialId, true, { skipPersonal: true }))?.managed?.uploading, true);
     await markUploading(ALICE.credentialId, false);
     assert.equal((await account(ALICE.credentialId))!.managed, undefined);
+  } finally { await done(w); }
+});
+
+test('a sign-in or import of an account being handed over is refused until the hand-over ends, so a new login is never sent or spent', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    const fresh: OAuthCredential = { accessToken: `access-${randomBytes(12).toString('hex')}`, refreshToken: `refresh-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 7_200_000, accountId: 'acct-alice', organizationId: 'org-1' };
+    let refused: unknown = null;
+    // While the relay is asked to stop renewing it (the hand-over under way), a private import of the same account comes in.
+    w.relay.onSync = async () => { if (refused === null) refused = await upsertAccount('claude', ALICE.label, fresh, { personal: true }).then(() => 'taken', (error: Error) => error.message); };
+    w.cloud.loginAnswers.push(() => undefined, (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; });
+    await reportCloud();
+    w.relay.onSync = undefined;
+    assert.match(String(refused), /넘기는 중입니다/);
+    // The login that went is the one the PC held when the hand-over began; the refused import changed nothing.
+    assert.equal(uploads(w)[0]!.body.refreshToken, w.held[ALICE.credentialId]!.refreshToken);
+    assert.equal((await account(ALICE.credentialId))!.ownership, undefined);
+    // Once it ended, a sign-in goes through as usual.
+    await upsertAccount('claude', ALICE.label, fresh);
+    assert.equal((await loadCredentials())[ALICE.credentialId]!.refreshToken, fresh.refreshToken);
   } finally { await done(w); }
 });
