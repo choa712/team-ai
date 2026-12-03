@@ -211,42 +211,38 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
 // A value from the task's XML or from a command line, compared with quotes, entities, spacing and case aside.
 const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-// What Task Scheduler takes for a setting a definition leaves out (schtasks may print a stored task without them).
+// What Task Scheduler takes for a setting a definition leaves out (schtasks may print a stored task with or without them).
 const SCHEDULER_DEFAULTS: Record<string, string> = {
   multipleinstancespolicy: 'ignorenew', disallowstartifonbatteries: 'true', stopifgoingonbatteries: 'true', allowhardterminate: 'true',
-  startwhenavailable: 'false', runonlyifnetworkavailable: 'false', stoponidleend: 'true', restartonidle: 'false', allowstartondemand: 'true',
-  enabled: 'true', hidden: 'false', runonlyifidle: 'false', waketorun: 'false', executiontimelimit: 'pt72h', priority: '7',
+  startwhenavailable: 'false', runonlyifnetworkavailable: 'false', stoponidleend: 'true', restartonidle: 'false', duration: 'pt10m',
+  waittimeout: 'pt1h', allowstartondemand: 'true', enabled: 'true', hidden: 'false', runonlyifidle: 'false', waketorun: 'false',
+  executiontimelimit: 'pt72h', priority: '7', disallowstartonremoteappsession: 'false', useunifiedschedulingengine: 'false',
 };
-// The values in one block of a task's XML (Settings, Principals), by element name, as compared: trimmed, any case.
-function blockValues(xml: string, block: string): Map<string, string> {
-  const values = new Map<string, string>();
-  const inner = new RegExp(`<${block}>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
-  for (const [, name, value] of inner.matchAll(/<(\w+)(?:\s[^>]*)?>([^<]*)<\/\1>/g)) values.set(name!.toLowerCase(), value!.trim().toLowerCase());
-  return values;
+// Every value in one block of a task's XML (Triggers, Principals, Settings, Actions), in order, as compared:
+// entities read, spacing collapsed, any case.
+function blockValues(xml: string, block: string): Array<[string, string]> {
+  const inner = new RegExp(`<${block}(?:\\s[^>]*)?>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
+  return [...inner.matchAll(/<(\w+)(?:\s[^>]*)?>([^<]*)<\/\1>/g)].map(([, name, value]) => [name!.toLowerCase(), value!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim().toLowerCase()]);
 }
+const listed = (values: Array<[string, string]>): string => values.map(([name, value]) => `${name}=${value}`).sort().join('\n');
 
-// Whether this user's task, as schtasks prints it, is switched on and is the one `on` would write: one action that
-// runs this conhost.exe with these arguments (this node.exe, this checkout, `supervise --keep-relay`, this data
-// folder), at this user's sign-in, as this user at limited rights, and with every setting `on` writes (no time
-// limit, runs on battery, one copy, restart on failure: what keeps supervise and its relay alive). A task that
-// differs in any of these (plain `supervise` would take over a relay and cut its sessions; a time limit would stop
-// it) is not used.
+// Whether this user's task, as schtasks prints it, is the one `on` would write, as a whole: the same trigger (this
+// user's sign-in, no delay, limit or repetition, no other trigger), the same principal (this user, no stored
+// password, limited rights), every setting the same (one left out read as the scheduler's default: no time limit,
+// runs on battery, one copy, restart on failure), and one action running this conhost.exe with these arguments
+// (this node.exe, this checkout, `supervise --keep-relay`, this data folder), quotes kept, since `on` quotes them
+// the same way every time. A task that differs anywhere is not used: plain `supervise` would take over a relay and
+// cut its sessions, a time limit would stop it.
 function sameTask(text: string, target: TaskTarget): boolean {
-  if (/<Enabled>\s*false\s*<\/Enabled>/i.test(text) || (text.match(/<Exec>/gi) ?? []).length !== 1) return false;
   const written = taskXml(target);
-  const settings = blockValues(text, 'Settings');
-  for (const [name, value] of blockValues(written, 'Settings')) if ((settings.get(name) ?? SCHEDULER_DEFAULTS[name]) !== value) return false;
-  const principal = blockValues(text, 'Principals');
-  for (const [name, value] of blockValues(written, 'Principals')) if (principal.get(name) !== value) return false;
-  // It must start at this user's sign-in: a task with the same action but no such trigger would never run.
-  const trigger = /<LogonTrigger>([\s\S]*?)<\/LogonTrigger>/i.exec(text)?.[1];
-  const user = trigger ? /<UserId>\s*([^<]*?)\s*<\/UserId>/i.exec(trigger)?.[1] : undefined;
-  if (!user || user.toUpperCase() !== target.sid.toUpperCase()) return false;
-  // The arguments as written, quotes kept (`on` quotes them the same way every time): "supervise --keep-relay" in
-  // one pair of quotes is one argument the CLI refuses, not the two this task runs.
-  const exact = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim().toLowerCase();
-  const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1]; const args = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
-  return command !== undefined && args !== undefined && plain(command) === plain(target.conhost) && exact(args) === exact(taskArguments(target));
+  for (const block of ['Triggers', 'Principals', 'Actions']) if (listed(blockValues(text, block)) !== listed(blockValues(written, block))) return false;
+  const have = new Map(blockValues(text, 'Settings')); const want = new Map(blockValues(written, 'Settings'));
+  if (blockValues(text, 'Settings').length !== have.size) return false;
+  for (const name of new Set([...have.keys(), ...want.keys()])) {
+    const now = have.get(name) ?? SCHEDULER_DEFAULTS[name];
+    if (now === undefined || now !== (want.get(name) ?? SCHEDULER_DEFAULTS[name])) return false;
+  }
+  return true;
 }
 
 // For restart.ts: whether the process with this command line is this user's task's own copy, for this data folder.

@@ -264,6 +264,11 @@ test('on: a switched-on task an elevated window registered, which a normal windo
     ['stops on battery', xml.replace('<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>', '<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>')],
     ['no restart on failure', xml.replace(/<RestartOnFailure>[\s\S]*?<\/RestartOnFailure>/, '')],
     ['a stored password', xml.replace('<LogonType>InteractiveToken</LogonType>', '<LogonType>Password</LogonType>')],
+    ['a time limit on the trigger', xml.replace(/(<LogonTrigger>)/, '$1<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>')],
+    ['a delay on the trigger', xml.replace(/(<LogonTrigger>)/, '$1<Delay>PT1H</Delay>')],
+    ['a second trigger', xml.replace('</Triggers>', '<BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>')],
+    ['a setting on does not write', xml.replace('</Settings>', '<DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter></Settings>')],
+    ['a working folder', xml.replace('</Arguments>', '</Arguments><WorkingDirectory>D:\\</WorkingDirectory>')],
   ];
   // Printed without a setting that equals the scheduler's default (AllowHardTerminate, Enabled, ...): still the same task.
   s = elevated(); s.tasks.set(TASK, xml.replace(/\s*<AllowHardTerminate>true<\/AllowHardTerminate>/, '').replace(/\s*<Hidden>false<\/Hidden>/, ''));

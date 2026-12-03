@@ -798,6 +798,16 @@ test('setup puts the old enrollment back on every path but its own approval, and
     assert.equal((await loadCloud())!.publicKey, before.publicKey);
     assert.equal((JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey, firstNew, 'the waiting key is kept');
     assert.deepEqual(await released(), []);
+    // Unlinked from another window after the set-aside but before the second run saved a key: no key is made at all.
+    let looks = 0;
+    twice410();
+    const early = setupWith(w, { readHost: async () => { looks++; if (looks === 2) await unlinkCloud(); return readHost(); } });
+    assert.deepEqual(await early.run(), { ok: false, outcome: 'lost' });
+    assert.ok(early.lines.some((l) => l.startsWith('이 PC 의 등록이 그사이 바뀌었습니다')), early.lines.join('\n'));
+    assert.equal(await loadCloud(), null, 'nothing saved over the unlink');
+    assert.equal((await released()).length, 1, 'the old enrollment stays aside');
+    await rm(join(folder, (await released())[0]!));
+    await writeFile(paths().cloud, JSON.stringify(before), { mode: 0o600 });
     // Unlinked from another window while it waits: that is left as the person made it, nothing comes back.
     twice410();
     const unlinked = setupWith(w, { onSleep: async (count) => { if (count === 1) await unlinkCloud(); } });

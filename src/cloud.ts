@@ -466,6 +466,9 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
   // One key per server origin: the same origin keeps the key it had, so the
   // server's waiting row does not grow. A new key only after `teamai cloud unlink`.
   const prepared = await withFileLock(lockPath(), async () => {
+    // The healed run goes on only while the set-aside is still this process's: an unlink (or anything that ended its
+    // journal) since then means the person or the server decided, and no new key is made or saved over that.
+    if (options.healed && (await readHealing())?.pid !== process.pid) return null;
     const existing = await loadCloud();
     if (existing?.collectorId) return { linked: true as const, store: existing, reused: true };
     if (existing && existing.origin !== origin) throw new Error(`이 PC 는 이미 다른 서버(${existing.origin})에 알렸거나 등록하는 중입니다. 이 서버로 바꾸려면 teamai cloud unlink 로 그 키를 지운 뒤 다시 실행합니다.`);
@@ -477,6 +480,10 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     await saveCloud(store);
     return { linked: false as const, store, reused: existing !== null };
   }, LOCK_WAIT_MS);
+  if (!prepared) {
+    log('이 PC 의 등록이 그사이 바뀌었습니다 (다른 창에서 teamai cloud unlink 를 실행했을 수 있습니다). 새 키를 만들지 않았습니다. 다시 쓰려면 teamai setup 을 다시 실행합니다.');
+    return { ok: false, outcome: 'lost' };
+  }
 
   if (prepared.linked) {
     const store = prepared.store;
@@ -1173,7 +1180,8 @@ async function readHealing(): Promise<Healing | null> {
 // The healed run's key, written under the lock it saves the store with and before it, so a later recovery knows that key as the run's own.
 async function noteHealingKey(key: string): Promise<void> {
   const journal = await readHealing();
-  if (journal?.pid === process.pid) await atomicWrite(besideCloud('healing'), { ...journal, key });
+  if (journal?.pid !== process.pid) throw new Error('the set-aside this run made has ended');
+  await atomicWrite(besideCloud('healing'), { ...journal, key });
 }
 // The new key was approved with a signature: the replacement stands, and the old enrollment stays beside it as a record.
 async function endHealing(): Promise<void> {
