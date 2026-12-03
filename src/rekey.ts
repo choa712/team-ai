@@ -88,6 +88,8 @@ export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: 
       config.accounts = config.accounts.filter((a) => a !== drop);
       delete held[drop.credentialId]; credentialsChanged = true;
       if (keep === account) { account.id = plan.to; account.rekeyedAt = at; }
+      // A personal mark on either copy stays: the copy left is the same login, and is never handed over.
+      if (drop.ownership === 'personal') keep.ownership = 'personal';
       keep.keyChecked = at; configChanged = true; result.merged++; result.dropped.push(drop.credentialId);
       log(`TeamAI: ${account.provider} 계정이 옛 형식과 새 형식으로 두 번 저장돼 있어 토큰이 더 새 쪽 하나만 남겼습니다.`);
     }

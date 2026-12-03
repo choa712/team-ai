@@ -105,6 +105,17 @@ test('one login stored under both forms: the copy with the later token stays, th
   }
 });
 
+test('a personal mark on the copy that goes stays on the copy that is kept', async () => {
+  await home([stored('acct-10', 'claude', 'claude:old', { ownership: 'personal' }), stored('acct-10:org-6', 'claude', 'claude:new')],
+    { 'claude:old': cred('acct-10', claudeToken(), 100), 'claude:new': cred('acct-10', claudeToken(), 900, { organizationId: 'org-6' }) });
+  const lookup = claudeSays(() => ({ accountId: 'acct-10', organizationId: 'org-6' }));
+  try {
+    assert.equal((await rekeyLegacyAccounts()).merged, 1);
+    const accounts = (await loadConfig()).accounts;
+    assert.deepEqual(accounts.map((a) => [a.credentialId, a.ownership]), [['claude:new', 'personal']]);
+  } finally { lookup.restore(); }
+});
+
 test('the other copy held by the server, or a record being handed over, is never touched', async () => {
   const handing = { version: 0, uploading: true, handing: new Date().toISOString() };
   await home([stored('acct-6', 'claude', 'claude:six'), stored('acct-6:org-3', 'claude', 'claude:server', { managed: { version: 2, serverId: 's', cloudId: 'c' } }), stored('acct-7', 'claude', 'claude:seven', { managed: handing })],

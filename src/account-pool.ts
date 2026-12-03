@@ -32,6 +32,7 @@ export class AccountPool {
   private probing = false;
   private warmupTries = new Map<string, number>();
   readonly maxWarmupTries = 3;
+  // Keyed by the credential id, which stays when an account's key moves (rekey.ts) during a renewal.
   private refreshes = new Map<string, Promise<void>>();
   private sweepInFlight = false;
   private usageRead: Promise<unknown> | null = null;
@@ -467,7 +468,7 @@ export class AccountPool {
       throw new ManagedTokenUnavailable(force ? 'server-managed token refused upstream; asking TeamAI Cloud for a new one' : 'server-managed token expired; waiting for TeamAI Cloud');
     }
     if (!force && account.credential.expiresAt && account.credential.expiresAt > Date.now() + 5 * 60_000) return;
-    const existing = this.refreshes.get(account.id);
+    const existing = this.refreshes.get(account.credentialId);
     if (existing) return existing;
     // A stopping relay starts no refresh, whoever asks (a draining request, the usage read, the sweep): its
     // answer could land after the last save, and the refresh token it replaced would already be spent.
@@ -477,8 +478,8 @@ export class AccountPool {
     // stays, rather than being overwritten by a result for the old one.
     const started = account.credential;
     // The renewed credential is kept first: the refresh token it replaced is spent, so nothing may stand between the two.
-    const promise = this.provider.refresh(started).then((next) => { if (account.credential === started) { account.credential = next; if (account.errorKind !== 'blocked') AccountPool.clearError(account); } try { this.signals?.recovered(this.provider.id, account); } catch { /* an event is never worth a credential */ } }).finally(() => this.refreshes.delete(account.id));
-    this.refreshes.set(account.id, promise);
+    const promise = this.provider.refresh(started).then((next) => { if (account.credential === started) { account.credential = next; if (account.errorKind !== 'blocked') AccountPool.clearError(account); } try { this.signals?.recovered(this.provider.id, account); } catch { /* an event is never worth a credential */ } }).finally(() => this.refreshes.delete(account.credentialId));
+    this.refreshes.set(account.credentialId, promise);
     return promise;
   }
 
@@ -504,7 +505,7 @@ export class AccountPool {
   async takeManagedSettled(credentialId: string, change: Parameters<AccountPool['takeManaged']>[1]): Promise<(() => void) | null> {
     for (;;) {
       const live = this.accounts.find((a) => a.credentialId === credentialId);
-      const under = live ? this.refreshes.get(live.id) : undefined;
+      const under = live ? this.refreshes.get(live.credentialId) : undefined;
       if (!under) return this.takeManaged(credentialId, change);
       await under.catch(() => undefined);
     }
@@ -513,7 +514,7 @@ export class AccountPool {
   // pool holds one, so the caller saves before it answers.
   async settleManagedRefreshes(): Promise<boolean> {
     const managed = this.accounts.filter((a) => a.managed);
-    await Promise.allSettled(managed.map((a) => this.refreshes.get(a.id)).filter((p): p is Promise<void> => p !== undefined));
+    await Promise.allSettled(managed.map((a) => this.refreshes.get(a.credentialId)).filter((p): p is Promise<void> => p !== undefined));
     return managed.length > 0;
   }
   // Keep idle accounts' refresh-token chains rotating. Ordinary traffic sticks
