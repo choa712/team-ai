@@ -319,7 +319,7 @@ A task an elevated window registered for you cannot be replaced from a normal
 one (`schtasks` answers with exit code 1). When that task is switched on and
 runs exactly what `on` would write (one action, this `conhost.exe`, this
 `node.exe` and checkout, `supervise --keep-relay`, the same data folder,
-limited rights), `on` uses it as it is instead of failing: it prints `작업
+limited rights, at your own sign-in), `on` uses it as it is instead of failing: it prints `작업
 스케줄러에 "TeamAI Supervise" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시
 쓰지 못해 그대로 씁니다)` and starts it as above. Any other task (switched off,
 plain `supervise`, other paths) is neither used nor started, and `on` fails as

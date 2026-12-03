@@ -256,6 +256,9 @@ test('on: a switched-on task an elevated window registered, which a normal windo
     ['another data folder', xml.replace(' --keep-relay', ' --keep-relay --teamai-home &quot;D:\\other&quot;')],
     ['elevated', xml.replace('<RunLevel>LeastPrivilege</RunLevel>', '<RunLevel>HighestAvailable</RunLevel>')],
     ['a second action', xml.replace('</Exec>', '</Exec>\n    <Exec><Command>C:\\Windows\\System32\\cmd.exe</Command></Exec>')],
+    ['supervise --keep-relay in one quoted argument', xml.replace(' supervise --keep-relay', ' &quot;supervise --keep-relay&quot;')],
+    ['no sign-in trigger', xml.replace(/<LogonTrigger>[\s\S]*?<\/LogonTrigger>/, '')],
+    ['another user\'s sign-in', xml.replace(/(<LogonTrigger>[\s\S]*?<UserId>)[^<]*(<\/UserId>)/, '$1S-1-5-21-9-9-9-1002$2')],
   ];
   for (const [what, other] of others) {
     assert.notEqual(other, xml, what);

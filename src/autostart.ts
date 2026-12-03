@@ -218,8 +218,15 @@ const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/
 function sameTask(text: string, target: TaskTarget): boolean {
   if (/<Enabled>\s*false\s*<\/Enabled>/i.test(text) || (text.match(/<Exec>/gi) ?? []).length !== 1) return false;
   if (!/<RunLevel>\s*LeastPrivilege\s*<\/RunLevel>/i.test(text)) return false;
+  // It must start at this user's sign-in: a task with the same action but no such trigger would never run.
+  const trigger = /<LogonTrigger>([\s\S]*?)<\/LogonTrigger>/i.exec(text)?.[1];
+  const user = trigger ? /<UserId>\s*([^<]*?)\s*<\/UserId>/i.exec(trigger)?.[1] : undefined;
+  if (!user || user.toUpperCase() !== target.sid.toUpperCase()) return false;
+  // The arguments as written, quotes kept (`on` quotes them the same way every time): "supervise --keep-relay" in
+  // one pair of quotes is one argument the CLI refuses, not the two this task runs.
+  const exact = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim().toLowerCase();
   const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1]; const args = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
-  return command !== undefined && args !== undefined && plain(command) === plain(target.conhost) && plain(args) === plain(taskArguments(target));
+  return command !== undefined && args !== undefined && plain(command) === plain(target.conhost) && exact(args) === exact(taskArguments(target));
 }
 
 // For restart.ts: whether the process with this command line is this user's task's own copy, for this data folder.
