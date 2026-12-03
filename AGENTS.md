@@ -291,7 +291,9 @@ lock, both it and the kept record are still server-managed records of that
 provider and server id, neither being uploaded. With no relay answering, or one
 older than that action, nothing changes and the copies wait. A record being
 uploaded or handed over is never kept or removed, a record signed in here (no
-server id) is not looked at, and one marked personal stays. A second pass
+server id) is not looked at, and one marked personal stays. The answer's token
+lands on the kept record only, whatever the relay answered, so a copy that
+stays keeps its own token and personal mark. A second pass
 changes nothing. `teamai cloud status` counts the copies removed
 (`duplicate company logins removed: N (last ...)`). Never remove a copy by
 editing `config.json`.

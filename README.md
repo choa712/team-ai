@@ -686,7 +686,9 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   and the copies wait. A server account the answer drops or removes goes that
   way instead. A record being uploaded or handed over is never removed, a
   sign-in made on this PC carries no server id and is not looked at, and one
-  marked personal here stays. `teamai cloud status` shows `duplicate company
+  marked personal here stays. The answer's token lands on the record kept
+  only, so a copy that stays keeps its own token and personal mark.
+  `teamai cloud status` shows `duplicate company
   logins removed: 1 (last ...)`, and `, kept as personal: 1` while the last
   answer left one marked personal.
 - **Accounts keyed in the old form.** A login stored before the key carried

@@ -218,9 +218,8 @@ function relayRows(view: RelayView): Map<string, Row> {
 // Cloud starts its relay with no account for this). Callers hold the cloud lock. Null when not due.
 export async function pollLogins(store: CloudStore, view: RelayView, options: PollOptions = {}): Promise<LoginsOutcome | null> {
   if (!view.running || !store.collectorId) return null;
-  const now = Date.now(); let config = await loadConfig(); const rows = relayRows(view);
-  const heldIn = (c: TeamAIConfig): StoredAccount[] => c.accounts.filter((a) => a.managed && !a.managed.uploading && CLOUD_PROVIDERS.includes(a.provider as CloudProvider));
-  let held = heldIn(config);
+  const now = Date.now(); const config = await loadConfig(); const rows = relayRows(view);
+  const held = config.accounts.filter((a) => a.managed && !a.managed.uploading && CLOUD_PROVIDERS.includes(a.provider as CloudProvider));
   // Refused upstream or expired: asked for again, naming the version that failed.
   const stale = held.filter((a) => a.managed!.serverId && STALE_ERROR.test(rows.get(`${a.provider}\n${a.id}`)?.error ?? '')).map((a) => ({ accountId: a.managed!.serverId!, version: a.managed!.version }));
   const soon = held.some((a) => { const expiry = Date.parse(rows.get(`${a.provider}\n${a.id}`)?.tokenExpiresAt ?? a.managed!.expiresAt ?? ''); return !Number.isFinite(expiry) || expiry - now < REFETCH_BEFORE_MS; });
@@ -255,15 +254,16 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   const staleIds = new Set(stale.map((s) => s.accountId));
   // The logins this answer lands: not dropped, not removed.
   const landing = list.logins.filter((login) => !list.drop.has(login.serverId) && !named(login));
-  // One server account held under two or more records goes down to one before the list lands, so its
-  // token lands on the record kept. The others leave through the relay; the files are read again after.
+  // One server account held under two or more records goes down to one before the list lands. The others
+  // leave through the relay, and its token lands on the record kept whatever the relay answered: a copy
+  // refused (marked personal) or whose answer was lost is never written over or given the server's token.
   const duplicates: RemovalCount = { removed: 0, personalKept: 0, waiting: 0 };
-  await removeDuplicateLogins(config, landing, duplicates, options);
-  if (duplicates.removed) { config = await loadConfig(); held = heldIn(config); }
+  const kept = await removeDuplicateLogins(config, landing, duplicates, options);
   for (const login of landing) {
     // An account still marked as being uploaded is one whose upload result was not known (the upload
     // itself holds the cloud lock): listed, the server has it, and it turns server-managed here.
-    const local = config.accounts.find((a) => matches(a, login));
+    const keep = kept.get(`${login.provider}\n${login.serverId}`);
+    const local = (keep ? config.accounts.find((a) => a.credentialId === keep) : undefined) ?? config.accounts.find((a) => matches(a, login));
     // Nothing new: the same version and expiry, and not refused.
     if (local?.managed && local.managed.serverId === login.serverId && local.managed.version === login.version && local.managed.expiresAt === login.expiresIso && !staleIds.has(login.serverId)) continue;
     if (await putLogin(config, login, await placeLogin(local, login), options.signal)) outcome.received++; else outcome.failed++;
@@ -337,12 +337,15 @@ export function keptCopy(copies: StoredAccount[], deliveredCloudId: string): Sto
 // server id (`remove-duplicate`). Nothing here writes the files: with no relay answering, or one older
 // than that action, the copies wait for the next answer. A record being uploaded or handed over is
 // neither kept nor removed, and one signed in here carries no server id and is not looked at. One marked
-// personal here is refused by the relay and counted.
-async function removeDuplicateLogins(config: TeamAIConfig, landing: ServerLogin[], count: RemovalCount, options: PollOptions): Promise<void> {
+// personal here is refused by the relay and counted. Answers the record kept for each server account
+// held more than once (`provider\nserverId` to its credential id): the list lands that one's token there.
+async function removeDuplicateLogins(config: TeamAIConfig, landing: ServerLogin[], count: RemovalCount, options: PollOptions): Promise<Map<string, string>> {
+  const kept = new Map<string, string>();
   for (const login of landing) {
     const copies = config.accounts.filter((a) => a.provider === login.provider && a.managed?.serverId === login.serverId && !a.managed.uploading);
     if (copies.length < 2) continue;
     const keep = keptCopy(copies, login.cloudId);
+    kept.set(`${login.provider}\n${login.serverId}`, keep.credentialId);
     for (const copy of copies) {
       if (copy === keep) continue;
       const answer = await cloudInternals.relayPost(config, '/managed', { action: 'remove-duplicate', credentialId: copy.credentialId, keep: keep.credentialId, serverId: login.serverId }, options.signal);
@@ -353,6 +356,7 @@ async function removeDuplicateLogins(config: TeamAIConfig, landing: ServerLogin[
       else count.waiting++;
     }
   }
+  return kept;
 }
 
 // Hand over each offered account this PC is signed in to itself: same provider, the provider account
