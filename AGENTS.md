@@ -220,6 +220,15 @@ from the dashboard; an agent cannot make one, so run it only when the user
 asks, and never pass the code on a command line. The command `logins.sync`
 (the dashboard's "기기 반영") makes the report it arrives in ask for the list
 and offer at once.
+The access answer's `remove` (`[{accountId, provider, providerAccountId}]`,
+choa 2026-12-03 "PC 에서 빼기") names company accounts an administrator took off
+this PC. The collector asks the relay (`POST /managed` `{action: 'remove'}`) to
+delete each local account with the same provider and provider account id, a
+sign-in made on this PC included, the way `teamai accounts` removes one under the
+config lock; its tokens leave the disk. An account marked personal here is never
+removed (the relay refuses it too), and one being handed over or renewed waits
+for a later ask. A `remove` with one malformed entry is ignored whole; the list
+and `drop` in the same answer still apply. Keep these three guards.
 
 `<account>` is the account's label (usually the email) or its id, exactly as
 `teamai accounts` prints it.
@@ -288,7 +297,7 @@ before speculating; a port conflict is the common cause.
 | `src/codex-app.ts` | Reversible Codex App config binding |
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
-| `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask, its list and its `offer`, `logins/upload` (`teamai cloud upload`, and the offered accounts with `auto`) |
+| `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask, its list, its `offer` and its `remove`, `logins/upload` (`teamai cloud upload`, and the offered accounts with `auto`) |
 | `src/rekey.ts` | Accounts keyed in the old form (account id alone) moved to the current key once their identity is known; checked before each report |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |

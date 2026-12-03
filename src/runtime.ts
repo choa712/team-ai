@@ -6,7 +6,7 @@ import { AccountPool } from './account-pool.js';
 import { createProxy, secureEqual } from './proxy.js';
 import { createServer } from 'node:http';
 import { providers } from './providers.js';
-import { appendLog, defaultConfig, dropManagedAccount, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, saveCredentialsIfUnchanged, saveState, stillHandingOver } from './storage.js';
+import { appendLog, defaultConfig, dropManagedAccount, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, removeAccountForCloud, saveCredentialsIfUnchanged, saveState, stillHandingOver } from './storage.js';
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
@@ -390,7 +390,7 @@ function landManaged(pools: AccountPool[], req: import('node:http').IncomingMess
     // If the files cannot be written, memory goes back as it was: a refused landing changes nothing.
     const undo: Array<() => void> = [];
     let answer: Awaited<ReturnType<typeof serveManaged>>;
-    try { answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }); }
+    try { answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }, (credentialId) => pools.some((pool) => pool.isRefreshing(credentialId))); }
     catch (error) { for (const back of undo) back(); throw error; }
     if (answer.status !== 200) { for (const back of undo) back(); return answer; }
     await applyFiles(pools);
@@ -489,11 +489,13 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 
 // POST /managed: { action: 'put', provider, accountKey, label, version, serverId, cloudId, expiresAt,
 // credential }, { action: 'drop', credentialId }, or { action: 'handed', credentialId, version,
-// serverId, cloudId } from `teamai cloud upload` once the server took the login. The values are checked
+// serverId, cloudId } from `teamai cloud upload` once the server took the login, or { action: 'remove',
+// credentialId } for an account the access answer's `remove` names. The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
-// server answer, but a shape is cheap to check. `land` updates the pools' memory before the files.
+// server answer, but a shape is cheap to check. `land` updates the pools' memory before the files;
+// `renewing` says whether a pool is renewing an account's token now.
 type Landing = (credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<import('./types.js').StoredAccount['managed']> }) => Promise<void>;
-export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined): Promise<{ status: number; body: unknown; note: string }> {
+export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined, renewing: (credentialId: string) => boolean = () => false): Promise<{ status: number; body: unknown; note: string }> {
   const parts: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
   let value: Record<string, unknown>;
@@ -517,6 +519,14 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
     if (!text(value.credentialId, 300)) return bad;
     const dropped = await dropManagedAccount(value.credentialId);
     return { status: 200, body: { dropped }, note: dropped ? 'A server-managed account was dropped (TeamAI Cloud)' : '' };
+  }
+  if (value.action === 'remove') {
+    if (!text(value.credentialId, 300)) return bad;
+    // A renewal under way would land a token for an account no longer here: asked again next cycle.
+    if (renewing(value.credentialId)) return { status: 409, body: { error: 'busy' }, note: '' };
+    const done = await removeAccountForCloud(value.credentialId);
+    if (done === 'personal' || done === 'busy') return { status: 409, body: { error: done }, note: '' };
+    return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An account was removed from this PC (TeamAI Cloud)' : '' };
   }
   const credential = value.credential && typeof value.credential === 'object' && !Array.isArray(value.credential) ? value.credential as Record<string, unknown> : undefined;
   if (value.action !== 'put' || !(PROVIDER_IDS as readonly unknown[]).includes(value.provider) || !text(value.accountKey, 300) || typeof value.label !== 'string' || value.label.length > 300

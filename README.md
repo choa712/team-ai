@@ -642,6 +642,20 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   `teamai cloud status` shows how many of the last offer went over and the
   last refusal (`handed over 1 of 2 offered at ..., last not handed: 409
   already_used`).
+- **Taking an account off this PC (remove).** The signed access answer may
+  carry `remove`: company accounts an administrator took off this PC
+  (`[{accountId, provider, providerAccountId}]`; a server without the field
+  removes nothing). Each local account with the same provider and provider
+  account id goes, whether the server put it here or someone signed in to it on
+  this PC: the relay deletes it the way `teamai accounts` does, under the same
+  lock, and its tokens leave the disk. A login the answer also lists is not
+  taken. An account marked personal here (`teamai ownership ... personal`) is
+  never removed; one being handed over, or whose token the relay is renewing,
+  waits for a later ask. The next report no longer lists a removed account, and
+  the server marks the removal done from that. A `remove` with an entry that is
+  not well formed is ignored whole (the list and `drop` in the same answer still
+  apply). `teamai cloud status` shows `removed by TeamAI Cloud: 1 (last ...)`,
+  and `, kept as personal: 1` while the last answer named one marked personal.
 - **Accounts keyed in the old form.** A login stored before the key carried
   the organization (Claude) or the user (Codex) is keyed by the account id
   alone, and TeamAI Cloud derives ids from the current form only. Before each

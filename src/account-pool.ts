@@ -485,6 +485,8 @@ export class AccountPool {
 
   // How many token refreshes are under way: a relay asked to stop while idle is not idle during one.
   get refreshesUnderWay(): number { return this.refreshes.size; }
+  // Whether a renewal of this account is under way: TeamAI Cloud's `remove` waits for a later cycle.
+  isRefreshing(credentialId: string): boolean { return this.refreshes.has(credentialId); }
   // A server-managed login landing (POST /managed): the account in memory takes it before the files
   // are written, so a save that runs in between already writes the new token, and never the refresh
   // token it replaces. Answers how to put it back if the files then fail to be written; null when this

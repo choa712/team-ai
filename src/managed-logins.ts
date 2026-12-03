@@ -17,7 +17,11 @@
 //   `"auto": true` and the server's account id instead of a code, plus its current access token (with
 //   at least HAND_OVER_ACCESS_MIN_MS left) so the server can check whose login it is before it renews
 //   anything. Nothing else is ever sent: an account not offered, or one this PC marks personal, stays
-//   here as it is.
+//   here as it is;
+// - the remove list (choa 2026-12-03, "PC 에서 빼기"): the access answer's `remove` names company
+//   accounts an administrator took off this PC. Each one here with that provider and provider account
+//   id goes, a sign-in made on this PC included, the way `teamai accounts` removes one; one this PC
+//   marks personal stays, and one being handed over or renewed waits for a later cycle.
 //
 // Both calls are signed like a report (only the path line differs) and their answers count only when
 // the pinned server key signed them for this very request (loginResponseSigningText).
@@ -32,7 +36,7 @@ import { legacyKey } from './rekey.js';
 import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
 import { CLOUD_PROVIDERS, cloudAccountId, loginResponseSigningText, requestSigningTextAt, responseSignatureVerifies, serverKeyFromSpki, sha256Hex, signWithDeviceKey, UUID, type CloudProvider } from './cloud-protocol.js';
 import { withFileLock } from './process-identity.js';
-import { accountKey, endHanding, finishUpload, forgetManagedAccount, loadConfig, loadCredentials, markUploading, tokenGeneration, withConfigLock } from './storage.js';
+import { accountKey, endHanding, finishUpload, forgetManagedAccount, handingNow, loadConfig, loadCredentials, markUploading, tokenGeneration, withConfigLock } from './storage.js';
 import type { OAuthCredential, StoredAccount, TeamAIConfig } from './types.js';
 
 export const LOGIN_PATHS = {
@@ -111,24 +115,27 @@ export function parseLogins(answer: Record<string, unknown> | null): { logins: S
   return { logins, drop };
 }
 
-// One entry of the access answer's `offer`: a company account the server wants a login for.
+// One entry of the access answer's `offer` (a company account the server wants a login for) or `remove`
+// (one an administrator took off this PC): { accountId, provider, providerAccountId }.
 export interface Offer { serverId: string; provider: CloudProvider; cloudId: string }
 
-// The access answer's `offer`. Missing (a server older than the offer) is an empty list. One entry that
-// is not well formed, or more than any PC holds, and the whole offer is ignored: nothing is sent on an
-// answer the PC cannot read. The login list is read on its own and is not affected.
-export function parseOffer(answer: Record<string, unknown> | null): Offer[] | null {
-  if (!answer || answer.offer === undefined) return [];
-  if (!Array.isArray(answer.offer) || answer.offer.length > MAX_LOGINS) return null;
-  const offers: Offer[] = [];
-  for (const item of answer.offer) {
+// The access answer's `offer` or `remove`. Missing (a server older than the field) is an empty list. One
+// entry that is not well formed, or more than any PC holds, and the whole field is ignored: nothing is
+// sent or deleted on an answer the PC cannot read. The login list is read on its own and is not affected.
+function parseAccountList(list: unknown): Offer[] | null {
+  if (list === undefined) return [];
+  if (!Array.isArray(list) || list.length > MAX_LOGINS) return null;
+  const entries: Offer[] = [];
+  for (const item of list) {
     const v = item as Record<string, unknown> | null;
     if (!v || typeof v !== 'object' || typeof v.accountId !== 'string' || !UUID.test(v.accountId) || !CLOUD_PROVIDERS.includes(v.provider as CloudProvider)) return null;
     if (typeof v.providerAccountId !== 'string' || !UUID.test(v.providerAccountId)) return null;
-    offers.push({ serverId: v.accountId.toLowerCase(), provider: v.provider as CloudProvider, cloudId: v.providerAccountId.toLowerCase() });
+    entries.push({ serverId: v.accountId.toLowerCase(), provider: v.provider as CloudProvider, cloudId: v.providerAccountId.toLowerCase() });
   }
-  return offers;
+  return entries;
 }
+export const parseOffer = (answer: Record<string, unknown> | null): Offer[] | null => parseAccountList(answer?.offer);
+export const parseRemove = (answer: Record<string, unknown> | null): Offer[] | null => parseAccountList(answer?.remove);
 
 const matches = (account: StoredAccount, login: ServerLogin): boolean =>
   account.provider === login.provider && (account.managed?.serverId === login.serverId || cloudIdOf(account) === login.cloudId);
@@ -186,7 +193,10 @@ export async function relayRoutes(config: TeamAIConfig, provider: CloudProvider,
     && (cloudAccountId(provider, a.id) === cloudId || a.id === `cloud:${cloudId}`));
 }
 
-export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number; handOver?: HandOverCount }
+export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number; handOver?: HandOverCount; removal?: RemovalCount }
+// What the `remove` of one access answer came to: accounts that left this PC, ones kept because they are
+// marked personal here, and ones asked again next cycle (a hand-over or a renewal under way).
+export interface RemovalCount { removed: number; personalKept: number; waiting: number }
 // What the offer of one access answer came to: accounts offered that this PC holds itself, how many
 // went over, and the last refusal or failure in a short form (status and reason, never a token).
 export interface HandOverCount { offered: number; handed: number; notHanded: number; last?: string }
@@ -214,8 +224,13 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
 
   const outcome: LoginsOutcome = { outcome: 'received', received: 0, dropped: 0, failed: 0 };
   const finish = async (result: LoginsOutcome): Promise<LoginsOutcome> => {
+    // Removals add up with the time of the last; the personal ones kept are this answer's count (the
+    // server keeps naming them until it is told otherwise). An answer not read leaves both as they were.
+    const before = store.logins?.removed; const r = result.removal;
+    const removed = r && (before || r.removed || r.personalKept) ? { total: (before?.total ?? 0) + r.removed, ...(r.removed ? { at: new Date(now).toISOString() } : before?.at ? { at: before.at } : {}), personalKept: r.personalKept } : before;
     store.logins = { at: new Date(now).toISOString(), outcome: result.outcome, ...(result.status !== undefined ? { status: result.status } : {}), held: (await loadConfig()).accounts.filter((a) => a.managed && !a.managed.uploading).length,
-      ...(result.handOver?.offered ? { handOver: { at: new Date(now).toISOString(), ...result.handOver } } : store.logins?.handOver ? { handOver: store.logins.handOver } : {}) };
+      ...(result.handOver?.offered ? { handOver: { at: new Date(now).toISOString(), ...result.handOver } } : store.logins?.handOver ? { handOver: store.logins.handOver } : {}),
+      ...(removed ? { removed } : {}) };
     await cloudInternals.saveCloud(store); return result;
   };
   const reply = await signedPost(store, LOGIN_PATHS.access(store.collectorId), stale.length ? { stale } : {}, options.signal);
@@ -226,9 +241,15 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   const list = parseLogins(reply.answer);
   if (!list) return finish({ ...outcome, outcome: 'malformed', status: 200 });
 
+  // `remove` (choa 2026-12-03): accounts an administrator took off this PC. A login it names is not
+  // taken, and the account goes below whoever put it here. Not readable: nothing is removed.
+  const removal = parseRemove(reply.answer);
+  if (!removal) options.log?.('TeamAI Cloud: 서버가 보낸 빼기 목록(remove)을 읽지 못해 이번에는 아무 계정도 빼지 않았습니다.');
+  const named = (entry: { provider: string; cloudId: string }): boolean => (removal ?? []).some((r) => r.provider === entry.provider && r.cloudId === entry.cloudId);
+  const removalCount: RemovalCount = { removed: 0, personalKept: 0, waiting: 0 };
   const staleIds = new Set(stale.map((s) => s.accountId));
   for (const login of list.logins) {
-    if (list.drop.has(login.serverId)) continue;
+    if (list.drop.has(login.serverId) || named(login)) continue;
     // An account still marked as being uploaded is one whose upload result was not known (the upload
     // itself holds the cloud lock): listed, the server has it, and it turns server-managed here.
     const local = config.accounts.find((a) => matches(a, login));
@@ -238,9 +259,15 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   }
   // The list is the whole truth: a server-managed account it does not name, or names in `drop`, goes.
   for (const account of held) {
+    // One `remove` names goes below, with its guards (a server-managed account can be marked personal).
+    if (named({ provider: account.provider, cloudId: cloudIdOf(account) })) continue;
     if (list.logins.some((login) => !list.drop.has(login.serverId) && matches(account, login))) continue;
     if (await dropManaged(config, account, options.signal)) outcome.dropped++; else outcome.failed++;
   }
+  // What `remove` names, whoever put it here: a sign-in on this PC, a server-managed account, or one
+  // held by a hand-over.
+  if (removal?.length) await removeNamed(config, removal, removalCount, options);
+  if (removal) outcome.removal = removalCount;
   if (options.offers === false) return finish({ ...outcome, status: 200 });
   // The offer, after the list: an account handed over now is not in this answer, and is not dropped.
   const offers = parseOffer(reply.answer);
@@ -254,6 +281,27 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
     if (store.logins) { store.logins.handOver = { at: new Date(now).toISOString(), ...handOver }; await cloudInternals.saveCloud(store); }
   }
   return result;
+}
+
+// Remove each account `remove` names that is still here: same provider and provider account id,
+// whoever put it here. The relay removes it the way `teamai accounts` does, under the config lock, and
+// its pools let it go. One marked personal here stays; one being handed over, or whose token the relay
+// is renewing, is asked again next cycle (the server names it until a report no longer lists it).
+async function removeNamed(config: TeamAIConfig, removal: Offer[], count: RemovalCount, options: PollOptions): Promise<void> {
+  const accounts = (await loadConfig()).accounts;
+  for (const entry of removal) {
+    for (const local of accounts.filter((a) => a.provider === entry.provider && cloudIdOf(a) === entry.cloudId)) {
+      const name = maskLabel(local.label, 'partial', 0);
+      if (local.ownership === 'personal') { count.personalKept++; continue; }
+      if (handingNow(local)) { count.waiting++; continue; }
+      const answer = await cloudInternals.relayPost(config, '/managed', { action: 'remove', credentialId: local.credentialId }, options.signal);
+      const said = cloudInternals.answered(answer) ? answer : null;
+      if (said?.status === 200) {
+        if (said.json?.removed === true) { count.removed++; options.log?.(`TeamAI Cloud: 관리자가 뺀 ${entry.provider} ${name} 계정을 이 PC 에서 지웠습니다.`); }
+      } else if (said?.status === 409 && said.json?.error === 'personal') count.personalKept++;
+      else count.waiting++;
+    }
+  }
 }
 
 // Hand over each offered account this PC is signed in to itself: same provider, the provider account

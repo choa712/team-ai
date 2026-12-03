@@ -213,6 +213,21 @@ export async function removeAccount(credentialId: string): Promise<boolean> {
   });
 }
 
+// TeamAI Cloud's `remove` (choa 2026-12-03, "PC 에서 빼기"): the same removal as by hand, under the same
+// lock, of an account an administrator took off this PC, whether the server or a sign-in here put it
+// here. An account marked personal on this PC stays, and one being handed over waits for a later cycle.
+export async function removeAccountForCloud(credentialId: string): Promise<'removed' | 'personal' | 'busy' | 'missing'> {
+  return withConfigLock(async () => {
+    const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+    if (!account) return 'missing';
+    if (account.ownership === 'personal') return 'personal';
+    if (handingNow(account)) return 'busy';
+    const credentials = await loadCredentials();
+    config.accounts = config.accounts.filter((a) => a.credentialId !== credentialId); delete credentials[credentialId];
+    await Promise.all([saveConfig(config), saveCredentials(credentials)]); return 'removed';
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Server-managed company accounts (bs-teamai-cloud security design 4.18.8)
 
