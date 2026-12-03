@@ -965,3 +965,28 @@ test('the report loop reports for a new enrollment at once, not on the released 
     } finally { stop.abort(); await looping; }
   } finally { await done(w); }
 });
+
+test('a waiting key that does not read as an enrollment is not put in place, and an unreadable file in place does not stop the put-back', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const linked = JSON.parse(await readFile(paths().cloud, 'utf8')) as CloudStore;
+    const folder = dirname(paths().cloud);
+    // A waiting file with the right key, server and line but no version: a new key instead.
+    const versionless: Partial<CloudStore> = { ...linked, publicKey: 'w'.repeat(43), announce: { value: VALUE, serverKey: linked.serverFingerprint!, firstAt: new Date().toISOString() } };
+    delete versionless.version; delete versionless.collectorId;
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), JSON.stringify(versionless), { mode: 0o600 });
+    await writeFile(paths().cloud, JSON.stringify({ ...linked, gone: new Date().toISOString() }), { mode: 0o600 });
+    const moved = await setAsideReleased(linked);
+    assert.ok(moved);
+    assert.equal(moved.waitingKey, undefined);
+    assert.equal(await loadCloud(), null);
+    // Something unreadable lands in place meanwhile: the put-back moves it beside and brings the enrollment back.
+    await writeFile(paths().cloud, '{ not json', { mode: 0o600 });
+    assert.equal(await restoreReleased(), true);
+    assert.equal((await loadCloud())!.publicKey, linked.publicKey);
+    const files = await readdir(folder);
+    assert.equal(files.filter((f) => f.startsWith('teamai-cloud.unreadable-')).length, 1);
+    assert.equal(files.includes('teamai-cloud.healing.json'), false);
+  } finally { await done(w); }
+});

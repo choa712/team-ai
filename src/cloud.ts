@@ -1153,7 +1153,8 @@ export async function setAsideReleased(asked: CloudStore): Promise<{ aside: stri
       if (!same || !store?.gone || await readHealing()) return null;
       let waiting: CloudStore | null = null;
       try { waiting = JSON.parse(await readFile(besideCloud('waiting'), 'utf8')) as CloudStore; } catch { /* none, or unreadable: a new key instead */ }
-      const reuse = waiting !== null && typeof waiting.publicKey === 'string' && typeof waiting.privateKey === 'string' && !waiting.collectorId && waiting.origin === asked.origin && waiting.announce?.serverKey === asked.serverFingerprint;
+      // Checked as loadCloud reads a store (and more), so the file put in place is one setup can read.
+      const reuse = waiting !== null && waiting.version === 1 && typeof waiting.publicKey === 'string' && typeof waiting.privateKey === 'string' && !waiting.collectorId && waiting.origin === asked.origin && waiting.announce?.serverKey === asked.serverFingerprint;
       const aside = besideCloud(`released-${new Date().toISOString().replace(/[:.]/g, '-')}`);
       const journal: Healing = { pid: process.pid, startedAt: new Date().toISOString(), aside };
       await atomicWrite(besideCloud('healing'), reuse ? { ...journal, key: waiting!.publicKey } : journal);
@@ -1197,11 +1198,15 @@ async function endHealing(): Promise<void> {
 async function putBack(owner?: number): Promise<boolean> {
   const journal = await readHealing();
   if (!journal || (owner !== undefined && journal.pid !== owner)) return false;
-  const current = await loadCloud();
-  const own = current === null || (!current.collectorId && journal.key !== undefined && current.publicKey === journal.key);
+  // A file in place that does not read as an enrollment, while the set-aside is open, is moved beside (never
+  // deleted) so the enrollment can come back.
+  let current: CloudStore | null = null; let unreadable = false;
+  try { current = await loadCloud(); } catch { unreadable = true; }
+  const own = unreadable || current === null || (!current.collectorId && journal.key !== undefined && current.publicKey === journal.key);
   let restored = false;
   if (own && await access(journal.aside).then(() => true, () => false)) {
-    if (current) await rename(paths().cloud, besideCloud('waiting'));
+    if (unreadable) await rename(paths().cloud, besideCloud(`unreadable-${new Date().toISOString().replace(/[:.]/g, '-')}`));
+    else if (current) await rename(paths().cloud, besideCloud('waiting'));
     await rename(journal.aside, paths().cloud);
     restored = true;
   }
