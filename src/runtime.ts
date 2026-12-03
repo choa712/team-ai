@@ -6,7 +6,7 @@ import { AccountPool } from './account-pool.js';
 import { createProxy, secureEqual } from './proxy.js';
 import { createServer } from 'node:http';
 import { providers } from './providers.js';
-import { appendLog, defaultConfig, dropManagedAccount, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, removeAccountForCloud, saveCredentialsIfUnchanged, saveState, stillHandingOver } from './storage.js';
+import { appendLog, defaultConfig, dropManagedAccount, duplicateOfKept, finishUpload, loadConfig, loadCredentials, loadState, paths, providerPort, pruneManagedLeftovers, putManagedAccount, readCredentialsText, removeAccountForCloud, saveCredentialsIfUnchanged, saveState, stillHandingOver } from './storage.js';
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
@@ -496,7 +496,9 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // serverId, cloudId } from `teamai cloud upload` once the server took the login, or { action: 'remove',
 // credentialId } for an account the access answer's `remove` names, or { action: 'remove-copy',
 // credentialId } for an old Codex record of an account the server manages, or { action: 'rekey',
-// credentialId } for an organization-keyed Codex record to move (both rekey.ts). The values are checked
+// credentialId } for an organization-keyed Codex record to move (both rekey.ts), or { action:
+// 'remove-duplicate', credentialId, keep, serverId } for a second server-managed record of one server
+// account (managed-logins.ts). The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
 // server answer, but a shape is cheap to check. `land` updates the pools' memory before the files;
 // `renewing` says whether a pool is renewing an account's token now; `leave` stops the pools renewing an
@@ -547,6 +549,19 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
     const done = await removeAccountForCloud(value.credentialId, sameAsManagedNow);
     if (done === 'personal' || done === 'busy' || done === 'changed') return { status: 409, body: { error: done }, note: '' };
     return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An old Codex record of an account TeamAI Cloud manages was removed from this PC' : '' };
+  }
+  // managed-logins.ts: one server account held under two or more server-managed records (the server
+  // merged two of its account rows into one). A copy goes the way `remove-copy` takes one off: no renewal
+  // of it starts and one under way is waited out, then, under the config lock with the files as they are
+  // then, it is removed only while it and the record kept beside it (`keep`) are still server-managed
+  // records of the same server account (duplicateOfKept). A relay older than this action answers 400 and
+  // the copy waits.
+  if (value.action === 'remove-duplicate') {
+    if (!text(value.credentialId, 300) || !text(value.keep, 300) || value.keep === value.credentialId || !uuid(value.serverId)) return bad;
+    await leave(value.credentialId);
+    const done = await removeAccountForCloud(value.credentialId, duplicateOfKept(value.keep, value.serverId));
+    if (done === 'personal' || done === 'busy' || done === 'changed') return { status: 409, body: { error: done }, note: '' };
+    return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'A second record of one TeamAI Cloud account was removed from this PC' : '' };
   }
   // rekey.ts: a Codex record keyed by an organization id moves to the ChatGPT account its token names,
   // key and credential ids together. Made here because this relay writes credentials.json from memory:

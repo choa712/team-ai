@@ -276,6 +276,25 @@ config lock; its tokens leave the disk. An account marked personal here is never
 removed (the relay refuses it too), and one being handed over or renewed waits
 for a later ask. A `remove` with one malformed entry is ignored whole; the list
 and `drop` in the same answer still apply. Keep these three guards.
+Two or more server-managed records with the same `managed.serverId` are one
+server account held twice (the server merged two of its account rows, so two
+provider account ids name one server account; seen 2026-12-03), and the pool
+lists it twice. Before the access answer's list lands, the collector keeps one
+per server account the answer lands (not dropped, not removed): the record
+whose `managed.cloudId` is the `providerAccountId` the answer delivers for it,
+else the one keyed in the current form (no `org-…` account part), else the
+higher managed version, else the newest (`createdAt`). Only the running relay
+removes the others (`POST /managed` `{action: 'remove-duplicate', credentialId,
+keep, serverId}`), the way `remove-copy` does: it stops renewing the record and
+waits out a renewal under way, then removes it only while, under the config
+lock, both it and the kept record are still server-managed records of that
+provider and server id, neither being uploaded. With no relay answering, or one
+older than that action, nothing changes and the copies wait. A record being
+uploaded or handed over is never kept or removed, a record signed in here (no
+server id) is not looked at, and one marked personal stays. A second pass
+changes nothing. `teamai cloud status` counts the copies removed
+(`duplicate company logins removed: N (last ...)`). Never remove a copy by
+editing `config.json`.
 
 `<account>` is the account's label (usually the email) or its id, exactly as
 `teamai accounts` prints it.
@@ -344,7 +363,7 @@ before speculating; a port conflict is the common cause.
 | `src/codex-app.ts` | Reversible Codex App config binding |
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
-| `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask, its list, its `offer` and its `remove`, `logins/upload` (`teamai cloud upload`, and the offered accounts with `auto`) |
+| `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask, its list, its `offer` and its `remove`, one server account held under two records cut to one, `logins/upload` (`teamai cloud upload`, and the offered accounts with `auto`) |
 | `src/rekey.ts` | Accounts keyed in the old form (account id alone, or a Codex organization id `org-…` in place of the ChatGPT account) moved to the current key once their identity is known; checked before each report |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
