@@ -576,10 +576,11 @@ takes block and unblock commands down, and hands each PC the access tokens of
 the company accounts the server renews for it (see "Company accounts" below).
 **The report never carries a token, refresh token or API key**: the collector
 reads the relay only through its control port (`GET /usage`, `GET /events`,
-`POST /sync`, and `POST /managed` to hand a company access token over) and
-never opens `credentials.json`, and the report format has no field a token
-could go in. The one refresh token that ever leaves a PC is the one an
-administrator hands over with `teamai cloud upload`.
+`POST /sync`, and `POST /managed` to hand a company access token over), and
+the report format has no field a token could go in. A refresh token leaves a
+PC only when it is handed over to the server: a company account the server
+offers (see "Handing an account over" below), or one an administrator hands
+over with `teamai cloud upload`. Nothing else is read from `credentials.json`.
 
 ```bash
 teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
@@ -616,6 +617,22 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   off while a request is under way finishes that request and takes no new one. `teamai accounts`, `teamai usage` and the dashboard mark
   these accounts `server-managed`, `teamai doctor` counts them and names one
   that has no usable token, and `teamai cloud status` shows the last ask.
+- **Handing an account over by itself (the offer).** The signed access answer
+  may carry `offer`: company accounts the server holds no working login for
+  (`[{accountId, provider, providerAccountId}]`; a server without the field
+  offers nothing). For each one this PC is signed in to itself (the same
+  provider and provider account id, not marked personal here with `teamai
+  ownership`, and not server-managed already), the PC hands it over in the
+  same signed request as an upload, with `"auto": true` and the server's
+  `accountId` instead of a code, and the same rules for the outcome below. A
+  refusal leaves the account renewing here; it is tried again at a later ask
+  only while it is still offered. An offer with an entry that is not well
+  formed is ignored whole (the list in the same answer still applies), and
+  nothing that is not offered is ever sent. After a hand-over the list is
+  asked for again at once, and it decides whether this PC keeps the account.
+  `teamai cloud status` shows how many of the last offer went over and the
+  last refusal (`handed over 1 of 2 offered at ..., last not handed: 409
+  already_used`).
 - **Handing an account over (`teamai cloud upload <account>`).** An
   administrator gets a one-time code (`tlu_...`, 10 minutes, one use) from the
   dashboard for an account and this PC, then runs the command on the PC that
@@ -749,7 +766,10 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
 - **Commands.** Only `account.disable` and `account.enable` (they flip `enabled`
   exactly as `teamai disable/enable` do, then make the running relay take it),
   `login.drop` (it deletes a server-managed account and its token at once and
-  leaves any other account as it is)
+  leaves any other account as it is), `logins.sync` (the dashboard's "기기 반영":
+  the list and offer are asked for right after the commands, whatever the five
+  minutes say; it is answered `done` when a signed list came back and was
+  applied, `failed` otherwise)
   and the server's cleanup after an administrator unlinks the device. Each must
   carry a valid server signature for this device, be unexpired and newer than
   the last one run for that account; anything else is refused and reported with

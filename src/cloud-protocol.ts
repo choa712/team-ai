@@ -69,6 +69,9 @@ export function loginResponseSigningText(origin: string, collectorId: string, pa
 export function commandSigningTextV2(origin: string, collectorId: string, id: string, cmdSeq: number, kind: string, provider: string, accountId: string, expiresAt: string): string { return ['teamai-cloud-command-v2', origin, collectorId, id, String(cmdSeq), kind, provider, accountId, expiresAt].join('\n'); }
 // The cleanup command has no account, number or provider: the version 1 lines with "" and "0" (5.2).
 export function unlinkCommandSigningText(origin: string, collectorId: string, id: string, expiresAt: string): string { return ['teamai-cloud-command-v1', origin, collectorId, id, '0', 'collector.unlink', '', expiresAt].join('\n'); }
+// "기기 반영" (logins.sync): ask logins/access now. Like the cleanup command it names no account,
+// number or provider, so it is signed with the same version 1 lines, its own kind on the kind line.
+export function syncCommandSigningText(origin: string, collectorId: string, id: string, expiresAt: string): string { return ['teamai-cloud-command-v1', origin, collectorId, id, '0', 'logins.sync', '', expiresAt].join('\n'); }
 
 export function hmac(key: Buffer, text: string): Buffer { return createHmac('sha256', key).update(text, 'utf8').digest(); }
 export function sameBytes(a: Buffer, b: Buffer): boolean { return a.length === b.length && timingSafeEqual(a, b); }
@@ -404,7 +407,8 @@ const EXPIRES = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
 
 export type ParsedCommand =
   | { kind: 'account.disable' | 'account.enable' | 'login.drop'; id: string; cmdSeq: number; provider: CloudProvider; accountId: string; expiresAt: string }
-  | { kind: 'collector.unlink'; id: string; expiresAt: string };
+  | { kind: 'collector.unlink'; id: string; expiresAt: string }
+  | { kind: 'logins.sync'; id: string; expiresAt: string };
 
 export interface CommandContext { origin: string; collectorId: string; serverKey: KeyObject; serverFingerprint: string; now: number }
 
@@ -425,6 +429,11 @@ export function checkCommand(raw: unknown, context: CommandContext): { command: 
     if (!exactKeys(value, UNLINK_FIELDS) || typeof value.expiresAt !== 'string' || !EXPIRES.test(value.expiresAt)) return { id, reason: 'invalid' };
     if (value.kid !== context.serverFingerprint || !es256Verifies(context.serverKey, unlinkCommandSigningText(context.origin, context.collectorId, id, value.expiresAt), value.sig)) return { id, reason: 'bad_signature' };
     return { command: { kind: 'collector.unlink', id, expiresAt: value.expiresAt }, expired: !(Date.parse(value.expiresAt) > context.now) };
+  }
+  if (value.kind === 'logins.sync') {
+    if (!exactKeys(value, UNLINK_FIELDS) || typeof value.expiresAt !== 'string' || !EXPIRES.test(value.expiresAt)) return { id, reason: 'invalid' };
+    if (value.kid !== context.serverFingerprint || !es256Verifies(context.serverKey, syncCommandSigningText(context.origin, context.collectorId, id, value.expiresAt), value.sig)) return { id, reason: 'bad_signature' };
+    return { command: { kind: 'logins.sync', id, expiresAt: value.expiresAt }, expired: !(Date.parse(value.expiresAt) > context.now) };
   }
   // login.drop (4.18.6): forget a server-managed account's access token. It carries no token, only the
   // account, and is signed and numbered like the account commands.
