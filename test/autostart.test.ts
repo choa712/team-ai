@@ -259,7 +259,16 @@ test('on: a switched-on task an elevated window registered, which a normal windo
     ['supervise --keep-relay in one quoted argument', xml.replace(' supervise --keep-relay', ' &quot;supervise --keep-relay&quot;')],
     ['no sign-in trigger', xml.replace(/<LogonTrigger>[\s\S]*?<\/LogonTrigger>/, '')],
     ['another user\'s sign-in', xml.replace(/(<LogonTrigger>[\s\S]*?<UserId>)[^<]*(<\/UserId>)/, '$1S-1-5-21-9-9-9-1002$2')],
+    ['a time limit', xml.replace('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>', '<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>')],
+    ['the time limit left to the 72-hour default', xml.replace(/\s*<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/, '')],
+    ['stops on battery', xml.replace('<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>', '<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>')],
+    ['no restart on failure', xml.replace(/<RestartOnFailure>[\s\S]*?<\/RestartOnFailure>/, '')],
+    ['a stored password', xml.replace('<LogonType>InteractiveToken</LogonType>', '<LogonType>Password</LogonType>')],
   ];
+  // Printed without a setting that equals the scheduler's default (AllowHardTerminate, Enabled, ...): still the same task.
+  s = elevated(); s.tasks.set(TASK, xml.replace(/\s*<AllowHardTerminate>true<\/AllowHardTerminate>/, '').replace(/\s*<Hidden>false<\/Hidden>/, ''));
+  assert.notEqual(s.tasks.get(TASK), xml);
+  assert.deepEqual(await autostartOn({ ...windows(s), start: false }), { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] });
   for (const [what, other] of others) {
     assert.notEqual(other, xml, what);
     s = elevated(); s.tasks.set(TASK, other);

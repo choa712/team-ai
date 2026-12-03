@@ -141,7 +141,8 @@ export async function loadCloud(): Promise<CloudStore | null> {
 async function saveCloud(store: CloudStore): Promise<void> { await atomicWrite(paths().cloud, store); }
 // An enrollment removed on purpose (unlink, a signed cleanup) also ends a set-aside in progress: the enrollment set
 // aside then stays where it is, and nothing puts it back over the person's or the server's decision.
-async function removeCloud(): Promise<void> { await rm(paths().cloud, { force: true }); await rm(besideCloud('healing'), { force: true }); }
+// The journal goes first: a process killed in between leaves an enrollment in place and no set-aside to undo, never the reverse.
+async function removeCloud(): Promise<void> { await rm(besideCloud('healing'), { force: true }); await rm(paths().cloud, { force: true }); }
 
 function newStore(origin: string, registration?: string): CloudStore {
   const key = newDeviceKey();

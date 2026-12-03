@@ -211,13 +211,33 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
 // A value from the task's XML or from a command line, compared with quotes, entities, spacing and case aside.
 const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 
+// What Task Scheduler takes for a setting a definition leaves out (schtasks may print a stored task without them).
+const SCHEDULER_DEFAULTS: Record<string, string> = {
+  multipleinstancespolicy: 'ignorenew', disallowstartifonbatteries: 'true', stopifgoingonbatteries: 'true', allowhardterminate: 'true',
+  startwhenavailable: 'false', runonlyifnetworkavailable: 'false', stoponidleend: 'true', restartonidle: 'false', allowstartondemand: 'true',
+  enabled: 'true', hidden: 'false', runonlyifidle: 'false', waketorun: 'false', executiontimelimit: 'pt72h', priority: '7',
+};
+// The values in one block of a task's XML (Settings, Principals), by element name, as compared: trimmed, any case.
+function blockValues(xml: string, block: string): Map<string, string> {
+  const values = new Map<string, string>();
+  const inner = new RegExp(`<${block}>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
+  for (const [, name, value] of inner.matchAll(/<(\w+)(?:\s[^>]*)?>([^<]*)<\/\1>/g)) values.set(name!.toLowerCase(), value!.trim().toLowerCase());
+  return values;
+}
+
 // Whether this user's task, as schtasks prints it, is switched on and is the one `on` would write: one action that
 // runs this conhost.exe with these arguments (this node.exe, this checkout, `supervise --keep-relay`, this data
-// folder), at limited rights. A task that runs anything else (plain `supervise` would take over a relay and cut
-// its sessions) is not used.
+// folder), at this user's sign-in, as this user at limited rights, and with every setting `on` writes (no time
+// limit, runs on battery, one copy, restart on failure: what keeps supervise and its relay alive). A task that
+// differs in any of these (plain `supervise` would take over a relay and cut its sessions; a time limit would stop
+// it) is not used.
 function sameTask(text: string, target: TaskTarget): boolean {
   if (/<Enabled>\s*false\s*<\/Enabled>/i.test(text) || (text.match(/<Exec>/gi) ?? []).length !== 1) return false;
-  if (!/<RunLevel>\s*LeastPrivilege\s*<\/RunLevel>/i.test(text)) return false;
+  const written = taskXml(target);
+  const settings = blockValues(text, 'Settings');
+  for (const [name, value] of blockValues(written, 'Settings')) if ((settings.get(name) ?? SCHEDULER_DEFAULTS[name]) !== value) return false;
+  const principal = blockValues(text, 'Principals');
+  for (const [name, value] of blockValues(written, 'Principals')) if (principal.get(name) !== value) return false;
   // It must start at this user's sign-in: a task with the same action but no such trigger would never run.
   const trigger = /<LogonTrigger>([\s\S]*?)<\/LogonTrigger>/i.exec(text)?.[1];
   const user = trigger ? /<UserId>\s*([^<]*?)\s*<\/UserId>/i.exec(trigger)?.[1] : undefined;
