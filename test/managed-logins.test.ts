@@ -3,7 +3,7 @@
 // made up per test.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync as rawRead, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,8 @@ import { AccountPool, ManagedTokenUnavailable } from '../src/account-pool.js';
 import { cloudInternals, cloudStatus, linkCloud, loadCloud, reportCloud } from '../src/cloud.js';
 import { cloudAccountId, type CloudProvider } from '../src/cloud-protocol.js';
 import { pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
-import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, paths, pruneManagedLeftovers, saveConfig, saveCredentials } from '../src/storage.js';
+import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, markUploading, paths, pruneManagedLeftovers, saveConfig, saveCredentials, setHandingPollMs, upsertAccount } from '../src/storage.js';
+setHandingPollMs(20);
 import { buildUsageReport } from '../src/usage.js';
 import type { OAuthCredential, Provider, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, type FakeCloud, type FakeRelay } from './cloud-fake.js';
@@ -535,5 +536,247 @@ test('the relay checks what it is handed on POST /managed', async () => {
     }
     assert.equal((await post(good)).status, 200);
     assert.equal((await loadCredentials())['codex:ws-new:user-7']!.refreshToken, null);
+  } finally { await done(w); }
+});
+
+// ---------------------------------------------------------------------------
+// The offer (choa 2026-12-03): company accounts go to the server with no code, and "기기 반영"
+// (logins.sync) asks for the list at once.
+
+const uploads = (w: World) => w.cloud.loginRequests.filter((r) => r.kind === 'upload');
+const offerOf = (serverId: string, provider: CloudProvider, key: string) => ({ accountId: serverId, provider, providerAccountId: cloudAccountId(provider, key) });
+
+test('an offered company account this PC is signed in to goes over by itself, with no code, and comes back server-managed', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    const served = login('claude', ALICE.id, { serverId, version: 1 });
+    // The upload is taken; after it the server lists the account (and offers it no more).
+    w.cloud.loginAnswers.push(
+      () => undefined,
+      (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [served]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; },
+    );
+    assert.equal((await reportCloud()).outcome, 'sent');
+    const sent = uploads(w);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0]!.body, { auto: true, accountId: serverId, refreshToken: w.held[ALICE.credentialId]!.refreshToken }, 'no code, the server\'s account id, the refresh token once');
+    // Asked again right after the hand-over: the access token arrives in the same report.
+    assert.equal(accessAsks(w).length, 2);
+    const stored = (await account(ALICE.credentialId))!;
+    assert.deepEqual([stored.managed?.serverId, stored.managed?.version, stored.managed?.uploading], [serverId, 1, undefined]);
+    assert.deepEqual([(await loadCredentials())[ALICE.credentialId]!.refreshToken, (await loadCredentials())[ALICE.credentialId]!.accessToken], [null, served.accessToken]);
+    assert.match(await cloudStatus(), /handed over {4}1 of 1 offered/);
+    // Nothing is offered any more: the next cycle sends nothing.
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(uploads(w).length, 1);
+    // No refresh token on disk anywhere but where it was handed from, which is now empty.
+    for (const file of await readdir(w.dir)) {
+      const text = await readFile(join(w.dir, file), 'utf8').catch(() => '');
+      assert.equal(text.includes(w.held[ALICE.credentialId]!.refreshToken!), false, file);
+    }
+  } finally { await done(w); }
+});
+
+test('the offer sends nothing that is not offered, not this PC\'s own login of that account, or marked personal here', async () => {
+  const w = await world();
+  try {
+    // Missing field (an older server) and an empty list: nothing goes.
+    await reportCloud();
+    w.cloud.loginOffer = [];
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    // Another Claude account than Alice's, Dave (Claude, personal here) and Carol (Codex, personal here).
+    w.cloud.loginOffer = [offerOf(randomUUID(), 'claude', 'acct-someone:org-5'), offerOf(randomUUID(), 'claude', DAVE.id), offerOf(randomUUID(), 'codex', CAROL.id),
+      // Alice's account id under the other provider: not her login.
+      offerOf(randomUUID(), 'codex', ALICE.id)];
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(accessAsks(w).length, 3);
+    assert.equal(uploads(w).length, 0);
+    for (const one of [ALICE, CAROL, DAVE]) {
+      assert.equal((await account(one.credentialId))!.managed, undefined);
+      assert.deepEqual((await loadCredentials())[one.credentialId], w.held[one.credentialId]);
+    }
+    assert.equal((await loadCloud())!.logins?.handOver, undefined, 'nothing this PC holds was offered');
+    // An offer that is not well formed is ignored whole; the list in the same answer still applies.
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    w.cloud.loginOffer = [offerOf(randomUUID(), 'claude', ALICE.id), { accountId: 'not-a-uuid', provider: 'claude', providerAccountId: randomUUID() }];
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 0);
+    assert.ok(await account('codex:ws-new:user-7'), 'the list is applied');
+    w.cloud.loginOffer = { not: 'a list' };
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 0);
+  } finally { await done(w); }
+});
+
+test('a refused hand-over leaves the account renewing here, and it goes again only while it is still offered', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    const refusals: Array<{ status: number; body: unknown }> = [
+      { status: 409, body: { error: 'not_offered' } }, { status: 409, body: { error: 'already_used' } },
+      { status: 409, body: { error: 'upload_in_progress' } }, { status: 429, body: { error: 'rate_limited' } },
+    ];
+    for (const refusal of refusals) {
+      w.cloud.loginAnswers.push(() => undefined, (request) => (request.kind === 'upload' ? refusal : undefined));
+      if (accessAsks(w).length) await lastAskedAgo(5 * 60_000 + 1_000);
+      assert.equal((await reportCloud()).outcome, 'sent', 'a refusal never fails the report');
+      const stored = (await account(ALICE.credentialId))!;
+      assert.equal(stored.managed, undefined, `${refusal.status} keeps it here`);
+      assert.deepEqual((await loadCredentials())[ALICE.credentialId], w.held[ALICE.credentialId]);
+      const error = (refusal.body as { error: string }).error;
+      // Only a signed reason is shown: a 429 is not signed, so its body is not taken at its word.
+      assert.deepEqual([(await loadCloud())!.logins?.handOver?.notHanded, (await loadCloud())!.logins?.handOver?.last], [1, refusal.status === 429 ? '429' : `${refusal.status} ${error}`]);
+    }
+    assert.equal(uploads(w).length, refusals.length, 'tried once per cycle while offered');
+    assert.match(await cloudStatus(), /handed over {4}0 of 1 offered at \S+, last not handed: 429$/m);
+    // No longer offered: not tried again.
+    w.cloud.loginOffer = [];
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, refusals.length);
+    // An answer whose result is not known holds the account, as the code flow does; offered again, it goes.
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    w.cloud.loginAnswers.push(() => undefined, (request) => (request.kind === 'upload' ? { status: 500, body: {} } : undefined));
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal((await account(ALICE.credentialId))!.managed?.uploading, true, 'held: no renewal here');
+    w.cloud.loginAnswers.push(() => undefined, (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; });
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.deepEqual([(await account(ALICE.credentialId))!.managed?.serverId, (await account(ALICE.credentialId))!.managed?.uploading], [serverId, undefined]);
+  } finally { await done(w); }
+});
+
+test('logins.sync asks for the list at once, whatever the five minutes say, and is answered done', async () => {
+  const w = await world();
+  try {
+    const entry = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 1);
+    // Within the five minutes: a plain report asks nothing.
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 1);
+    // Two syncs in one answer make one ask; the cloud's new list (and offer) are applied right away.
+    const second = login('codex', 'ws-two:user-8');
+    w.cloud.loginList = [entry, second];
+    const [a, b] = [commandId(), commandId()];
+    w.cloud.commands = [w.cloud.signSync(a, inSeconds(300)), w.cloud.signSync(b, inSeconds(300))];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 2);
+    assert.ok(await account('codex:ws-two:user-8'));
+    assert.deepEqual((await loadCloud())!.commands.filter((c) => c.id === a || c.id === b).map((c) => [c.kind, c.result, c.reason]), [['logins.sync', 'done', null], ['logins.sync', 'done', null]]);
+    // The results go out with the next report; sent again before they were acknowledged, nothing runs twice.
+    w.cloud.commands = [w.cloud.signSync(a, inSeconds(300))];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 2);
+    assert.ok(w.cloud.reports.some((r) => r.text.includes(a)));
+    // A bad signature, another kind on the signed line, or an expired one: nothing is asked.
+    w.cloud.commands = [{ ...w.cloud.signSync(commandId(), inSeconds(300)), sig: w.cloud.signSync(commandId(), inSeconds(300)).sig },
+      w.cloud.signSync(commandId(), inSeconds(300), { kind: 'collector.unlink' }), w.cloud.signSync(commandId(), inSeconds(-1))];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 2);
+    assert.deepEqual((await loadCloud())!.commands.slice(-3).map((c) => [c.kind, c.result, c.reason]), [['logins.sync', 'rejected', 'bad_signature'], ['logins.sync', 'rejected', 'bad_signature'], ['logins.sync', 'rejected', 'expired']]);
+    // A signed list the relay could not take (POST /managed refused): failed, not done.
+    w.relay.managed = 500;
+    w.cloud.loginList = [entry, second, login('codex', 'ws-three:user-9')];
+    const d = commandId();
+    w.cloud.commands = [w.cloud.signSync(d, inSeconds(300))];
+    await reportCloud();
+    assert.deepEqual((await loadCloud())!.commands.filter((x) => x.id === d).map((x) => [x.result, x.reason]), [['failed', 'local_error']]);
+    delete w.relay.managed;
+    // With no relay running there is nothing to serve the list to: failed, so it can be pressed again.
+    await w.relay.close();
+    const c = commandId();
+    w.cloud.commands = [w.cloud.signSync(c, inSeconds(300))];
+    await reportCloud();
+    assert.deepEqual((await loadCloud())!.commands.filter((x) => x.id === c).map((x) => [x.result, x.reason]), [['failed', 'local_error']]);
+  } finally { await done(w); }
+});
+
+test('an offered account is checked for personal and marked as being handed over in one step', async () => {
+  const w = await world();
+  try {
+    // Dave is personal: not marked, so nothing of his is read.
+    assert.equal(await markUploading(DAVE.credentialId, true, { skipPersonal: true }), null);
+    assert.equal((await account(DAVE.credentialId))!.managed, undefined);
+    // Alice is not: marked, and a mark as personal now meets managed.uploading (the CLI and the dashboard refuse it).
+    assert.equal((await markUploading(ALICE.credentialId, true, { skipPersonal: true }))?.managed?.uploading, true);
+    await markUploading(ALICE.credentialId, false);
+    assert.equal((await account(ALICE.credentialId))!.managed, undefined);
+  } finally { await done(w); }
+});
+
+test('a sign-in or import for a provider with a hand-over under way waits for it to end, so a new login is never sent or lost', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    // Another Claude account signed in while Alice's account is being handed over.
+    const bob: OAuthCredential = { accessToken: `access-${randomBytes(12).toString('hex')}`, refreshToken: `refresh-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 7_200_000, accountId: 'acct-bob', organizationId: 'org-1' };
+    let importing: Promise<StoredAccount> | null = null; let landedDuring: boolean | null = null;
+    w.relay.onSync = async () => {
+      if (importing) return;
+      importing = upsertAccount('claude', 'bob@example.com', bob, { personal: true });
+      await new Promise((r) => setTimeout(r, 120));
+      landedDuring = (await loadConfig()).accounts.some((a) => a.label === 'bob@example.com');
+    };
+    w.cloud.loginAnswers.push(() => undefined, (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; });
+    await reportCloud();
+    w.relay.onSync = undefined;
+    assert.equal(landedDuring, false, 'nothing was written while the hand-over was under way');
+    // The login that went is the one the PC held when the hand-over began.
+    assert.equal(uploads(w)[0]!.body.refreshToken, w.held[ALICE.credentialId]!.refreshToken);
+    // Once it ended, Bob's sign-in lands with its own token and personal mark: nothing of it was lost.
+    const landed = await importing!;
+    assert.equal(landed.ownership, 'personal');
+    assert.equal((await loadCredentials())[landed.credentialId]!.refreshToken, bob.refreshToken);
+  } finally { await done(w); }
+});
+
+test('a hand-over finishes only on the login that went: one replaced meanwhile keeps its token and its personal mark', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    // A delete is refused while it is under way.
+    w.relay.onSync = async () => { if (!w.relay.onSync) return; w.relay.onSync = undefined; const { removeAccount } = await import('../src/storage.js'); assert.equal(await removeAccount(ALICE.credentialId), false); };
+    const fresh = `refresh-${randomBytes(12).toString('hex')}`;
+    // After the token went and before the finish, the account is replaced by a new personal login
+    // (a path that wrote the files directly, as a delete and add again would).
+    w.cloud.loginAnswers.push(() => undefined, (request) => {
+      if (request.kind !== 'upload') return undefined;
+      const config = JSON.parse(rawRead(join(w.dir, 'config.json'), 'utf8')) as TeamAIConfig;
+      const credentials = JSON.parse(rawRead(join(w.dir, 'credentials.json'), 'utf8')) as Record<string, OAuthCredential>;
+      const alice = config.accounts.find((a) => a.credentialId === ALICE.credentialId)!;
+      delete alice.managed; alice.ownership = 'personal';
+      credentials[ALICE.credentialId] = { ...credentials[ALICE.credentialId]!, refreshToken: fresh };
+      writeFileSync(join(w.dir, 'config.json'), JSON.stringify(config)); writeFileSync(join(w.dir, 'credentials.json'), JSON.stringify(credentials));
+      w.cloud.loginOffer = [];
+      return { status: 200, body: { accountId: serverId, version: 1 } };
+    });
+    await reportCloud();
+    assert.equal(uploads(w).length, 1);
+    const stored = (await account(ALICE.credentialId))!;
+    assert.deepEqual([stored.ownership, stored.managed], ['personal', undefined]);
+    assert.equal((await loadCredentials())[ALICE.credentialId]!.refreshToken, fresh, 'the new login is not spent');
+  } finally { await done(w); }
+});
+
+test('an offer goes only with the account it names: a row taken over by another login before the mark sends nothing', async () => {
+  const w = await world();
+  try {
+    w.cloud.loginOffer = [offerOf(randomUUID(), 'claude', ALICE.id)];
+    // While the relay is asked to stop renewing (after the choice), Alice's row now holds another organization's login.
+    w.relay.onSync = async () => {
+      if (!w.relay.onSync) return; w.relay.onSync = undefined;
+      const config = JSON.parse(rawRead(join(w.dir, 'config.json'), 'utf8')) as TeamAIConfig;
+      config.accounts.find((a) => a.credentialId === ALICE.credentialId)!.id = 'acct-alice:org-other';
+      writeFileSync(join(w.dir, 'config.json'), JSON.stringify(config));
+    };
+    await reportCloud();
+    assert.equal(uploads(w).length, 0, 'nothing is sent for a row that is no longer the offered account');
+    assert.match(String((await loadCloud())!.logins?.handOver?.last), /local/);
   } finally { await done(w); }
 });

@@ -89,7 +89,7 @@ export interface CloudStore {
   gone?: string;
   // The last ask for the company accounts the server renews for this PC (logins/access), and how many
   // server-managed accounts it left here.
-  logins?: { at: string; outcome: string; status?: number; held?: number };
+  logins?: { at: string; outcome: string; status?: number; held?: number; handOver?: { at: string; offered: number; handed: number; notHanded: number; last?: string } };
   dropped?: number;
   // Waiting for an administrator to approve this PC (`teamai setup`, 4.10).
   // Deleted, with the announce value, the moment a signed approval is taken.
@@ -821,10 +821,10 @@ async function advanceRunning(store: CloudStore, signal?: AbortSignal): Promise<
   for (const entry of [...(store.running ?? [])]) await advance(store, entry, signal);
 }
 
-interface CommandsOutcome { executed: number; unlinkId: string | null }
+interface CommandsOutcome { executed: number; unlinkId: string | null; syncIds: string[] }
 
 async function runCommands(store: CloudStore, raw: unknown[], now: number, signal?: AbortSignal): Promise<CommandsOutcome> {
-  const outcome: CommandsOutcome = { executed: 0, unlinkId: null };
+  const outcome: CommandsOutcome = { executed: 0, unlinkId: null, syncIds: [] };
   const context = { origin: store.origin, collectorId: store.collectorId!, serverKey: serverKeyFromSpki(store.serverPublicKey)!.key, serverFingerprint: store.serverFingerprint! };
   const record = (entry: Omit<CommandRecord, 'at'>): void => recordCommand(store, entry, now);
   const handle = async (item: unknown): Promise<void> => {
@@ -849,6 +849,13 @@ async function runCommands(store: CloudStore, raw: unknown[], now: number, signa
     if (command.kind === 'collector.unlink') {
       if (checked.expired) { record({ id: command.id, kind: command.kind, result: 'rejected', reason: 'expired' }); return; }
       record({ id: command.id, kind: command.kind, result: 'done', reason: null }); outcome.unlinkId = command.id; return;
+    }
+    // "기기 반영": logins/access is asked right after the commands, whatever its five minutes say. The
+    // result is recorded once that ask has its answer (reportCloud); several in one answer make one ask.
+    if (command.kind === 'logins.sync') {
+      if (checked.expired) { record({ id: command.id, kind: command.kind, result: 'rejected', reason: 'expired' }); return; }
+      if (!outcome.syncIds.includes(command.id)) outcome.syncIds.push(command.id);
+      return;
     }
     const config = await loadConfig();
     const account = findAccount(config, command.provider, command.accountId);
@@ -1000,8 +1007,14 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     summary.executed = commands.executed;
     // The company accounts the server renews for this PC (4.18.8): asked for every 5 minutes, and
     // sooner for a token about to expire or refused upstream. A failure here never fails the report.
+    // A "기기 반영" (logins.sync) asks now. It is done when a list this key signed came back and every
+    // entry of it was applied; otherwise failed, and the administrator can press it again.
     if (!commands.unlinkId) {
-      try { await pollLogins(store, view, { signal: options.signal }); } catch { /* asked again with the next report */ }
+      let polled: Awaited<ReturnType<typeof pollLogins>> = null;
+      try { polled = await pollLogins(store, view, { force: commands.syncIds.length > 0, signal: options.signal }); } catch { /* asked again with the next report */ }
+      for (const id of commands.syncIds) recordCommand(store, { id, kind: 'logins.sync', ...(polled?.outcome === 'received' && polled.failed === 0 ? { result: 'done', reason: null } : { result: 'failed', reason: 'local_error' }) }, Date.now());
+      summary.executed += commands.syncIds.length;
+      if (commands.syncIds.length) await saveCloud(store);
     }
     if (commands.unlinkId) {
       // The result goes out in one more signed report, then the key is deleted whatever comes back, and reporting stops (4.7).
@@ -1043,6 +1056,8 @@ export async function cloudStatus(): Promise<string> {
     `  set aside      ${store.quarantined} event(s)${store.quarantined ? ' (the server would refuse them; kept here, counted in the reports)' : ''}`];
   if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
   if (store.logins) lines.push(`  company logins ${store.logins.held ?? 0} held from the server, last asked ${store.logins.at}  ${store.logins.outcome}${store.logins.status && store.logins.status !== 200 ? ` (HTTP ${store.logins.status})` : ''}`);
+  // The last offer this PC held an account for (choa 2026-12-03): how many went over by itself.
+  if (store.logins?.handOver) { const h = store.logins.handOver; lines.push(`  handed over    ${h.handed} of ${h.offered} offered at ${h.at}${h.notHanded ? `, last not handed: ${h.last ?? 'local'}` : ''}`); }
   if (store.identity?.last) lines.push(`  identity       announced ${store.identity.last.at}  ${store.identity.last.outcome}${store.identity.last.status ? ` (HTTP ${store.identity.last.status})` : ''}`);
   if (store.staleSeqs) lines.push(`  warning        the server took ${store.staleSeqs} report(s) as old. If this keeps happening, the device key may be in use elsewhere.`);
   if (store.gone) lines.push(`  the server says this device is unlinked (since ${store.gone}). Run "teamai cloud unlink" to delete its key here.`);

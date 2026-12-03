@@ -53,10 +53,14 @@ export interface FakeCloud {
   commands: unknown[];
   signCommand(command: { id: string; cmdSeq: number; kind: string; provider: string; accountId: string; expiresAt: string }, options?: { collectorId?: string; version?: 1 | 2; key?: KeyObject }): Record<string, unknown>;
   signUnlink(id: string, expiresAt: string): Record<string, unknown>;
+  // "기기 반영": logins.sync, signed with the version 1 lines like the cleanup command.
+  signSync(id: string, expiresAt: string, options?: { kind?: string }): Record<string, unknown>;
   // The login paths (server feature/261202-server-logins): every signed request that reached them, the
   // list logins/access answers with by default, and answers for the next requests, in order.
   loginRequests: ReceivedLogin[];
   loginList: Array<Record<string, unknown>>; loginDrop: string[];
+  // The access answer's `offer` (choa 2026-12-03); undefined leaves the field out, as an older server.
+  loginOffer?: unknown;
   loginAnswers: Array<(request: ReceivedLogin) => Answer | undefined>;
   close(): Promise<void>;
 }
@@ -168,7 +172,7 @@ export async function fakeCloud(): Promise<FakeCloud> {
       const request: ReceivedLogin = { kind: login[2] as 'upload' | 'access', text: raw.toString('utf8'), body: JSON.parse(raw.toString('utf8')), timestamp: Number(timestamp) };
       fake.loginRequests.push(request);
       const answer = fake.loginAnswers.shift()?.(request)
-        ?? (request.kind === 'access' ? { status: 200, body: { logins: fake.loginList, drop: fake.loginDrop } } : { status: 403, body: { error: 'invalid_code' } });
+        ?? (request.kind === 'access' ? { status: 200, body: { logins: fake.loginList, drop: fake.loginDrop, ...(fake.loginOffer !== undefined ? { offer: fake.loginOffer } : {}) } } : { status: 403, body: { error: 'invalid_code' } });
       const answerText = JSON.stringify(answer.body);
       const headers: Record<string, string> = { 'content-type': 'application/json', ...(answer.headers ?? {}) };
       const mode = answer.signature ?? 'good';
@@ -221,6 +225,9 @@ export async function fakeCloud(): Promise<FakeCloud> {
     },
     signUnlink(id: string, expiresAt: string) {
       return { id, kind: 'collector.unlink', expiresAt, kid: key.fingerprint, sig: es256(key.privateKey, ['teamai-cloud-command-v1', origin, collectorId, id, '0', 'collector.unlink', '', expiresAt].join('\n')) };
+    },
+    signSync(id: string, expiresAt: string, options: { kind?: string } = {}) {
+      return { id, kind: 'logins.sync', expiresAt, kid: key.fingerprint, sig: es256(key.privateKey, ['teamai-cloud-command-v1', origin, collectorId, id, '0', options.kind ?? 'logins.sync', '', expiresAt].join('\n')) };
     },
     approve(publicKey?: string) { fake.setState('approved', publicKey); },
     setState(state: AnnounceState, publicKey?: string) {

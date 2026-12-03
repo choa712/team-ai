@@ -143,7 +143,7 @@ export async function runTui(): Promise<void> {
     if (key === '' || (mode === 'normal' && key === 'q')) { closed = true; resolve(); return; }
     if (key === '\x1b') mode = 'normal';
     else if (mode === 'add') { if (key === 'm') addPrivate = !addPrivate; else if (key === '1' || key === 'c') await add('claude'); else if (key === '2' || key === 'x') await add('codex'); else if (key === '3' || key === 'g') await add('grok'); }
-    else if (mode === 'delete') { if (key === 'y' || key === '\r') { const account = selected(await rows()); if (account) { await removeAccount(account.credentialId); selectedId = null; message = `Deleted ${account.label}`; await restartDaemon(); } mode = 'normal'; } }
+    else if (mode === 'delete') { if (key === 'y' || key === '\r') { const account = selected(await rows()); if (account) { if (await removeAccount(account.credentialId)) { selectedId = null; message = `Deleted ${account.label}`; await restartDaemon(); } else message = `${account.label} is being handed over to TeamAI Cloud; not deleted`; } mode = 'normal'; } }
     else if (mode === 'view') {
       if (key === '\x1b[A' || key === 'k') viewCursor = Math.max(0, viewCursor - 1);
       else if (key === '\x1b[B' || key === 'j') viewCursor = Math.min(DISPLAY_ITEMS.length - 1, viewCursor + 1);
@@ -158,7 +158,7 @@ export async function runTui(): Promise<void> {
       if (key === '\x1b[A' || key === 'k') await move(-1); else if (key === '\x1b[B' || key === 'j') await move(1);
       else if (key === 'e') await mutate((account) => { account.enabled = !account.enabled; });
       // Ownership is what TeamAI Cloud is told, never a routing input: saved, no relay restart.
-      else if (key === 'm') { const account = await mutate((found) => { if (found.ownership === 'personal') delete found.ownership; else found.ownership = 'personal'; }, false); if (account) message = `${account.label} ${account.ownership === 'personal' ? 'marked private' : 'no longer private'}`; }
+      else if (key === 'm') { let handing = false; const account = await mutate((found) => { if (found.ownership === 'personal') delete found.ownership; else if (found.managed?.uploading) handing = true; else found.ownership = 'personal'; }, false); if (account) message = handing ? `${account.label} is being handed over to TeamAI Cloud; not marked private` : `${account.label} ${account.ownership === 'personal' ? 'marked private' : 'no longer private'}`; }
       else if (key === 's') await mutate((account, accounts) => { for (const other of accounts.filter((x) => x.provider === account.provider && x.priority === 0)) other.priority = null; account.priority = 0; });
       else if (key === '1' || key === 'C') await launch('claude'); else if (key === '2' || key === 'X') await launch('codex'); else if (key === '3' || key === 'G') await launch('grok');
       else if (key === 'o') mode = 'order'; else if (key === 'v') mode = 'view'; else if (key === 'd') mode = 'delete'; else if (key === 'a') { mode = 'add'; addPrivate = false; } else if (key === 'R') { await remeasure(); } else if (key === 'p') { await capture('partial'); } else if (key === 'P') { await capture('full'); }

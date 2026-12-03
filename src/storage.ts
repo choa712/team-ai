@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -159,9 +159,25 @@ async function legacyClaudeAccount(config: TeamAIConfig, credentials: Record<str
 
 // `personal` marks the account the user's own for TeamAI Cloud (`--private`);
 // without it a re-login keeps whatever ownership the account already had.
+//
+// A hand-over to TeamAI Cloud under way reads one of this provider's refresh tokens and may send it.
+// Which account a sign-in lands on is known only after the legacy lookups, which may renew a stored
+// token; so while any of this provider's accounts is being handed over (seconds, 5 minutes at most), a
+// sign-in or import waits for it to end before anything is looked up, renewed or written. It waits
+// rather than fails: the credential it carries may be one a finished OAuth sign-in cannot give again.
 export async function upsertAccount(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean } = {}): Promise<StoredAccount> {
-  return withConfigLock(() => upsertLocked(provider, label, credential, options));
+  for (;;) {
+    const done = await withConfigLock(async () => {
+      if ((await loadConfig()).accounts.some((a) => a.provider === provider && handingNow(a))) return null;
+      return upsertLocked(provider, label, credential, options);
+    });
+    if (done) return done;
+    await new Promise((resolve) => setTimeout(resolve, HANDING_POLL_MS));
+  }
 }
+// How often a sign-in looks again while a hand-over is under way (tests make it shorter).
+export let HANDING_POLL_MS = 1_000;
+export const setHandingPollMs = (ms: number): void => { HANDING_POLL_MS = ms; };
 
 async function upsertLocked(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean }): Promise<StoredAccount> {
   const config = await loadConfig();
@@ -189,6 +205,8 @@ async function upsertLocked(provider: ProviderId, label: string, credential: OAu
 export async function removeAccount(credentialId: string): Promise<boolean> {
   return withConfigLock(async () => {
     const config = await loadConfig(); const credentials = await loadCredentials(); const before = config.accounts.length;
+    // Not while a hand-over to TeamAI Cloud is under way: it read this account's refresh token.
+    if (handingNow(config.accounts.find((account) => account.credentialId === credentialId))) return false;
     config.accounts = config.accounts.filter((account) => account.credentialId !== credentialId); delete credentials[credentialId];
     if (config.accounts.length === before) return false;
     await Promise.all([saveConfig(config), saveCredentials(credentials)]); return true;
@@ -272,29 +290,68 @@ export async function pruneManagedLeftovers(): Promise<number> {
 
 // `teamai cloud upload` marks the account first, so a running relay stops renewing it before its
 // refresh token is read and sent; then either finishes the hand-over or takes the mark back.
-export async function markUploading(credentialId: string, on: boolean): Promise<StoredAccount | null> {
+// `skipPersonal` (the offer, 2026-12-03): an account marked personal is not marked and null comes back.
+// The check and the mark are one step under the config lock, and `teamai ownership ... personal` (and
+// the dashboard's m) refuse an account marked as being handed over, so no personal account can be
+// read and sent by an offer.
+export async function markUploading(credentialId: string, on: boolean, options: { skipPersonal?: boolean } = {}): Promise<StoredAccount | null> {
   return withConfigLock(async () => {
     const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
     if (!account) return null;
-    if (on) account.managed = { version: account.managed?.version ?? 0, uploading: true };
+    if (on && options.skipPersonal && account.ownership === 'personal') return null;
+    if (on) account.managed = { version: account.managed?.version ?? 0, uploading: true, handing: new Date().toISOString() };
     else if (account.managed?.uploading) delete account.managed;
     await saveConfig(config);
     return account;
   });
 }
 
+// A hand-over under way, started less than 5 minutes ago (one older is a process that stopped mid-way).
+export const HANDING_MAX_MS = 5 * 60_000;
+export const handingNow = (account: StoredAccount | undefined): boolean => {
+  const since = Date.parse(account?.managed?.handing ?? '');
+  return !!account?.managed?.uploading && Number.isFinite(since) && Date.now() - since < HANDING_MAX_MS;
+};
+
+// The hand-over ended without the account turning server-managed but it stays held (the outcome was
+// not known): a sign-in may release it again.
+export async function endHanding(credentialId: string): Promise<void> {
+  await withConfigLock(async () => {
+    const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+    if (!account?.managed?.handing) return;
+    delete account.managed.handing; await saveConfig(config);
+  });
+}
+
 // The server took the login: the refresh token is the server's alone now (it already renewed it once,
 // so the one here is spent) and is dropped. The account stays, as a server-managed one, with the
 // access token it holds until the server's next one arrives (the collector asks right after).
-export async function finishUpload(credentialId: string, managed: Omit<ManagedInfo, 'expiresAt'>): Promise<void> {
-  await withConfigLock(async () => {
+// `sent` is the tokenGeneration of the refresh token that went: when the account here is no longer the
+// one being handed over (deleted and added again, signed in to again), nothing is touched and false
+// comes back, so a new login is never spent by an earlier hand-over.
+export async function finishUpload(credentialId: string, managed: Omit<ManagedInfo, 'expiresAt'>, sent?: string): Promise<boolean> {
+  return withConfigLock(async () => {
     const config = await loadConfig(); const credentials = await loadCredentials();
     const account = config.accounts.find((a) => a.credentialId === credentialId); const held = credentials[credentialId];
-    if (!account || !held) return;
+    if (!account || !held) return false;
+    // Still the login that went: marked as being handed over, or already finished by this hand-over (a
+    // relay save may have written the spent token back, and it is taken off again).
+    if (sent !== undefined && ((!account.managed?.uploading && account.managed?.serverId !== managed.serverId) || tokenGeneration(held.refreshToken) !== sent)) return false;
     account.managed = { ...managed, receivedAt: new Date().toISOString() };
     delete account.ownership;
     credentials[credentialId] = { ...held, refreshToken: null };
     await saveCredentials(credentials);
     await saveConfig(config);
+    return true;
   });
+}
+
+// Names a refresh token without holding it: what a hand-over sent, compared at its finish.
+export const tokenGeneration = (refreshToken: string | null | undefined): string => createHash('sha256').update(refreshToken ?? '').digest('hex');
+
+// Whether the account is still the one a hand-over read: marked as being handed over, holding the same
+// refresh token. The relay checks it before it takes a hand-over into memory.
+export async function stillHandingOver(credentialId: string, sent: string): Promise<boolean> {
+  const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
+  return !!account?.managed?.uploading && tokenGeneration((await loadCredentials())[credentialId]?.refreshToken) === sent;
 }

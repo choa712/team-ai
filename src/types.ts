@@ -33,8 +33,10 @@ export interface StoredAccount {
   // the server's id for the login, `cloudId` the account id the reports use (cloudAccountId of the key,
   // kept because an account first met as a server login may have no key of this PC's form) and
   // `expiresAt` the token's expiry as the server gave it. `uploading` marks an account
-  // `teamai cloud upload` is handing over, which the relay already stops renewing.
-  managed?: { version: number; serverId?: string; cloudId?: string; expiresAt?: string; receivedAt?: string; uploading?: boolean };
+  // `teamai cloud upload` is handing over, which the relay already stops renewing. `handing` is when
+  // a hand-over under way began: until it ends (or 5 minutes pass, a process that stopped mid-way), a
+  // sign-in, an import and a mark as personal are refused for the account.
+  managed?: { version: number; serverId?: string; cloudId?: string; expiresAt?: string; receivedAt?: string; uploading?: boolean; handing?: string };
   credentialId: string;
   createdAt: string;
 }
