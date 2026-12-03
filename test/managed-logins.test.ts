@@ -18,6 +18,9 @@ import { buildUsageReport } from '../src/usage.js';
 import type { OAuthCredential, Provider, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, type FakeCloud, type FakeRelay } from './cloud-fake.js';
 import { rekeyIdentity, resetRekeyMemory } from '../src/rekey.js';
+import { serveManaged } from '../src/runtime.js';
+import { Readable } from 'node:stream';
+import type { IncomingMessage } from 'node:http';
 // A report moves old-form keys first (rekey.ts); no test asks the real Claude profile endpoint.
 rekeyIdentity.claude = async () => null;
 
@@ -907,5 +910,129 @@ test('an offer goes only with the account it names: a row taken over by another 
     await reportCloud();
     assert.equal(uploads(w).length, 0, 'nothing is sent for a row that is no longer the offered account');
     assert.match(String((await loadCloud())!.logins?.handOver?.last), /local/);
+  } finally { await done(w); }
+});
+
+// ---------------------------------------------------------------------------
+// The remove list (choa 2026-12-03, "PC 에서 빼기"): `remove: [{ accountId, provider, providerAccountId }]`.
+
+const removedOf = async () => (await loadCloud())!.logins?.removed;
+
+test('remove takes a sign-in made on this PC off it, tokens and all, through the relay; status counts it', async () => {
+  const w = await world();
+  try {
+    w.cloud.loginRemove = [offerOf(randomUUID(), 'claude', ALICE.id)];
+    await reportCloud();
+    assert.equal(await account(ALICE.credentialId), undefined);
+    const credentials = await loadCredentials();
+    assert.equal(credentials[ALICE.credentialId], undefined, 'its refresh and access tokens leave the disk too');
+    for (const other of [CAROL, DAVE]) assert.deepEqual(credentials[other.credentialId], w.held[other.credentialId]);
+    assert.ok(w.relay.calls.includes('POST /managed'), 'the relay removes it, as it alone writes the tokens');
+    const removed = (await removedOf())!;
+    assert.deepEqual([removed.total, removed.personalKept, typeof removed.at], [1, 0, 'string']);
+    const status = await cloudStatus();
+    assert.match(status, /removed by TeamAI Cloud: 1 \(last \S+\)/);
+    assert.ok(!status.includes(w.held[ALICE.credentialId]!.accessToken) && !status.includes(w.held[ALICE.credentialId]!.refreshToken!) && !status.includes(ALICE.label), 'no token or address in the status');
+    // Asked again with the account gone: nothing more is removed, and the count stays.
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal((await removedOf())!.total, 1);
+  } finally { await done(w); }
+});
+
+test('remove takes a server-managed account off too, even while the list still names it', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const entry = login('codex', 'ws-new:user-7', { serverId });
+    w.cloud.loginList = [entry];
+    await reportCloud();
+    assert.ok((await account('codex:ws-new:user-7'))?.managed);
+    w.cloud.loginRemove = [offerOf(serverId, 'codex', 'ws-new:user-7')];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(await account('codex:ws-new:user-7'), undefined);
+    assert.equal((await loadCredentials())['codex:ws-new:user-7'], undefined);
+    assert.equal((await removedOf())!.total, 1);
+    // The next answer does not put it back while `remove` still names it.
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(await account('codex:ws-new:user-7'), undefined);
+  } finally { await done(w); }
+});
+
+test('remove leaves an account marked personal on this PC and counts it apart', async () => {
+  const w = await world();
+  try {
+    w.cloud.loginRemove = [offerOf(randomUUID(), 'claude', DAVE.id)];
+    await reportCloud();
+    assert.equal((await account(DAVE.credentialId))?.ownership, 'personal');
+    assert.deepEqual((await loadCredentials())[DAVE.credentialId], w.held[DAVE.credentialId]);
+    assert.equal(w.relay.calls.filter((c) => c === 'POST /managed').length, 0, 'nothing is asked of the relay');
+    assert.deepEqual(await removedOf(), { total: 0, personalKept: 1 });
+    assert.match(await cloudStatus(), /removed by TeamAI Cloud: 0, kept as personal: 1/);
+    // The relay refuses one marked personal by the time it gets there.
+    const asked = await serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove', credentialId: DAVE.credentialId }))]) as unknown as IncomingMessage);
+    assert.deepEqual([asked.status, asked.body], [409, { error: 'personal' }]);
+    assert.ok(await account(DAVE.credentialId));
+  } finally { await done(w); }
+});
+
+test('remove waits while a hand-over or a renewal is under way, and goes on a later cycle', async () => {
+  const w = await world();
+  try {
+    w.cloud.loginRemove = [offerOf(randomUUID(), 'claude', ALICE.id)];
+    await markUploading(ALICE.credentialId, true);
+    await reportCloud();
+    assert.ok(await account(ALICE.credentialId), 'not during a hand-over');
+    assert.equal((await removedOf())?.total ?? 0, 0);
+    await markUploading(ALICE.credentialId, false);
+    // A renewal under way: the relay answers busy, and the account stays.
+    const busy = await serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove', credentialId: ALICE.credentialId }))]) as unknown as IncomingMessage, undefined, (id) => id === ALICE.credentialId);
+    assert.deepEqual([busy.status, busy.body], [409, { error: 'busy' }]);
+    w.relay.managed = 409;
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.ok(await account(ALICE.credentialId), 'not while the relay says busy');
+    w.relay.managed = undefined;
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(await account(ALICE.credentialId), undefined, 'asked again, it goes');
+    assert.equal((await loadCredentials())[ALICE.credentialId], undefined);
+    assert.equal((await removedOf())!.total, 1);
+  } finally { await done(w); }
+});
+
+test('a remove list with one malformed entry is ignored whole; the logins and drop in the same answer still apply', async () => {
+  const w = await world();
+  try {
+    const old = login('codex', 'ws-new:user-7');
+    w.cloud.loginList = [old];
+    await reportCloud();
+    assert.ok(await account('codex:ws-new:user-7'));
+    w.cloud.loginList = [login('codex', 'ws-other:user-8')];
+    w.cloud.loginRemove = [offerOf(randomUUID(), 'claude', ALICE.id), { accountId: 'not-a-uuid', provider: 'claude', providerAccountId: cloudAccountId('claude', 'acct-x') }];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.ok(await account(ALICE.credentialId), 'nothing is removed on a list the PC cannot read');
+    assert.equal(await account('codex:ws-new:user-7'), undefined, 'the list still drops the one it stopped naming');
+    assert.ok((await account('codex:ws-other:user-8'))?.managed, 'and adds the one it names');
+    assert.equal(await removedOf(), undefined);
+    for (const bad of ['not a list', [{ accountId: randomUUID(), provider: 'gemini', providerAccountId: randomUUID() }]]) {
+      w.cloud.loginRemove = bad;
+      await lastAskedAgo(5 * 60_000 + 1_000);
+      await reportCloud();
+      assert.ok(await account(ALICE.credentialId));
+    }
+  } finally { await done(w); }
+});
+
+test('remove needs the provider to match as well as the provider account id', async () => {
+  const w = await world();
+  try {
+    w.cloud.loginRemove = [{ accountId: randomUUID(), provider: 'codex', providerAccountId: cloudAccountId('claude', ALICE.id) }];
+    await reportCloud();
+    assert.ok(await account(ALICE.credentialId));
+    assert.deepEqual((await loadCredentials())[ALICE.credentialId], w.held[ALICE.credentialId]);
+    assert.equal((await removedOf())?.total ?? 0, 0);
   } finally { await done(w); }
 });

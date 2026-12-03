@@ -61,6 +61,8 @@ export interface FakeCloud {
   loginList: Array<Record<string, unknown>>; loginDrop: string[];
   // The access answer's `offer` (choa 2026-12-03); undefined leaves the field out, as an older server.
   loginOffer?: unknown;
+  // The access answer's `remove` (choa 2026-12-03, "PC 에서 빼기"); undefined leaves the field out.
+  loginRemove?: unknown;
   loginAnswers: Array<(request: ReceivedLogin) => Answer | undefined>;
   close(): Promise<void>;
 }
@@ -172,7 +174,7 @@ export async function fakeCloud(): Promise<FakeCloud> {
       const request: ReceivedLogin = { kind: login[2] as 'upload' | 'access', text: raw.toString('utf8'), body: JSON.parse(raw.toString('utf8')), timestamp: Number(timestamp) };
       fake.loginRequests.push(request);
       const answer = fake.loginAnswers.shift()?.(request)
-        ?? (request.kind === 'access' ? { status: 200, body: { logins: fake.loginList, drop: fake.loginDrop, ...(fake.loginOffer !== undefined ? { offer: fake.loginOffer } : {}) } } : { status: 403, body: { error: 'invalid_code' } });
+        ?? (request.kind === 'access' ? { status: 200, body: { logins: fake.loginList, drop: fake.loginDrop, ...(fake.loginOffer !== undefined ? { offer: fake.loginOffer } : {}), ...(fake.loginRemove !== undefined ? { remove: fake.loginRemove } : {}) } } : { status: 403, body: { error: 'invalid_code' } });
       const answerText = JSON.stringify(answer.body);
       const headers: Record<string, string> = { 'content-type': 'application/json', ...(answer.headers ?? {}) };
       const mode = answer.signature ?? 'good';
