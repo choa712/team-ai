@@ -648,8 +648,11 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   account, never renewed for it; a lapsed token is asked again after the relay
   renewed it). Only the key changes: the entry, its tokens, settings, order
   and personal mark stay, and the running relay takes the change at once. A
-  login stored under both forms keeps the copy with the later token. An
-  old-form record is never handed over until its key has moved. `teamai
+  login stored under both forms is merged (the copy with the later token
+  stays, and a personal mark on either stays) only while no relay runs, since
+  a renewal finishing on the copy that goes would lose its new token; with a
+  relay running both copies stay and the status counts them. An old-form
+  record is never handed over until its key has moved. `teamai
   accounts` marks one `(old key form: not handed to TeamAI Cloud until moved)`
   and a moved one `(key moved <date>)`; `teamai cloud status` shows
   `old-form keys  N moved to the current key, M waiting for identity`.

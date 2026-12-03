@@ -33,7 +33,7 @@ export function legacyKey(account: StoredAccount): boolean {
   return !account.id.includes(':') && !account.keyChecked;
 }
 
-export type RekeyResult = { rekeyed: number; merged: number; checked: number; waiting: number; dropped: string[] };
+export type RekeyResult = { rekeyed: number; merged: number; checked: number; waiting: number; duplicates: number; dropped: string[] };
 
 // The key this record should have: a new key, null when the old form is already the current one (a
 // Claude login without an organization, a Codex token without a user), or undefined when not known yet.
@@ -57,10 +57,13 @@ const expiryOf = (credential: OAuthCredential | undefined): number => credential
 // One pass. The identities are read outside the lock (a profile request may take seconds); the moves
 // are made under it, each only while the record is still the one read (same credential id and key,
 // not server-managed, not being handed over). A record whose new key another record already holds is
-// one login stored twice: the one with the later token stays and the other goes, with no token logged.
-export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: string) => void } = {}): Promise<RekeyResult> {
+// one login stored twice. Only with `mergeDuplicates` (no relay running, so no renewal of either copy
+// can be under way) does the copy with the later token stay and the other go, with no token logged;
+// otherwise both stay as they are and are counted, since a renewal finishing on a copy just removed
+// would lose the token that replaced the spent one.
+export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: string) => void; mergeDuplicates?: boolean } = {}): Promise<RekeyResult> {
   const now = options.now ?? Date.now(); const log = options.log ?? (() => undefined);
-  const result: RekeyResult = { rekeyed: 0, merged: 0, checked: 0, waiting: 0, dropped: [] };
+  const result: RekeyResult = { rekeyed: 0, merged: 0, checked: 0, waiting: 0, duplicates: 0, dropped: [] };
   const old = (await loadConfig()).accounts.filter((a) => legacyKey(a) && !handingNow(a));
   if (old.length === 0) return result;
   const credentials = await loadCredentials(); const budget = { calls: 0 };
@@ -83,6 +86,7 @@ export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: 
       if (!other) { account.id = plan.to; account.keyChecked = at; account.rekeyedAt = at; configChanged = true; result.rekeyed++; continue; }
       // The other copy is the server's or is being handed over: neither is touched here.
       if (other.managed || handingNow(other)) { result.waiting++; continue; }
+      if (!options.mergeDuplicates) { result.duplicates++; continue; }
       const keepOther = expiryOf(held[other.credentialId]) >= expiryOf(held[account.credentialId]);
       const [keep, drop] = keepOther ? [other, account] : [account, other];
       config.accounts = config.accounts.filter((a) => a !== drop);
@@ -97,6 +101,7 @@ export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: 
     if (configChanged) await saveConfig(config);
   });
   if (result.rekeyed) log(`TeamAI: 옛 형식으로 저장된 계정 ${result.rekeyed}개를 새 형식 키로 옮겼습니다.`);
+  if (result.duplicates) log(`TeamAI: 옛 형식과 새 형식으로 두 번 저장된 계정 ${result.duplicates}개는 중계가 도는 동안 그대로 둡니다. 중계가 꺼져 있을 때 정리하거나 teamai accounts 에서 옛 기록을 지웁니다.`);
   return result;
 }
 

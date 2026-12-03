@@ -92,7 +92,7 @@ test('one login stored under both forms: the copy with the later token stays, th
     const lines: string[] = [];
     const lookup = claudeSays(() => ({ accountId: 'acct-5', organizationId: 'org-2' }));
     try {
-      const result = await rekeyLegacyAccounts({ log: (line) => lines.push(line) });
+      const result = await rekeyLegacyAccounts({ log: (line) => lines.push(line), mergeDuplicates: true });
       const kept = legacyNewer ? 'claude:old' : 'claude:new'; const gone = legacyNewer ? 'claude:new' : 'claude:old';
       assert.deepEqual([result.merged, result.dropped], [1, [gone]]);
       const accounts = (await loadConfig()).accounts;
@@ -105,12 +105,25 @@ test('one login stored under both forms: the copy with the later token stays, th
   }
 });
 
+test('while a relay runs, a login stored under both forms is left as it is: no copy goes, no token is touched', async () => {
+  await home([stored('acct-11', 'claude', 'claude:old'), stored('acct-11:org-8', 'claude', 'claude:new')],
+    { 'claude:old': cred('acct-11', claudeToken(), 900), 'claude:new': cred('acct-11', claudeToken(), 100, { organizationId: 'org-8' }) });
+  const [config, credentials] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8')];
+  const lookup = claudeSays(() => ({ accountId: 'acct-11', organizationId: 'org-8' }));
+  try {
+    const result = await rekeyLegacyAccounts();
+    assert.deepEqual([result.duplicates, result.merged, result.rekeyed, result.dropped], [1, 0, 0, []]);
+    assert.equal(await readFile(paths().config, 'utf8'), config);
+    assert.equal(await readFile(paths().credentials, 'utf8'), credentials);
+  } finally { lookup.restore(); }
+});
+
 test('a personal mark on the copy that goes stays on the copy that is kept', async () => {
   await home([stored('acct-10', 'claude', 'claude:old', { ownership: 'personal' }), stored('acct-10:org-6', 'claude', 'claude:new')],
     { 'claude:old': cred('acct-10', claudeToken(), 100), 'claude:new': cred('acct-10', claudeToken(), 900, { organizationId: 'org-6' }) });
   const lookup = claudeSays(() => ({ accountId: 'acct-10', organizationId: 'org-6' }));
   try {
-    assert.equal((await rekeyLegacyAccounts()).merged, 1);
+    assert.equal((await rekeyLegacyAccounts({ mergeDuplicates: true })).merged, 1);
     const accounts = (await loadConfig()).accounts;
     assert.deepEqual(accounts.map((a) => [a.credentialId, a.ownership]), [['claude:new', 'personal']]);
   } finally { lookup.restore(); }
