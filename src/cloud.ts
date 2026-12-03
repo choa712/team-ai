@@ -139,7 +139,9 @@ export async function loadCloud(): Promise<CloudStore | null> {
 }
 // Atomic, and 0600 like credentials.json: the file holds the device's private key.
 async function saveCloud(store: CloudStore): Promise<void> { await atomicWrite(paths().cloud, store); }
-async function removeCloud(): Promise<void> { await rm(paths().cloud, { force: true }); }
+// An enrollment removed on purpose (unlink, a signed cleanup) also ends a set-aside in progress: the enrollment set
+// aside then stays where it is, and nothing puts it back over the person's or the server's decision.
+async function removeCloud(): Promise<void> { await rm(paths().cloud, { force: true }); await rm(besideCloud('healing'), { force: true }); }
 
 function newStore(origin: string, registration?: string): CloudStore {
   const key = newDeviceKey();
@@ -418,8 +420,8 @@ export interface SetupOptions {
   // Not run once setup was stopped; the signal goes with it.
   autostart?: (signal?: AbortSignal) => Promise<string>;
   // Set on the second run after setup set aside a link the server had released, so it never does that twice in one
-  // call; that run writes the key it announces into publicKey, which the first run checks before putting anything back.
-  healed?: { publicKey?: string };
+  // call; that run writes the key it announces into the set-aside's journal before it saves it (noteHealingKey).
+  healed?: boolean;
 }
 export type SetupOutcome = AnnounceOutcome | 'already-linked' | 'linked-elsewhere' | 'server-key-mismatch' | 'waiting' | 'stopped' | 'lost';
 
@@ -468,11 +470,12 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     if (existing && existing.origin !== origin) throw new Error(`이 PC 는 이미 다른 서버(${existing.origin})에 알렸거나 등록하는 중입니다. 이 서버로 바꾸려면 teamai cloud unlink 로 그 키를 지운 뒤 다시 실행합니다.`);
     const store = existing ?? newStore(origin);
     store.announce = { ...store.announce, value: options.announce, serverKey, firstAt: store.announce?.firstAt ?? iso(now()) };
-    await saveCloud(store);
+    // The journal names the key before the key is saved: a run killed in between leaves a journal whose key is not
+    // on disk yet, which recovery reads as nothing written (putBack).
     if (options.healed) await noteHealingKey(store.publicKey);
+    await saveCloud(store);
     return { linked: false as const, store, reused: existing !== null };
   }, LOCK_WAIT_MS);
-  if (options.healed && !prepared.linked) options.healed.publicKey = prepared.store.publicKey;
 
   if (prepared.linked) {
     const store = prepared.store;
@@ -498,11 +501,10 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
           // (waiting, refused, stopped, an error) puts the old enrollment back, so 410s from something in between
           // cannot leave this PC without its link once they stop; the new key waits beside it and the next run of
           // this line goes on with it. Nothing is put back once the state is no longer this run's (restoreReleased).
-          const healing: { publicKey?: string } = { ...(set.waitingKey ? { publicKey: set.waitingKey } : {}) };
           let result: { ok: boolean; outcome: SetupOutcome } | undefined; let restored = false;
-          try { result = await setupCloud({ ...options, healed: healing }); } finally {
+          try { result = await setupCloud({ ...options, healed: true }); } finally {
             if (result?.outcome === 'approved') await endHealing();
-            else restored = await restoreReleased(set.aside, healing.publicKey);
+            else restored = await restoreReleased();
             if (restored) log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
           }
           return restored ? { ok: false, outcome: result.outcome } : result;
@@ -1165,7 +1167,7 @@ async function readHealing(): Promise<Healing | null> {
     return typeof value.pid === 'number' && typeof value.startedAt === 'string' && typeof value.aside === 'string' ? { pid: value.pid, startedAt: value.startedAt, aside: value.aside, ...(typeof value.key === 'string' ? { key: value.key } : {}) } : null;
   } catch { return null; }
 }
-// The healed run's key, written under the lock it saves the store with, so a later recovery knows that key as the run's own.
+// The healed run's key, written under the lock it saves the store with and before it, so a later recovery knows that key as the run's own.
 async function noteHealingKey(key: string): Promise<void> {
   const journal = await readHealing();
   if (journal?.pid === process.pid) await atomicWrite(besideCloud('healing'), { ...journal, key });
@@ -1175,26 +1177,29 @@ async function endHealing(): Promise<void> {
   try { await withFileLock(lockPath(), () => rm(besideCloud('healing'), { force: true }), LOCK_WAIT_MS); } catch { /* recoverHealing finds it linked and only removes it */ }
 }
 
-// Under the lock: the enrollment back from `aside` and the key that was not approved beside it as the waiting key,
-// only while the state is still the recovery's own (the key it announced, not linked, or nothing written yet when
-// `key` is undefined). A key a loop linked meanwhile, an unlink, or another setup's key is left as it is. The
-// journal goes either way, except when a move fails, so it is tried again.
-async function putBack(aside: string, key: string | undefined): Promise<boolean> {
+// Under the lock, from the journal alone, so it can pick up wherever a run stopped: the enrollment comes back from
+// the journal's file while the state is still the set-aside's own. That is nothing in place (killed before the new
+// key was saved, or half way through an earlier put-back: an unlink or a cleanup ends the journal, so it never
+// reads as this), or the key the journal names, not linked (moved beside as the waiting key). Linked (approved, or
+// already put back), another key, or the file gone: the journal only goes. A failed move keeps the journal, so the
+// next pass goes on from there. `owner`: only that process's journal (the run's own put-back).
+async function putBack(owner?: number): Promise<boolean> {
+  const journal = await readHealing();
+  if (!journal || (owner !== undefined && journal.pid !== owner)) return false;
   const current = await loadCloud();
-  const ours = key === undefined ? current === null : current !== null && !current.collectorId && current.publicKey === key;
+  const own = current === null || (!current.collectorId && journal.key !== undefined && current.publicKey === journal.key);
   let restored = false;
-  if (ours && await access(aside).then(() => true, () => false)) {
+  if (own && await access(journal.aside).then(() => true, () => false)) {
     if (current) await rename(paths().cloud, besideCloud('waiting'));
-    try { await rename(aside, paths().cloud); restored = true; } catch (error) {
-      if (current) await rename(besideCloud('waiting'), paths().cloud).catch(() => undefined);
-      throw error;
-    }
+    await rename(journal.aside, paths().cloud);
+    restored = true;
   }
   await rm(besideCloud('healing'), { force: true });
   return restored;
 }
-export async function restoreReleased(aside: string, key: string | undefined): Promise<boolean> {
-  try { return await withFileLock(lockPath(), () => putBack(aside, key), LOCK_WAIT_MS); } catch { return false; }
+// The put-back for this run's own set-aside (setupCloud, when its new key was not approved).
+export async function restoreReleased(): Promise<boolean> {
+  try { return await withFileLock(lockPath(), () => putBack(process.pid), LOCK_WAIT_MS); } catch { return false; }
 }
 
 // Finishes the put-back for a setup that set the enrollment aside and was killed (or the PC restarted) before its
@@ -1207,7 +1212,7 @@ export async function recoverHealing(): Promise<boolean> {
       const journal = await readHealing();
       if (!journal) return false;
       const running = journal.pid === process.pid || (processAlive(journal.pid) && (startedBy(journal.pid, journal.startedAt) ?? /\ssetup(?:\s|$)/.test(processCommandLine(journal.pid) ?? '')));
-      return running ? false : putBack(journal.aside, journal.key);
+      return running ? false : putBack();
     }, LOCK_WAIT_MS);
   } catch { return false; }
 }

@@ -766,7 +766,7 @@ test('setup puts the old enrollment back unless the new key is approved in that 
     assert.equal(files.includes('teamai-cloud.waiting.json'), false);
     assert.equal(files.filter((f) => f.startsWith('teamai-cloud.released-')).length, 1, 'the old enrollment stays beside it');
     // Linked meanwhile (a loop took the approval): nothing is put back.
-    assert.equal(await restoreReleased(join(folder, files.find((f) => f.startsWith('teamai-cloud.released-'))!), waiting.publicKey), false);
+    assert.equal(await restoreReleased(), false);
     assert.equal((await loadCloud())!.publicKey, waiting.publicKey);
   } finally { await done(w); }
 });
@@ -865,6 +865,25 @@ test('a setup killed while it waits leaves a journal; setup and the report loop 
     await runCloudLoop({ signal: stop.signal, log: (line) => { said.push(line); if (line.startsWith('a setup that stopped half way')) stop.abort(); } });
     assert.ok(said.some((l) => l.startsWith('a setup that stopped half way')), said.join('\n'));
     await putBack();
+    // Killed after the journal named the new key but before that key was saved: nothing of the run is in place, so it comes back.
+    await leaveKilled(deadPid);
+    await rm(paths().cloud);
+    assert.equal(await recoverHealing(), true);
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
+    // Killed half way through a put-back (the new key already beside, the old one not yet back): finished.
+    await leaveKilled(deadPid);
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), state.store, { mode: 0o600 });
+    await rm(paths().cloud);
+    assert.equal(await recoverHealing(), true);
+    await putBack();
+    // Unlinked by the person after such a kill: the journal ends with it and the old enrollment stays aside, not resurrected.
+    await leaveKilled(deadPid);
+    await unlinkCloud();
+    assert.equal(await recoverHealing(), false);
+    assert.equal(await loadCloud(), null);
+    assert.equal((await readdir(folder)).includes(state.asideName), true);
+    assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
     // Approved before it was killed: the replacement stands and only the journal goes.
     await leaveKilled(deadPid);
     await writeFile(paths().cloud, JSON.stringify({ ...(JSON.parse(state.store) as CloudStore), collectorId: 'c-new' }), { mode: 0o600 });
