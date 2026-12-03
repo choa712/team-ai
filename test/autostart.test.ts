@@ -269,6 +269,8 @@ test('on: a switched-on task an elevated window registered, which a normal windo
     ['a second trigger', xml.replace('</Triggers>', '<BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>')],
     ['a setting on does not write', xml.replace('</Settings>', '<DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter></Settings>')],
     ['a working folder', xml.replace('</Arguments>', '</Arguments><WorkingDirectory>D:\\</WorkingDirectory>')],
+    ['--KEEP-RELAY in capitals (the CLI reads only --keep-relay)', xml.replace('--keep-relay', '--KEEP-RELAY')],
+    ['two spaces inside the checkout path', xml.replace('team ai &amp; co', 'team  ai &amp; co')],
   ];
   // Printed without a setting that equals the scheduler's default (AllowHardTerminate, Enabled, ...): still the same task.
   s = elevated(); s.tasks.set(TASK, xml.replace(/\s*<AllowHardTerminate>true<\/AllowHardTerminate>/, '').replace(/\s*<Hidden>false<\/Hidden>/, ''));

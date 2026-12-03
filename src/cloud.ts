@@ -1330,9 +1330,15 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
       if (polled?.linked) { log(`approved as ${polled.linked.machineName}; reporting starts`); nextAt = 0; failures = 0; }
       continue;
     }
-    // No enrollment while a setup that still runs has it set aside (a journal it owns): its new key comes in a moment, so wait.
-    if (!store && await readHealing()) { await pause(TICK_MS); continue; }
-    if (!store?.collectorId) { if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; } await pause(PERIOD_MS); continue; }
+    if (!store?.collectorId) {
+      // Looked at again under the lock, with the set-aside journal: a setup that set the enrollment aside, or a
+      // put-back half way, reads as nothing linked for a moment between two files. Only nothing linked, nothing
+      // waiting and no set-aside under the same lock is unlinked; anything else is looked at again in a tick.
+      const unlinked = await withFileLock(lockPath(), async () => { const now = await loadCloud(); return !now?.collectorId && !now?.announce && !await readHealing(); }, LOCK_WAIT_MS).catch(() => false);
+      if (!unlinked) { await pause(TICK_MS); continue; }
+      if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; }
+      await pause(PERIOD_MS); continue;
+    }
     const now = Date.now();
     let due = now >= nextAt;
     if (!due && failures === 0 && now - lastSent >= TICK_MS) { try { due = (await relayDigest(options.signal)) !== lastDigest; } catch { /* the relay read failed: wait for the minute */ } }

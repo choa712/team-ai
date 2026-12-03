@@ -219,10 +219,14 @@ const SCHEDULER_DEFAULTS: Record<string, string> = {
   executiontimelimit: 'pt72h', priority: '7', disallowstartonremoteappsession: 'false', useunifiedschedulingengine: 'false',
 };
 // Every value in one block of a task's XML (Triggers, Principals, Settings, Actions), in order, as compared:
-// entities read, spacing collapsed, any case.
-function blockValues(xml: string, block: string): Array<[string, string]> {
+// entities read and the ends trimmed; any case and spacing except in the action (`exact`), where both are the
+// program's own (--KEEP-RELAY is not --keep-relay to the CLI, and spaces inside quotes are part of a path).
+function blockValues(xml: string, block: string, exact = false): Array<[string, string]> {
   const inner = new RegExp(`<${block}(?:\\s[^>]*)?>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
-  return [...inner.matchAll(/<(\w+)(?:\s[^>]*)?>([^<]*)<\/\1>/g)].map(([, name, value]) => [name!.toLowerCase(), value!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim().toLowerCase()]);
+  return [...inner.matchAll(/<(\w+)(?:\s[^>]*)?>([^<]*)<\/\1>/g)].map(([, name, value]) => {
+    const read = value!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim();
+    return [name!.toLowerCase(), exact ? read : read.replace(/\s+/g, ' ').toLowerCase()];
+  });
 }
 const listed = (values: Array<[string, string]>): string => values.map(([name, value]) => `${name}=${value}`).sort().join('\n');
 
@@ -230,12 +234,12 @@ const listed = (values: Array<[string, string]>): string => values.map(([name, v
 // user's sign-in, no delay, limit or repetition, no other trigger), the same principal (this user, no stored
 // password, limited rights), every setting the same (one left out read as the scheduler's default: no time limit,
 // runs on battery, one copy, restart on failure), and one action running this conhost.exe with these arguments
-// (this node.exe, this checkout, `supervise --keep-relay`, this data folder), quotes kept, since `on` quotes them
-// the same way every time. A task that differs anywhere is not used: plain `supervise` would take over a relay and
+// (this node.exe, this checkout, `supervise --keep-relay`, this data folder) exactly as written, quotes, case and
+// spacing kept, since `on` writes them the same way every time. A task that differs anywhere is not used: plain `supervise` would take over a relay and
 // cut its sessions, a time limit would stop it.
 function sameTask(text: string, target: TaskTarget): boolean {
   const written = taskXml(target);
-  for (const block of ['Triggers', 'Principals', 'Actions']) if (listed(blockValues(text, block)) !== listed(blockValues(written, block))) return false;
+  for (const block of ['Triggers', 'Principals', 'Actions']) if (listed(blockValues(text, block, block === 'Actions')) !== listed(blockValues(written, block, block === 'Actions'))) return false;
   const have = new Map(blockValues(text, 'Settings')); const want = new Map(blockValues(written, 'Settings'));
   if (blockValues(text, 'Settings').length !== have.size) return false;
   for (const name of new Set([...have.keys(), ...want.keys()])) {
