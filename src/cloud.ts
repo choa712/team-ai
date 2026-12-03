@@ -14,7 +14,7 @@
 // signed answer changes anything here: deleting acknowledged events and
 // results, carrying out commands, setting events aside.
 import { access, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
 import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
@@ -1164,7 +1164,9 @@ interface Healing { pid: number; startedAt: string; aside: string; key?: string 
 async function readHealing(): Promise<Healing | null> {
   try {
     const value = JSON.parse(await readFile(besideCloud('healing'), 'utf8')) as Partial<Healing>;
-    return typeof value.pid === 'number' && typeof value.startedAt === 'string' && typeof value.aside === 'string' ? { pid: value.pid, startedAt: value.startedAt, aside: value.aside, ...(typeof value.key === 'string' ? { key: value.key } : {}) } : null;
+    // The file it names must be a set-aside beside teamai-cloud.json, as setAsideReleased names it: nothing else is ever moved into place.
+    const aside = typeof value.aside === 'string' && dirname(value.aside) === dirname(paths().cloud) && /^teamai-cloud\.released-[0-9TZ-]+\.json$/.test(basename(value.aside)) ? value.aside : null;
+    return typeof value.pid === 'number' && Number.isSafeInteger(value.pid) && typeof value.startedAt === 'string' && aside ? { pid: value.pid, startedAt: value.startedAt, aside, ...(typeof value.key === 'string' ? { key: value.key } : {}) } : null;
   } catch { return null; }
 }
 // The healed run's key, written under the lock it saves the store with and before it, so a later recovery knows that key as the run's own.
@@ -1223,7 +1225,13 @@ export async function recoverHealing(): Promise<boolean> {
 export async function unlinkCloud(): Promise<string> {
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
-    if (!store) return 'TeamAI Cloud: not linked; nothing to delete.';
+    // A set-aside left by a killed setup ends here too, with or without an enrollment in place: what the person
+    // unlinks is not brought back by a later recovery (the enrollment set aside stays in its file).
+    const healing = await readHealing();
+    if (!store) {
+      await rm(besideCloud('healing'), { force: true });
+      return healing ? `TeamAI Cloud: not linked; nothing to delete. The enrollment a stopped teamai setup had set aside stays in ${basename(healing.aside)} and is not put back.` : 'TeamAI Cloud: not linked; nothing to delete.';
+    }
     await removeCloud();
     if (!store.collectorId && store.announce) return 'Dropped this PC\'s announcement and its key. The waiting row on the server is not used again; run the "teamai setup" line to announce with a new key.';
     if (!store.collectorId) return 'Dropped the unfinished enrollment and its key.';
