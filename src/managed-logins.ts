@@ -30,7 +30,7 @@
 // port (POST /managed) and never reads the file. The upload is a command the administrator runs, not
 // the collector, and reads the one account's refresh token it hands over.
 import { createInterface } from 'node:readline/promises';
-import { claudeIdentity, codexUserId, decodeJwt } from './auth.js';
+import { claudeIdentity, codexIdentity } from './auth.js';
 import { maskLabel } from './redact.js';
 import { legacyKey } from './rekey.js';
 import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
@@ -145,12 +145,7 @@ const matches = (account: StoredAccount, login: ServerLogin): boolean =>
 // replace these.
 export const tokenIdentity: Record<CloudProvider, (accessToken: string) => Promise<Pick<OAuthCredential, 'accountId' | 'organizationId' | 'userId'> | null>> = {
   claude: (accessToken) => claudeIdentity(accessToken),
-  codex: async (accessToken) => {
-    const auth = decodeJwt(accessToken)['https://api.openai.com/auth'] as Record<string, unknown> | undefined;
-    const accountId = typeof auth?.chatgpt_account_id === 'string' ? auth.chatgpt_account_id : typeof auth?.account_id === 'string' ? auth.account_id : null;
-    const userId = codexUserId(accessToken);
-    return accountId ? { accountId, ...(userId ? { userId } : {}) } : null;
-  },
+  codex: async (accessToken) => codexIdentity(accessToken),
 };
 
 // Where a login lands: the account this PC already holds for it (its key and provider ids stay), or a

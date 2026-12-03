@@ -11,6 +11,7 @@ import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderI
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
 import { packageVersion, SERVER_VERSION } from './version.js';
+import { moveOrganizationKeyed, sameAsManagedNow } from './rekey.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
@@ -390,7 +391,10 @@ function landManaged(pools: AccountPool[], req: import('node:http').IncomingMess
     // If the files cannot be written, memory goes back as it was: a refused landing changes nothing.
     const undo: Array<() => void> = [];
     let answer: Awaited<ReturnType<typeof serveManaged>>;
-    try { answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }, (credentialId) => pools.some((pool) => pool.isRefreshing(credentialId))); }
+    try {
+      answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }, (credentialId) => pools.some((pool) => pool.isRefreshing(credentialId)),
+        async (credentialId) => { for (const pool of pools) { const back = await pool.holdForRemovalSettled(credentialId); if (back) undo.push(back); } });
+    }
     catch (error) { for (const back of undo) back(); throw error; }
     if (answer.status !== 200) { for (const back of undo) back(); return answer; }
     await applyFiles(pools);
@@ -490,12 +494,15 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // POST /managed: { action: 'put', provider, accountKey, label, version, serverId, cloudId, expiresAt,
 // credential }, { action: 'drop', credentialId }, or { action: 'handed', credentialId, version,
 // serverId, cloudId } from `teamai cloud upload` once the server took the login, or { action: 'remove',
-// credentialId } for an account the access answer's `remove` names. The values are checked
+// credentialId } for an account the access answer's `remove` names, or { action: 'remove-copy',
+// credentialId } for an old Codex record of an account the server manages, or { action: 'rekey',
+// credentialId } for an organization-keyed Codex record to move (both rekey.ts). The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
 // server answer, but a shape is cheap to check. `land` updates the pools' memory before the files;
-// `renewing` says whether a pool is renewing an account's token now.
+// `renewing` says whether a pool is renewing an account's token now; `leave` stops the pools renewing an
+// account about to be removed and waits out a renewal under way.
 type Landing = (credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<import('./types.js').StoredAccount['managed']> }) => Promise<void>;
-export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined, renewing: (credentialId: string) => boolean = () => false): Promise<{ status: number; body: unknown; note: string }> {
+export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined, renewing: (credentialId: string) => boolean = () => false, leave: (credentialId: string) => Promise<void> = async () => undefined): Promise<{ status: number; body: unknown; note: string }> {
   const parts: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
   let value: Record<string, unknown>;
@@ -527,6 +534,31 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
     const done = await removeAccountForCloud(value.credentialId);
     if (done === 'personal' || done === 'busy') return { status: 409, body: { error: done }, note: '' };
     return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An account was removed from this PC (TeamAI Cloud)' : '' };
+  }
+  // rekey.ts: a Codex record keyed by an organization id whose corrected key a server-managed account
+  // holds, the same login kept twice. Removed the way `remove` removes one, and only while that is still
+  // so, asked again under the config lock (sameAsManagedNow): a relay older than this action answers
+  // 400 and the record waits.
+  if (value.action === 'remove-copy') {
+    if (!text(value.credentialId, 300)) return bad;
+    // No renewal of it starts from here and one under way is waited out, before the files go: one landing
+    // after the removal would be thrown away. A refusal below lets it renew again (landManaged undoes).
+    await leave(value.credentialId);
+    const done = await removeAccountForCloud(value.credentialId, sameAsManagedNow);
+    if (done === 'personal' || done === 'busy' || done === 'changed') return { status: 409, body: { error: done }, note: '' };
+    return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An old Codex record of an account TeamAI Cloud manages was removed from this PC' : '' };
+  }
+  // rekey.ts: a Codex record keyed by an organization id moves to the ChatGPT account its token names,
+  // key and credential ids together. Made here because this relay writes credentials.json from memory:
+  // landManaged runs it in the turn its saves take, and the pools take it from the files right after
+  // (AccountPool.takeCorrectedAccount). A renewal under way lands first; asked again next cycle. A relay
+  // older than this action answers 400 and the record waits.
+  if (value.action === 'rekey') {
+    if (!text(value.credentialId, 300)) return bad;
+    if (renewing(value.credentialId)) return { status: 409, body: { error: 'busy' }, note: '' };
+    const done = await moveOrganizationKeyed(value.credentialId);
+    if (done !== 'moved') return { status: 409, body: { error: done }, note: '' };
+    return { status: 200, body: { moved: true }, note: 'A Codex account stored under an organization id moved to its ChatGPT account (TeamAI Cloud)' };
   }
   const credential = value.credential && typeof value.credential === 'object' && !Array.isArray(value.credential) ? value.credential as Record<string, unknown> : undefined;
   if (value.action !== 'put' || !(PROVIDER_IDS as readonly unknown[]).includes(value.provider) || !text(value.accountKey, 300) || typeof value.label !== 'string' || value.label.length > 300

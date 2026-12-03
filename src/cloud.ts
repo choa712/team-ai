@@ -96,8 +96,11 @@ export interface CloudStore {
   // the last answer named that stay because they are marked personal here.
   logins?: { at: string; outcome: string; status?: number; held?: number; handOver?: { at: string; offered: number; handed: number; notHanded: number; last?: string }; removed?: { total: number; at?: string; personalKept: number } };
   // The last pass that moved accounts keyed in the old form to the current key (rekey.ts), and how
-  // many old-form records were still waiting for their identity then.
-  rekey?: { at: string; moved: number; merged: number; waiting: number; duplicates?: number };
+  // many old-form records were still waiting for their identity then. `removed`: Codex records keyed by
+  // an organization id removed so far because their corrected key is a server-managed account's (the
+  // same login, kept twice); `personalKept`: such records the last pass left because they are marked
+  // personal here.
+  rekey?: { at: string; moved: number; merged: number; waiting: number; duplicates?: number; removed?: number; personalKept?: number };
   dropped?: number;
   // Waiting for an administrator to approve this PC (`teamai setup`, 4.10).
   // Deleted, with the announce value, the moment a signed approval is taken.
@@ -1017,6 +1020,29 @@ function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number,
   for (const event of again) store.events.push({ ...event, seq: nextEventSeq(store, now) });
 }
 
+// Codex records keyed by an organization id (rekey.ts) change through the running relay only: it writes
+// credentials.json from memory, so a write from here could fall between its reads and its saves. Each
+// ready record moves (`rekey`: key and credential ids together); each whose corrected key a
+// server-managed account holds is the same login kept twice and goes the way the access answer's
+// `remove` takes one off (#27, `remove-copy`), after the relay checks under the config lock that the
+// server's copy is still there. The relay refuses while it renews or hands the record over, and keeps one
+// marked personal. With no relay answering (none running, or one still starting), or one older than these
+// actions, nothing changes and the records wait.
+async function relayOrganizationMoves(config: TeamAIConfig, moves: string[], copies: string[], signal?: AbortSignal): Promise<{ moved: number; removed: number; personalKept: number; waiting: number }> {
+  const count = { moved: 0, removed: 0, personalKept: 0, waiting: 0 };
+  for (const credentialId of moves) {
+    const answer = await relayPost(config, '/managed', { action: 'rekey', credentialId }, signal);
+    if (answered(answer) && answer.status === 200 && answer.json?.moved === true) count.moved++; else count.waiting++;
+  }
+  for (const credentialId of copies) {
+    const answer = await relayPost(config, '/managed', { action: 'remove-copy', credentialId }, signal);
+    if (answered(answer) && answer.status === 200) { if (answer.json?.removed === true) count.removed++; }
+    else if (answered(answer) && answer.status === 409 && answer.json?.error === 'personal') count.personalKept++;
+    else count.waiting++;
+  }
+  return count;
+}
+
 export async function reportCloud(options: { signal?: AbortSignal } = {}): Promise<ReportSummary> {
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
@@ -1033,11 +1059,16 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
       // Duplicates are merged only while no relay runs: none can then be renewing the copy that goes.
       const probe = await relayCall(await loadConfig(), '/health', { timeoutMs: 2_000, signal: options.signal });
       const moved = await rekeyLegacyAccounts({ mergeDuplicates: !answered(probe) && probe.down });
+      const relayed = await relayOrganizationMoves(await loadConfig(), moved.relayMoves, moved.sameAsManaged, options.signal);
       if (moved.rekeyed || moved.merged) {
         await relayCall(await loadConfig(), '/sync', { method: 'POST', signal: options.signal });
         await forgetDroppedCredentials(moved.dropped);
       }
-      if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || store.rekey) store.rekey = { at: iso(Date.now()), moved: moved.rekeyed + (store.rekey?.moved ?? 0), merged: moved.merged + (store.rekey?.merged ?? 0), waiting: moved.waiting, duplicates: moved.duplicates };
+      const personalKept = moved.personalKept + relayed.personalKept;
+      if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || relayed.moved || relayed.removed || relayed.waiting || personalKept || store.rekey) {
+        const removed = relayed.removed + (store.rekey?.removed ?? 0);
+        store.rekey = { at: iso(Date.now()), moved: moved.rekeyed + relayed.moved + (store.rekey?.moved ?? 0), merged: moved.merged + (store.rekey?.merged ?? 0), waiting: moved.waiting + relayed.waiting, duplicates: moved.duplicates, ...(removed ? { removed } : {}), ...(personalKept ? { personalKept } : {}) };
+      }
     } catch { /* tried again with the next report */ }
     const config = await loadConfig(); const now = Date.now();
     const view = await readRelay(config, store.eventCursor, options.signal);
@@ -1133,7 +1164,8 @@ export async function cloudStatus(): Promise<string> {
   if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
   if (store.logins) lines.push(`  company logins ${store.logins.held ?? 0} held from the server, last asked ${store.logins.at}  ${store.logins.outcome}${store.logins.status && store.logins.status !== 200 ? ` (HTTP ${store.logins.status})` : ''}`);
   // The last offer this PC held an account for (choa 2026-12-03): how many went over by itself.
-  if (store.rekey && (store.rekey.moved || store.rekey.merged || store.rekey.waiting || store.rekey.duplicates)) { const r = store.rekey; lines.push(`  old-form keys  ${r.moved} moved to the current key${r.merged ? `, ${r.merged} duplicate(s) merged` : ''}${r.duplicates ? `, ${r.duplicates} stored twice (left while the relay runs)` : ''}, ${r.waiting} waiting for identity (checked ${r.at})`); }
+  if (store.rekey && (store.rekey.moved || store.rekey.merged || store.rekey.waiting || store.rekey.duplicates || store.rekey.removed)) { const r = store.rekey; lines.push(`  old-form keys  ${r.moved} moved to the current key${r.merged ? `, ${r.merged} duplicate(s) merged` : ''}${r.removed ? `, ${r.removed} removed as a copy of a server-managed account` : ''}${r.duplicates ? `, ${r.duplicates} stored twice (left while the relay runs)` : ''}, ${r.waiting} waiting for identity (checked ${r.at})`); }
+  if (store.rekey?.personalKept) lines.push(`  old-form keys  ${store.rekey.personalKept} kept because marked personal here: the same login as a server-managed account (remove it with teamai accounts if it is not needed)`);
   if (store.logins?.handOver) { const h = store.logins.handOver; lines.push(`  handed over    ${h.handed} of ${h.offered} offered at ${h.at}${h.notHanded ? `, last not handed: ${h.last ?? 'local'}` : ''}`); }
   if (store.logins?.removed) { const r = store.logins.removed; lines.push(`  removed by TeamAI Cloud: ${r.total}${r.at ? ` (last ${r.at})` : ''}${r.personalKept ? `, kept as personal: ${r.personalKept}` : ''}`); }
   if (store.identity?.last) lines.push(`  identity       announced ${store.identity.last.at}  ${store.identity.last.outcome}${store.identity.last.status ? ` (HTTP ${store.identity.last.status})` : ''}`);

@@ -1,3 +1,4 @@
+import { codexAccountId, isOrganizationId } from './auth.js';
 import { rejectedWindow, type SignalLog } from './signals.js';
 import { subscriptionHealthy, type AccountTokenTimes, type LiveAccountStatus, type OAuthCredential, type PersistedState, type ProbeTemplate, type Provider, type QuotaSnapshot, type RefreshErrorKind, type RefreshSweep, type RuntimeAccount, type Shortfall, type StoredAccount } from './types.js';
 
@@ -473,6 +474,8 @@ export class AccountPool {
     // A stopping relay starts no refresh, whoever asks (a draining request, the usage read, the sweep): its
     // answer could land after the last save, and the refresh token it replaced would already be spent.
     if (this.stopping) return;
+    // An account whose files are being removed starts none either: its answer would be thrown away with it.
+    if (account.leaving) return;
     // A new token does not lift an organization's OAuth block: only an answer does.
     // A re-login can replace the credential while this runs; that newer one
     // stays, rather than being overwritten by a result for the old one.
@@ -511,6 +514,17 @@ export class AccountPool {
       if (!under) return this.takeManaged(credentialId, change);
       await under.catch(() => undefined);
     }
+  }
+  // An account about to be removed from this PC (POST /managed `remove-copy`): no renewal of it starts
+  // from now, and one under way is waited out, before its files go, so none lands after the removal and
+  // is thrown away with it. Answers how to let it renew again if the removal is refused; null when this
+  // pool does not hold the account.
+  async holdForRemovalSettled(credentialId: string): Promise<(() => void) | null> {
+    const live = this.accounts.find((a) => a.credentialId === credentialId);
+    if (!live) return null;
+    live.leaving = true;
+    for (let under = this.refreshes.get(credentialId); under; under = this.refreshes.get(credentialId)) await under.catch(() => undefined);
+    return () => { delete live.leaving; };
   }
   // Wait out any renewal still under way for a server-managed (or handed-over) account; true when the
   // pool holds one, so the caller saves before it answers.
@@ -721,6 +735,7 @@ export class AccountPool {
         // each one the server hands out, and an account just handed over must drop the refresh
         // token it held, so it can never renew it again.
         const disk = credentials[account.credentialId]!;
+        AccountPool.takeCorrectedAccount(live, disk);
         // Not while `teamai cloud upload` is handing it over: memory may hold a newer renewal than disk,
         // and that one is what gets uploaded (the relay saves it before answering this sync).
         if (account.managed && !account.managed.uploading && (disk.accessToken !== live.credential.accessToken || live.credential.refreshToken)) {
@@ -840,6 +855,20 @@ export class AccountPool {
     } catch { return false; }
   }
 
+  // rekey.ts corrects a Codex login an older import stored with an OpenAI
+  // organization id (`org-…`) as its account to the ChatGPT account its token
+  // names, in credentials.json; this relay's saves write the credential it holds
+  // back over that file. So the correction is taken from disk into memory: in
+  // place (a renewal under way still lands, and carries it), only from an
+  // organization id, and only to the account this credential's own access token
+  // names. Nothing else on the credential changes.
+  static takeCorrectedAccount(account: RuntimeAccount, disk: OAuthCredential | undefined): void {
+    const held = account.credential;
+    if (account.provider !== 'codex' || !disk || !isOrganizationId(held.accountId) || isOrganizationId(disk.accountId) || codexAccountId(held.accessToken) !== disk.accountId) return;
+    held.accountId = disk.accountId;
+    if (disk.userId) held.userId = disk.userId;
+  }
+
   // Take over any credential on disk that is newer than the one held here.
   // A re-login runs in the TUI process and writes straight to credentials.json;
   // this server never re-read that file for an account it already had, and
@@ -853,6 +882,8 @@ export class AccountPool {
     let adopted = 0;
     for (const account of this.accounts) {
       const fresh = latest[account.credentialId];
+      // Every save runs this on the file it replaces, so a correction rekey.ts wrote is never undone.
+      AccountPool.takeCorrectedAccount(account, fresh);
       // A server-managed account is never renewed here, so the token on disk (written by POST /managed)
       // is always the newer one, whatever its expiry: a save that ran between that write and the pool's
       // sync must take it, not write the old one back over it.
