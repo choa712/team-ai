@@ -252,7 +252,7 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // 'reset' drops the connection, as a relay that is there but does not answer.
 // `onSync` runs when /sync arrives, before it answers: what is on disk while a command is being carried out.
 // `managed` set answers POST /managed with that status instead of the relay's own handler.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 'old' | 404; managed?: number; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 'old' | 404; managed?: number; takesIdentity?: boolean; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
   const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
@@ -268,7 +268,8 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
     await body(req);
     relay.calls.push(`${req.method} ${req.url}`);
     if (req.headers.authorization !== `Bearer ${token}`) { res.writeHead(401).end('{}'); return; }
-    if (url.pathname === '/health') return json(200, { status: 'ok', pid: process.pid });
+    // takesIdentity false answers as a relay older than AccountPool.takeCorrectedAccount.
+    if (url.pathname === '/health') return json(200, { status: 'ok', pid: process.pid, ...(relay.takesIdentity === false ? {} : { takesIdentity: true }) });
     if (url.pathname === '/usage') return relay.usage === null ? json(404, {}) : json(200, relay.usage);
     if (url.pathname === '/events') { if (!relay.events) return json(404, {}); const after = Number(url.searchParams.get('after')); return json(200, { next: relay.events.next, events: relay.events.events.filter((e) => (e as { id: number }).id > after) }); }
     if (url.pathname === '/sync' && req.method === 'POST') {

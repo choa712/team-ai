@@ -17,7 +17,7 @@ import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
-import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
+import { atomicWrite, loadConfig, loadState, paths, removeAccountForCloud, saveConfig, withConfigLock } from './storage.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { EMAIL, maskLabel, redactor } from './redact.js';
 import { canonicalWindowName, windowNameFor } from './signals.js';
@@ -94,8 +94,11 @@ export interface CloudStore {
   // the last answer named that stay because they are marked personal here.
   logins?: { at: string; outcome: string; status?: number; held?: number; handOver?: { at: string; offered: number; handed: number; notHanded: number; last?: string }; removed?: { total: number; at?: string; personalKept: number } };
   // The last pass that moved accounts keyed in the old form to the current key (rekey.ts), and how
-  // many old-form records were still waiting for their identity then.
-  rekey?: { at: string; moved: number; merged: number; waiting: number; duplicates?: number };
+  // many old-form records were still waiting for their identity then. `removed`: Codex records keyed by
+  // an organization id removed so far because their corrected key is a server-managed account's (the
+  // same login, kept twice); `personalKept`: such records the last pass left because they are marked
+  // personal here.
+  rekey?: { at: string; moved: number; merged: number; waiting: number; duplicates?: number; removed?: number; personalKept?: number };
   dropped?: number;
   // Waiting for an administrator to approve this PC (`teamai setup`, 4.10).
   // Deleted, with the announce value, the moment a signed approval is taken.
@@ -960,6 +963,28 @@ function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number,
   for (const event of again) store.events.push({ ...event, seq: nextEventSeq(store, now) });
 }
 
+// Codex records keyed by an organization id whose corrected key a server-managed account holds
+// (rekey.ts): the same login, which the server manages and already handed this PC. Each goes the way
+// the access answer's `remove` takes one off (#27): a running relay removes it under the config lock
+// and refuses while it renews or hands it over, or while it is marked personal; with no relay running
+// the same guarded removal runs here (a relay started meanwhile lets go of it at the /sync after, and
+// its entry then goes, forgetDroppedCredentials). Anything else waits for the next report.
+async function removeSameAsManaged(config: TeamAIConfig, credentialIds: string[], relayDown: boolean, signal?: AbortSignal): Promise<{ removed: number; personalKept: number; waiting: number; dropped: string[] }> {
+  const count = { removed: 0, personalKept: 0, waiting: 0, dropped: [] as string[] };
+  for (const credentialId of credentialIds) {
+    if (relayDown) {
+      const done = await removeAccountForCloud(credentialId);
+      if (done === 'removed') { count.removed++; count.dropped.push(credentialId); } else if (done === 'personal') count.personalKept++; else if (done === 'busy') count.waiting++;
+      continue;
+    }
+    const answer = await relayPost(config, '/managed', { action: 'remove', credentialId }, signal);
+    if (answered(answer) && answer.status === 200) { if (answer.json?.removed === true) count.removed++; }
+    else if (answered(answer) && answer.status === 409 && answer.json?.error === 'personal') count.personalKept++;
+    else count.waiting++;
+  }
+  return count;
+}
+
 export async function reportCloud(options: { signal?: AbortSignal } = {}): Promise<ReportSummary> {
   return withFileLock(lockPath(), async () => {
     const store = await loadCloud();
@@ -975,12 +1000,20 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     try {
       // Duplicates are merged only while no relay runs: none can then be renewing the copy that goes.
       const probe = await relayCall(await loadConfig(), '/health', { timeoutMs: 2_000, signal: options.signal });
-      const moved = await rekeyLegacyAccounts({ mergeDuplicates: !answered(probe) && probe.down });
-      if (moved.rekeyed || moved.merged) {
+      const down = !answered(probe) && probe.down;
+      // A Codex login keyed by an organization id takes its corrected ids in credentials.json, which a
+      // running relay writes back over from memory unless it takes them from disk (`takesIdentity`).
+      const moved = await rekeyLegacyAccounts({ mergeDuplicates: down, correctCredentials: down || (answered(probe) && probe.json?.takesIdentity === true) });
+      const removal = await removeSameAsManaged(await loadConfig(), moved.sameAsManaged, down, options.signal);
+      if (moved.rekeyed || moved.merged || removal.dropped.length) {
         await relayCall(await loadConfig(), '/sync', { method: 'POST', signal: options.signal });
-        await forgetDroppedCredentials(moved.dropped);
+        await forgetDroppedCredentials([...moved.dropped, ...removal.dropped]);
       }
-      if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || store.rekey) store.rekey = { at: iso(Date.now()), moved: moved.rekeyed + (store.rekey?.moved ?? 0), merged: moved.merged + (store.rekey?.merged ?? 0), waiting: moved.waiting, duplicates: moved.duplicates };
+      const personalKept = moved.personalKept + removal.personalKept;
+      if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || removal.removed || personalKept || store.rekey) {
+        const removed = removal.removed + (store.rekey?.removed ?? 0);
+        store.rekey = { at: iso(Date.now()), moved: moved.rekeyed + (store.rekey?.moved ?? 0), merged: moved.merged + (store.rekey?.merged ?? 0), waiting: moved.waiting + removal.waiting, duplicates: moved.duplicates, ...(removed ? { removed } : {}), ...(personalKept ? { personalKept } : {}) };
+      }
     } catch { /* tried again with the next report */ }
     const config = await loadConfig(); const now = Date.now();
     const view = await readRelay(config, store.eventCursor, options.signal);
@@ -1076,7 +1109,8 @@ export async function cloudStatus(): Promise<string> {
   if (store.dropped) lines.push(`  dropped        ${store.dropped} event(s) over the outbox limit`);
   if (store.logins) lines.push(`  company logins ${store.logins.held ?? 0} held from the server, last asked ${store.logins.at}  ${store.logins.outcome}${store.logins.status && store.logins.status !== 200 ? ` (HTTP ${store.logins.status})` : ''}`);
   // The last offer this PC held an account for (choa 2026-12-03): how many went over by itself.
-  if (store.rekey && (store.rekey.moved || store.rekey.merged || store.rekey.waiting || store.rekey.duplicates)) { const r = store.rekey; lines.push(`  old-form keys  ${r.moved} moved to the current key${r.merged ? `, ${r.merged} duplicate(s) merged` : ''}${r.duplicates ? `, ${r.duplicates} stored twice (left while the relay runs)` : ''}, ${r.waiting} waiting for identity (checked ${r.at})`); }
+  if (store.rekey && (store.rekey.moved || store.rekey.merged || store.rekey.waiting || store.rekey.duplicates || store.rekey.removed)) { const r = store.rekey; lines.push(`  old-form keys  ${r.moved} moved to the current key${r.merged ? `, ${r.merged} duplicate(s) merged` : ''}${r.removed ? `, ${r.removed} removed as a copy of a server-managed account` : ''}${r.duplicates ? `, ${r.duplicates} stored twice (left while the relay runs)` : ''}, ${r.waiting} waiting for identity (checked ${r.at})`); }
+  if (store.rekey?.personalKept) lines.push(`  old-form keys  ${store.rekey.personalKept} kept because marked personal here: the same login as a server-managed account (remove it with teamai accounts if it is not needed)`);
   if (store.logins?.handOver) { const h = store.logins.handOver; lines.push(`  handed over    ${h.handed} of ${h.offered} offered at ${h.at}${h.notHanded ? `, last not handed: ${h.last ?? 'local'}` : ''}`); }
   if (store.logins?.removed) { const r = store.logins.removed; lines.push(`  removed by TeamAI Cloud: ${r.total}${r.at ? ` (last ${r.at})` : ''}${r.personalKept ? `, kept as personal: ${r.personalKept}` : ''}`); }
   if (store.identity?.last) lines.push(`  identity       announced ${store.identity.last.at}  ${store.identity.last.outcome}${store.identity.last.status ? ` (HTTP ${store.identity.last.status})` : ''}`);

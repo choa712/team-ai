@@ -235,7 +235,9 @@ export async function runServer(): Promise<void> {
       const healthy = listenersHealthy(servers);
       res.writeHead(healthy ? 200 : 503, { 'content-type': 'application/json' });
       // version: the build this process runs, so doctor and `teamai update` can tell a relay that outlived an update (restart.ts).
-      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid, version: await packageVersion() }));
+      // takesIdentity: this relay takes a Codex account rekey.ts corrected from disk (AccountPool.takeCorrectedAccount);
+      // an older one writes the organization id back, so the collector does not correct one while it runs.
+      res.end(JSON.stringify({ status: healthy ? 'ok' : 'degraded', pid: process.pid, version: await packageVersion(), takesIdentity: true }));
       return;
     }
     // Read-only usage report for other sessions and scripts. Answered before

@@ -211,6 +211,23 @@ form (the account id alone), only to ask the Claude profile which organization
 it belongs to, so the record moves to the current key (`src/rekey.ts`); it never
 renews that token or sends it anywhere else, and an old-form record is never
 handed over.
+A Codex record whose key names an OpenAI organization id (`org-…`, bare or
+`org-…:user-…`, whatever `keyChecked` says) in place of the ChatGPT account is
+old too: an older import took a codex-multi-auth workspace id. Its stored
+access token is decoded locally, with no request and no renewal, for the
+`chatgpt_account_id` (else `account_id`) and user of its auth claim, as TeamAI
+Cloud derives them; the key and the credential's `accountId` move together and
+nothing else on the entry changes. A token that names no ChatGPT account, or
+another user than the key, waits. The credential is written to
+`credentials.json` only while no relay runs or the running relay answers
+`takesIdentity: true` on `/health` (it takes the correction from disk; an older
+relay would write the organization id back). When the corrected key is a
+server-managed account's, the old record is the same login the server already
+manages: it goes through the relay's `POST /managed` `{action: 'remove'}` (with
+no relay, `removeAccountForCloud`), never by editing `config.json` while a relay
+runs; one marked personal here stays and `teamai cloud status` says so. New
+imports always take the account from the token's claim; only a token that names
+none falls back to the file's id.
 Company accounts the server renews reach this PC as access tokens only: the
 collector hands each to the relay's `POST /managed`, and the relay alone writes
 it. The relay never renews such an account (`managed` in `config.json`).
@@ -298,7 +315,7 @@ before speculating; a port conflict is the common cause.
 | `src/supervisor.ts` | Health-based relay process supervision; runs the TeamAI Cloud loop when linked |
 | `src/cloud.ts` | `teamai cloud`: enrollment store (`teamai-cloud.json`), the report, signed answers, commands, the loop |
 | `src/managed-logins.ts` | Server-managed company accounts: the signed `logins/access` ask, its list, its `offer` and its `remove`, `logins/upload` (`teamai cloud upload`, and the offered accounts with `auto`) |
-| `src/rekey.ts` | Accounts keyed in the old form (account id alone) moved to the current key once their identity is known; checked before each report |
+| `src/rekey.ts` | Accounts keyed in the old form (account id alone, or a Codex organization id `org-…` in place of the ChatGPT account) moved to the current key once their identity is known; checked before each report |
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
 | `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |

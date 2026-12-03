@@ -1050,3 +1050,99 @@ test('remove needs the provider to match as well as the provider account id', as
     assert.equal((await removedOf())?.total ?? 0, 0);
   } finally { await done(w); }
 });
+
+// ---------------------------------------------------------------------------
+// Codex records an older import keyed by an OpenAI organization id (`org-…`) instead of the ChatGPT
+// account (rekey.ts). Seen on a real PC on 2026-12-03: `org-…:user-…`, already marked checked, beside the
+// server-managed copy of the same login under `<ChatGPT account>:user-…`. Every id here is made up.
+const ORG = 'org-Fake0rgId0000000000000';
+const CHATGPT = '7f3c2a10-1111-4222-8333-00000000c0de';
+const ORG_KEY = `${ORG}:user-erin`; const CHATGPT_KEY = `${CHATGPT}:user-erin`;
+const earlier = '2026-09-27T01:00:00.000Z';
+
+// Erin's old record, as an older version stored and re-keyed it, plus (optionally) the server's copy.
+async function orgKeyedErin(options: { personal?: boolean; serverCopy?: { serverId: string; token: string; expiresIso: string } } = {}): Promise<{ local: OAuthCredential; server?: OAuthCredential }> {
+  const config = await loadConfig();
+  config.accounts.push({ id: ORG_KEY, provider: 'codex', label: 'erin@example.com', enabled: true, priority: 1, credentialId: 'codex:erin-old', createdAt: earlier, keyChecked: earlier, rekeyedAt: earlier, ...(options.personal ? { ownership: 'personal' as const } : {}) });
+  const local: OAuthCredential = { accessToken: codexToken(CHATGPT, 'user-erin'), refreshToken: `refresh-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 3_600_000, accountId: ORG };
+  const credentials: Record<string, OAuthCredential> = { ...(await loadCredentials()), 'codex:erin-old': local };
+  let server: OAuthCredential | undefined;
+  if (options.serverCopy) {
+    const s = options.serverCopy;
+    config.accounts.push({ id: CHATGPT_KEY, provider: 'codex', label: 'erin@example.com', enabled: true, priority: null, credentialId: `codex:${CHATGPT_KEY}`, createdAt: created, managed: { version: 1, serverId: s.serverId, cloudId: cloudAccountId('codex', CHATGPT_KEY), expiresAt: s.expiresIso, receivedAt: created } });
+    server = { accessToken: s.token, refreshToken: null, expiresAt: Date.parse(s.expiresIso), accountId: CHATGPT, userId: 'user-erin' };
+    credentials[`codex:${CHATGPT_KEY}`] = server;
+  }
+  await saveConfig(config); await saveCredentials(credentials);
+  return { local, ...(server ? { server } : {}) };
+}
+// The Codex account ids the last report named.
+const reportedCodexIds = (w: World): string[] => ((w.cloud.reports.at(-1)!.body.usage as { providers: { codex?: { accounts: Array<{ id: string }> } } }).providers.codex?.accounts ?? []).map((a) => a.id);
+
+test('an organization-keyed Codex record whose corrected key the server manages is removed through the relay; the report names the server\'s account only', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId });
+    const { server } = await orgKeyedErin({ serverCopy: { serverId, token: served.accessToken, expiresIso: served.expiresAt } });
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.ok(w.relay.calls.includes('POST /managed'), 'removed by the relay, which alone writes the tokens');
+    assert.equal(await account('codex:erin-old'), undefined);
+    assert.equal((await loadCredentials())['codex:erin-old'], undefined, 'its tokens leave the disk too');
+    // The server's copy stays as it was handed out.
+    assert.equal((await account(`codex:${CHATGPT_KEY}`))?.managed?.serverId, serverId);
+    assert.equal((await loadCredentials())[`codex:${CHATGPT_KEY}`]!.accessToken, server!.accessToken);
+    for (const other of [CAROL, DAVE]) assert.deepEqual((await loadCredentials())[other.credentialId], w.held[other.credentialId]);
+    const ids = reportedCodexIds(w);
+    assert.ok(ids.includes(cloudAccountId('codex', CHATGPT_KEY)));
+    assert.ok(!ids.includes(cloudAccountId('codex', ORG_KEY)), 'the organization-keyed id is not reported');
+    assert.ok(!w.cloud.reports.at(-1)!.text.includes('org-'));
+    // Dave (personal, Claude, old form, no profile here) waits throughout.
+    assert.match(await cloudStatus(), /old-form keys {2}0 moved to the current key, 1 removed as a copy of a server-managed account, 1 waiting for identity/);
+  } finally { await done(w); }
+});
+
+test('an organization-keyed copy of a server-managed account that is marked personal here stays, and the status says so', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId });
+    const { local } = await orgKeyedErin({ personal: true, serverCopy: { serverId, token: served.accessToken, expiresIso: served.expiresAt } });
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.equal(w.relay.calls.filter((c) => c === 'POST /managed').length, 0, 'nothing is asked of the relay');
+    const kept = (await account('codex:erin-old'))!;
+    assert.deepEqual([kept.id, kept.ownership], [ORG_KEY, 'personal']);
+    assert.deepEqual((await loadCredentials())['codex:erin-old'], local);
+    const status = await cloudStatus();
+    assert.match(status, /old-form keys {2}1 kept because marked personal here: the same login as a server-managed account/);
+    assert.ok(!status.includes('erin@example.com') && !status.includes(local.refreshToken!), 'no address or token in the status');
+  } finally { await done(w); }
+});
+
+test('an organization-keyed record is never handed over, and moves, credential and all, only once the running relay takes the correction', async () => {
+  const w = await world();
+  try {
+    const { local } = await orgKeyedErin();
+    // The server offers the id the old record was reported under; an older relay runs.
+    w.cloud.loginOffer = [offerOf(randomUUID(), 'codex', ORG_KEY)];
+    w.relay.takesIdentity = false;
+    await reportCloud();
+    assert.equal(uploads(w).length, 0, 'the server would refuse it (account_mismatch)');
+    assert.equal((await account('codex:erin-old'))!.id, ORG_KEY);
+    assert.deepEqual((await loadCredentials())['codex:erin-old'], local, 'an older relay would write the organization id back');
+    // Erin, and Dave (personal, Claude, old form, no profile here), who waits throughout.
+    assert.match(await cloudStatus(), /old-form keys {2}0 moved to the current key, 2 waiting for identity/);
+    // A relay that takes it: the key and the credential's account move together, and the relay syncs.
+    w.relay.takesIdentity = true; w.cloud.loginOffer = [];
+    const syncs = w.relay.calls.filter((c) => c === 'POST /sync').length;
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    const moved = (await account('codex:erin-old'))!;
+    assert.deepEqual([moved.id, moved.priority, moved.createdAt, moved.label], [CHATGPT_KEY, 1, earlier, 'erin@example.com']);
+    assert.deepEqual((await loadCredentials())['codex:erin-old'], { ...local, accountId: CHATGPT, userId: 'user-erin' });
+    assert.ok(w.relay.calls.filter((c) => c === 'POST /sync').length > syncs);
+    const ids = reportedCodexIds(w);
+    assert.ok(ids.includes(cloudAccountId('codex', CHATGPT_KEY)) && !ids.includes(cloudAccountId('codex', ORG_KEY)));
+    assert.ok(!w.cloud.reports.at(-1)!.text.includes('org-'));
+    assert.match(await cloudStatus(), /old-form keys {2}1 moved to the current key, 1 waiting for identity/);
+  } finally { await done(w); }
+});

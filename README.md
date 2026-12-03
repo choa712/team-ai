@@ -335,7 +335,8 @@ teamai import claude --from ~/.config/teamclaude.json
 # Import Codex CLI's current file-based login, when present.
 teamai import codex
 
-# Import every account from codex-multi-auth, preserving each selected workspace.
+# Import every account from codex-multi-auth, each keyed by the ChatGPT account its token names
+# (the selected workspace only when the token names none).
 teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json --dry-run
 teamai import codex --from ~/.codex/multi-auth/openai-codex-accounts.json
 ```
@@ -673,6 +674,25 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   accounts` marks one `(old key form: not handed to TeamAI Cloud until moved)`
   and a moved one `(key moved <date>)`; `teamai cloud status` shows
   `old-form keys  N moved to the current key, M waiting for identity`.
+  A Codex record an older import keyed by an OpenAI organization id (`org-…`,
+  a codex-multi-auth workspace id) in place of the ChatGPT account is old too,
+  also as `org-…:user-…` and also when an earlier pass marked it moved: TeamAI
+  Cloud derives the key from the token's ChatGPT account and user, so it could
+  not match the record (its hand-over was refused as `account_mismatch`, and it
+  showed as a second account). The collector reads that account and user from
+  the stored access token (locally, never renewed) and moves the key and the
+  login's account id together; a token that names no ChatGPT account, or
+  another user than the key, waits. The login file is corrected only while no
+  relay runs or the running relay takes the correction from disk (it says so
+  on `/health`), so an older relay cannot write the organization id back. When
+  the corrected key is already a server-managed account's, the old record is
+  the same login kept twice: it is removed the way `remove` removes one (by the
+  relay, under the config lock, waiting while it is renewed or handed over),
+  and the status counts `, N removed as a copy of a server-managed account`.
+  One marked personal here stays, and the status says
+  `old-form keys  N kept because marked personal here: ...`. A Codex import
+  takes the account from the token's claim; only a token that names none falls
+  back to the file's workspace or account id.
 - **Handing an account over (`teamai cloud upload <account>`).** An
   administrator gets a one-time code (`tlu_...`, 10 minutes, one use) from the
   dashboard for an account and this PC, then runs the command on the PC that

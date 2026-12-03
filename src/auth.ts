@@ -45,15 +45,21 @@ export async function importAuth(provider: ProviderId, from?: string): Promise<A
     const accounts = raw.accounts.flatMap((entry) => {
       const data = entry as Record<string, unknown>;
       if (typeof data.accessToken !== 'string') return [];
+      const idToken = typeof data.idToken === 'string' ? data.idToken : undefined;
       const workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
       const selectedIndex = typeof data.currentWorkspaceIndex === 'number' ? data.currentWorkspaceIndex : 0;
       const selected = workspaces[selectedIndex] as Record<string, unknown> | undefined;
-      const accountId = typeof selected?.id === 'string' ? selected.id : typeof data.accountId === 'string' ? data.accountId : null;
+      // The ChatGPT account the token names, as TeamAI Cloud derives it. A codex-multi-auth workspace id
+      // can be an OpenAI organization id (`org-…`), which an older import stored as the account and
+      // TeamAI Cloud cannot match (rekey.ts moves such records). Only a token with no account claim
+      // falls back to the selected workspace or the file's account id, as before: with nothing else to
+      // go on no key is made up, and an `org-…` id kept that way waits in rekey.ts.
+      const accountId = codexAccountId(data.accessToken, idToken) ?? (typeof selected?.id === 'string' ? selected.id : typeof data.accountId === 'string' ? data.accountId : null);
       if (!accountId) return [];
       const label = typeof data.email === 'string' ? data.email : typeof data.accountLabel === 'string' ? data.accountLabel : accountId;
       // Members of one Business/Team workspace share its id; the user in the
       // token tells them apart, as for every other Codex import (accountKey).
-      const userId = codexUserId(data.accessToken, typeof data.idToken === 'string' ? data.idToken : undefined);
+      const userId = codexUserId(data.accessToken, idToken);
       return [{ label, credential: {
         accessToken: data.accessToken,
         refreshToken: typeof data.refreshToken === 'string' ? data.refreshToken : null,
@@ -68,8 +74,9 @@ export async function importAuth(provider: ProviderId, from?: string): Promise<A
   const tokens = (raw.tokens || raw) as Record<string, unknown>;
   if (typeof tokens.access_token !== 'string') throw new Error('Codex access_token is missing');
   const idClaims = decodeJwt(typeof tokens.id_token === 'string' ? tokens.id_token : tokens.access_token);
-  const auth = idClaims['https://api.openai.com/auth'];
-  const accountId = typeof tokens.account_id === 'string' ? tokens.account_id : stringAt(auth, 'chatgpt_account_id') || stringAt(auth, 'account_id');
+  // The token's ChatGPT account first, as TeamAI Cloud derives it; the file's account_id only when the
+  // tokens name none (as before: nothing else to go on, so no key is made up).
+  const accountId = codexAccountId(tokens.access_token, typeof tokens.id_token === 'string' ? tokens.id_token : undefined) ?? (typeof tokens.account_id === 'string' && tokens.account_id ? tokens.account_id : null);
   if (!accountId) throw new Error('Codex account_id is missing');
   const exp = decodeJwt(tokens.access_token).exp;
   const userId = codexUserId(tokens.access_token, typeof tokens.id_token === 'string' ? tokens.id_token : undefined);
@@ -89,6 +96,33 @@ export function grokAccounts(raw: Record<string, unknown>): Array<{ label: strin
   if (!accounts.length) throw new Error('No Grok sign-in found in auth.json (an API key or SSO login cannot be pooled)');
   return accounts;
 }
+
+// The ChatGPT account a Codex token belongs to, read the way TeamAI Cloud reads it
+// (bs-teamai-cloud src/server/logins/provider.ts codexAccountId): the auth
+// claim's `chatgpt_account_id`, else its `account_id`. The access token is read
+// first, as for the user; TeamAI Cloud reads the access token alone, so an id
+// token only fills in for one that names no account. Local, no request.
+export function codexAccountId(accessToken: string, idToken?: string): string | null {
+  for (const token of [accessToken, idToken]) {
+    if (!token) continue;
+    const auth = decodeJwt(token)['https://api.openai.com/auth'];
+    const id = stringAt(auth, 'chatgpt_account_id') || stringAt(auth, 'account_id');
+    if (id) return id;
+  }
+  return null;
+}
+
+// The ChatGPT account and user a Codex token names: what its key is built from
+// (storage.ts accountKey, `account:user`). Null when it names no account.
+export function codexIdentity(accessToken: string, idToken?: string): { accountId: string; userId?: string } | null {
+  const accountId = codexAccountId(accessToken, idToken); if (!accountId) return null;
+  const userId = codexUserId(accessToken, idToken);
+  return { accountId, ...(userId ? { userId } : {}) };
+}
+
+// An OpenAI organization id (`org-…`): what an older import stored as a Codex
+// record's account in place of the ChatGPT account (rekey.ts).
+export const isOrganizationId = (id: string): boolean => id.startsWith('org-');
 
 // The ChatGPT user a Codex token belongs to. The access token is read first so
 // a credential stored without its id_token resolves to the same value later.

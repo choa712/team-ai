@@ -796,3 +796,34 @@ test('a refresh under way stays one refresh when the account\'s key moves meanwh
   assert.equal(pool.refreshesUnderWay, 0, 'and the finished one is not left counted as under way');
   assert.equal(pool.accounts[0]!.credential.accessToken, 'renewed');
 });
+
+test('a Codex account rekey.ts corrected on disk is taken in place: a renewal under way lands with it, and a save never writes the organization id back', async () => {
+  // Made-up ids: the ChatGPT account the token names, and the organization id an older import stored.
+  const chatgpt = '7f3c2a10-1111-4222-8333-00000000c0de'; const org = 'org-Fake0rgId0000000000000';
+  const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const token = (n: number): string => `${b64({ alg: 'none' })}.${b64({ n, 'https://api.openai.com/auth': { chatgpt_account_id: chatgpt, chatgpt_user_id: 'user-a' } })}.sig`;
+  let release: () => void = () => undefined;
+  const p: Provider = { ...provider, refresh: async (c) => { await new Promise<void>((r) => { release = r; }); return { ...c, accessToken: token(2), refreshToken: 'refresh-2', expiresAt: Date.now() + 3_600_000 }; } };
+  const stored = { ...account('a'), id: `${org}:user-a` };
+  const pool = new AccountPool(p, [stored], { 'codex:a': { accessToken: token(1), refreshToken: 'refresh-1', expiresAt: Date.now() - 1, accountId: org } }, state);
+  const live = pool.accounts[0]!; const held = live.credential;
+  const renewing = pool.refresh(live);
+  // rekey.ts moves the key and the credential's account on disk, then POST /sync, while the renewal is under way.
+  pool.sync([{ ...stored, id: `${chatgpt}:user-a` }], { 'codex:a': { ...held, accountId: chatgpt, userId: 'user-a' } });
+  assert.equal(live.credential, held, 'the same object: the renewal under way still lands');
+  assert.deepEqual([live.id, live.credential.accountId, live.credential.userId], [`${chatgpt}:user-a`, chatgpt, 'user-a']);
+  release(); await renewing;
+  assert.deepEqual([live.credential.accessToken, live.credential.refreshToken, live.credential.accountId], [token(2), 'refresh-2', chatgpt], 'renewed, with the corrected account');
+
+  // A relay whose memory still holds the organization id takes the correction from the file a save replaces.
+  const other = new AccountPool(provider, [stored], { 'codex:a': { accessToken: token(3), refreshToken: 'refresh-3', expiresAt: Date.now() + 3_600_000, accountId: org } }, state);
+  assert.equal(other.adoptCredentials({ 'codex:a': { accessToken: token(1), refreshToken: 'refresh-1', expiresAt: Date.now() - 1, accountId: chatgpt, userId: 'user-a' } }), 0, 'not a re-login');
+  assert.deepEqual([other.accounts[0]!.credential.accessToken, other.accounts[0]!.credential.accountId], [token(3), chatgpt], 'its newer token stays; only the account follows the file');
+
+  // Never the other way round, and never to an account the token does not name.
+  other.adoptCredentials({ 'codex:a': { accessToken: token(1), refreshToken: 'refresh-1', expiresAt: null, accountId: org } });
+  assert.equal(other.accounts[0]!.credential.accountId, chatgpt);
+  const third = new AccountPool(provider, [stored], { 'codex:a': { accessToken: token(1), refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000, accountId: org } }, state);
+  third.sync([stored], { 'codex:a': { accessToken: token(1), refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000, accountId: '00000000-2222-4333-8444-000000000000' } });
+  assert.equal(third.accounts[0]!.credential.accountId, org);
+});

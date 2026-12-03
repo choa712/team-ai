@@ -1,3 +1,4 @@
+import { codexAccountId, isOrganizationId } from './auth.js';
 import { rejectedWindow, type SignalLog } from './signals.js';
 import { subscriptionHealthy, type AccountTokenTimes, type LiveAccountStatus, type OAuthCredential, type PersistedState, type ProbeTemplate, type Provider, type QuotaSnapshot, type RefreshErrorKind, type RefreshSweep, type RuntimeAccount, type Shortfall, type StoredAccount } from './types.js';
 
@@ -721,6 +722,7 @@ export class AccountPool {
         // each one the server hands out, and an account just handed over must drop the refresh
         // token it held, so it can never renew it again.
         const disk = credentials[account.credentialId]!;
+        AccountPool.takeCorrectedAccount(live, disk);
         // Not while `teamai cloud upload` is handing it over: memory may hold a newer renewal than disk,
         // and that one is what gets uploaded (the relay saves it before answering this sync).
         if (account.managed && !account.managed.uploading && (disk.accessToken !== live.credential.accessToken || live.credential.refreshToken)) {
@@ -840,6 +842,20 @@ export class AccountPool {
     } catch { return false; }
   }
 
+  // rekey.ts corrects a Codex login an older import stored with an OpenAI
+  // organization id (`org-…`) as its account to the ChatGPT account its token
+  // names, in credentials.json; this relay's saves write the credential it holds
+  // back over that file. So the correction is taken from disk into memory: in
+  // place (a renewal under way still lands, and carries it), only from an
+  // organization id, and only to the account this credential's own access token
+  // names. Nothing else on the credential changes.
+  static takeCorrectedAccount(account: RuntimeAccount, disk: OAuthCredential | undefined): void {
+    const held = account.credential;
+    if (account.provider !== 'codex' || !disk || !isOrganizationId(held.accountId) || isOrganizationId(disk.accountId) || codexAccountId(held.accessToken) !== disk.accountId) return;
+    held.accountId = disk.accountId;
+    if (disk.userId) held.userId = disk.userId;
+  }
+
   // Take over any credential on disk that is newer than the one held here.
   // A re-login runs in the TUI process and writes straight to credentials.json;
   // this server never re-read that file for an account it already had, and
@@ -853,6 +869,8 @@ export class AccountPool {
     let adopted = 0;
     for (const account of this.accounts) {
       const fresh = latest[account.credentialId];
+      // Every save runs this on the file it replaces, so a correction rekey.ts wrote is never undone.
+      AccountPool.takeCorrectedAccount(account, fresh);
       // A server-managed account is never renewed here, so the token on disk (written by POST /managed)
       // is always the newer one, whatever its expiry: a save that ran between that write and the pool's
       // sync must take it, not write the old one back over it.

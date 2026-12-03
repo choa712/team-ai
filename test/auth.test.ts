@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { importAuth } from '../src/auth.js';
+import { accountKey } from '../src/storage.js';
 
 test('imports all OAuth accounts from TeamClaude config without modifying it', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamai-import-')); const path = join(dir, 'teamclaude.json');
@@ -105,4 +106,28 @@ test('imports the xAI sign-in from a Grok auth.json without modifying it, and sk
   assert.equal(await readFile(path, 'utf8'), fixture);
   await writeFile(path, JSON.stringify({ 'https://acme.okta.com::client': { key: 'k', user_id: 'u' } }));
   await assert.rejects(importAuth('grok', path), /No Grok sign-in/);
+});
+
+test('a Codex import keys by the ChatGPT account the token names, never a workspace or file id that is an organization id', async () => {
+  // Made-up ids: the token's ChatGPT account and an OpenAI organization id.
+  const chatgpt = '7f3c2a10-1111-4222-8333-00000000c0de'; const org = 'org-Fake0rgId0000000000000';
+  const jwt = (claims: Record<string, unknown>): string => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
+  const access = jwt({ exp: 100, 'https://api.openai.com/auth': { chatgpt_account_id: chatgpt, chatgpt_user_id: 'user-f' } });
+  const dir = await mkdtemp(join(tmpdir(), 'teamai-import-org-'));
+  // codex-multi-auth: the selected workspace id is the organization (how the 9/27 record came to be).
+  const multi = join(dir, 'openai-codex-accounts.json');
+  await writeFile(multi, JSON.stringify({ version: 1, accounts: [
+    { email: 'f@example.com', accessToken: access, refreshToken: 'rf', expiresAt: 1, accountId: org, currentWorkspaceIndex: 0, workspaces: [{ id: org, name: 'Team', enabled: true }] },
+    // No account in the token: nothing else to go on, so the workspace id is kept as before (rekey.ts waits on it).
+    { email: 'g@example.com', accessToken: 'opaque-access', refreshToken: 'rg', expiresAt: 1, currentWorkspaceIndex: 0, workspaces: [{ id: org, name: 'Team', enabled: true }] },
+  ] }));
+  const imported = await importAuth('codex', multi);
+  assert.deepEqual(imported.map((row) => [row.label, row.credential.accountId, row.credential.userId]), [['f@example.com', chatgpt, 'user-f'], ['g@example.com', org, undefined]]);
+  // Codex CLI's auth.json: the token's claim wins over the file's account_id.
+  const single = join(dir, 'auth.json');
+  await writeFile(single, JSON.stringify({ tokens: { access_token: access, id_token: jwt({ email: 'f@example.com' }), refresh_token: 'rf', account_id: org } }));
+  const [one] = await importAuth('codex', single);
+  assert.deepEqual([one?.credential.accountId, one?.credential.userId], [chatgpt, 'user-f']);
+  // The key those make is the one TeamAI Cloud derives from the token: `<ChatGPT account>:<user>`.
+  assert.equal(accountKey(one!.credential), `${chatgpt}:user-f`);
 });
