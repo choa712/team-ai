@@ -176,7 +176,7 @@ that run; otherwise the old enrollment is put back and the new key waits in
 `teamai-cloud.waiting.json` for the next run of the line. A `setup` killed while
 it waits leaves `teamai-cloud.healing.json`; the next `setup` or report loop puts
 the old enrollment back from it, from whichever step it stopped at. `teamai cloud
-unlink` ends that record and the old enrollment stays aside. Do not move these
+unlink` ends that record and deletes the waiting key; the old enrollment stays aside. Do not move these
 files by hand. An unreachable server, a
 report that goes through, or another server key moves nothing; do not run
 `teamai cloud unlink` first.

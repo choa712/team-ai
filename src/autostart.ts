@@ -237,6 +237,11 @@ function blockValues(xml: string, block: string, exact = false): Array<[string, 
   });
 }
 const listed = (values: Array<[string, string]>): string => values.map(([name, value]) => `${name}=${value}`).sort().join('\n');
+// Every element in one block, empty and self-closing ones too, so a second trigger with nothing in it still counts.
+function blockElements(xml: string, block: string): string {
+  const inner = new RegExp(`<${block}(?:\\s[^>]*)?>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
+  return [...inner.matchAll(/<(\w+)(?:\s[^>]*)?\/?>/g)].map(([, name]) => name!.toLowerCase()).sort().join(',');
+}
 
 // Whether this user's task, as schtasks prints it, is the one `on` would write, as a whole: the same trigger (this
 // user's sign-in, no delay, limit or repetition, no other trigger), the same principal (this user, no stored
@@ -247,7 +252,10 @@ const listed = (values: Array<[string, string]>): string => values.map(([name, v
 // cut its sessions, a time limit would stop it.
 function sameTask(text: string, target: TaskTarget): boolean {
   const written = taskXml(target);
-  for (const block of ['Triggers', 'Principals', 'Actions']) if (listed(blockValues(text, block, block === 'Actions')) !== listed(blockValues(written, block, block === 'Actions'))) return false;
+  for (const block of ['Triggers', 'Principals', 'Actions']) {
+    if (blockElements(text, block) !== blockElements(written, block)) return false;
+    if (listed(blockValues(text, block, block === 'Actions')) !== listed(blockValues(written, block, block === 'Actions'))) return false;
+  }
   const have = new Map(blockValues(text, 'Settings')); const want = new Map(blockValues(written, 'Settings'));
   if (blockValues(text, 'Settings').length !== have.size) return false;
   for (const name of new Set([...have.keys(), ...want.keys()])) {

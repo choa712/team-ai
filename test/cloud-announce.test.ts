@@ -897,7 +897,9 @@ test('a setup killed while it waits leaves a journal; setup and the report loop 
     // Killed before the new key was saved and unlinked then, with nothing in place to delete: the journal still ends.
     await leaveKilled(deadPid);
     await rm(paths().cloud);
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), state.store, { mode: 0o600 });
     assert.equal(await unlinkCloud(), `TeamAI Cloud: not linked; nothing to delete. The enrollment a stopped teamai setup had set aside stays in ${state.asideName} and is not put back.`);
+    assert.equal((await readdir(folder)).includes('teamai-cloud.waiting.json'), false, 'the unapproved key goes with the unlink');
     assert.equal(await recoverHealing(), false);
     assert.equal(await loadCloud(), null);
     assert.equal((await readdir(folder)).includes(state.asideName), true);

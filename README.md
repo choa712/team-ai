@@ -734,8 +734,8 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   move is written down first (`teamai-cloud.healing.json`): a `setup` killed
   while it waits, or a PC restarted then, is put back the same way when `setup`
   or the report loop (`teamai supervise`, `teamai cloud run`) runs next, from
-  whichever step it stopped at. `teamai cloud unlink` ends that record: the old
-  enrollment then stays aside and does not come back. The
+  whichever step it stopped at. `teamai cloud unlink` ends that record and deletes
+  the waiting key: the old enrollment then stays aside and does not come back. The
   new key then waits in `teamai-cloud.waiting.json`, and the next run of the
   line, once the administrator approved it, links with that key instead of
   making a third. It does that once per run, and only while the file still

@@ -267,6 +267,7 @@ test('on: a switched-on task an elevated window registered, which a normal windo
     ['a time limit on the trigger', xml.replace(/(<LogonTrigger>)/, '$1<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>')],
     ['a delay on the trigger', xml.replace(/(<LogonTrigger>)/, '$1<Delay>PT1H</Delay>')],
     ['a second trigger', xml.replace('</Triggers>', '<BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>')],
+    ['an empty second sign-in trigger (any user)', xml.replace('</Triggers>', '<LogonTrigger/></Triggers>')],
     ['a setting on does not write', xml.replace('</Settings>', '<DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter></Settings>')],
     ['a working folder', xml.replace('</Arguments>', '</Arguments><WorkingDirectory>D:\\</WorkingDirectory>')],
     ['--KEEP-RELAY in capitals (the CLI reads only --keep-relay)', xml.replace('--keep-relay', '--KEEP-RELAY')],

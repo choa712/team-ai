@@ -143,8 +143,11 @@ export async function loadCloud(): Promise<CloudStore | null> {
 async function saveCloud(store: CloudStore): Promise<void> { await atomicWrite(paths().cloud, store); }
 // An enrollment removed on purpose (unlink, a signed cleanup) also ends a set-aside in progress: the enrollment set
 // aside then stays where it is, and nothing puts it back over the person's or the server's decision.
-// The journal goes first: a process killed in between leaves an enrollment in place and no set-aside to undo, never the reverse.
-async function removeCloud(): Promise<void> { await rm(besideCloud('healing'), { force: true }); await rm(paths().cloud, { force: true }); }
+// The journal goes first: a process killed in between leaves an enrollment in place and no set-aside to undo, never the
+// reverse. A new key a set-aside left waiting goes too: it was never approved, and a later setup must not pick it up.
+async function removeCloud(): Promise<void> {
+  await rm(besideCloud('healing'), { force: true }); await rm(besideCloud('waiting'), { force: true }); await rm(paths().cloud, { force: true });
+}
 
 function newStore(origin: string, registration?: string): CloudStore {
   const key = newDeviceKey();
@@ -1246,7 +1249,7 @@ export async function unlinkCloud(): Promise<string> {
     // unlinks is not brought back by a later recovery (the enrollment set aside stays in its file).
     const healing = await readHealing();
     if (!store) {
-      await rm(besideCloud('healing'), { force: true });
+      await rm(besideCloud('healing'), { force: true }); await rm(besideCloud('waiting'), { force: true });
       return healing ? `TeamAI Cloud: not linked; nothing to delete. The enrollment a stopped teamai setup had set aside stays in ${basename(healing.aside)} and is not put back.` : 'TeamAI Cloud: not linked; nothing to delete.';
     }
     await removeCloud();
