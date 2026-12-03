@@ -338,10 +338,10 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
   const current = (await loadConfig()).accounts.find((a) => a.credentialId === account.credentialId);
   if (!current) throw new HandOverError(`"${account.label}" 계정이 이 PC 에 없습니다. teamai accounts 로 이름을 확인합니다.`);
   if (current.managed && !current.managed.uploading) throw new HandOverError('이 계정은 이미 서버가 관리합니다.');
-  // An offered account this PC marks personal is never read or sent.
-  if ('auto' in claim && current.ownership === 'personal') throw new HandOverError('개인 계정은 올리지 않습니다.');
   const heldBefore = current.managed?.uploading === true;
-  await markUploading(account.credentialId, true);
+  // An offered account this PC marks personal is never read or sent: checked and marked in one step
+  // under the config lock, and a mark as personal is refused while the account is being handed over.
+  if (!(await markUploading(account.credentialId, true, { skipPersonal: 'auto' in claim }))) throw new HandOverError('auto' in claim ? '개인 계정은 올리지 않습니다.' : `"${account.label}" 계정이 이 PC 에 없습니다. teamai accounts 로 이름을 확인합니다.`);
   let handed = false; let held = heldBefore;
   try {
     // The relay must say it stopped renewing (a 200), or not be running at all: one that does not

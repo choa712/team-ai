@@ -272,10 +272,15 @@ export async function pruneManagedLeftovers(): Promise<number> {
 
 // `teamai cloud upload` marks the account first, so a running relay stops renewing it before its
 // refresh token is read and sent; then either finishes the hand-over or takes the mark back.
-export async function markUploading(credentialId: string, on: boolean): Promise<StoredAccount | null> {
+// `skipPersonal` (the offer, 2026-12-03): an account marked personal is not marked and null comes back.
+// The check and the mark are one step under the config lock, and `teamai ownership ... personal` (and
+// the dashboard's m) refuse an account marked as being handed over, so no personal account can be
+// read and sent by an offer.
+export async function markUploading(credentialId: string, on: boolean, options: { skipPersonal?: boolean } = {}): Promise<StoredAccount | null> {
   return withConfigLock(async () => {
     const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
     if (!account) return null;
+    if (on && options.skipPersonal && account.ownership === 'personal') return null;
     if (on) account.managed = { version: account.managed?.version ?? 0, uploading: true };
     else if (account.managed?.uploading) delete account.managed;
     await saveConfig(config);

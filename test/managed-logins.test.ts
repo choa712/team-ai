@@ -12,7 +12,7 @@ import { AccountPool, ManagedTokenUnavailable } from '../src/account-pool.js';
 import { cloudInternals, cloudStatus, linkCloud, loadCloud, reportCloud } from '../src/cloud.js';
 import { cloudAccountId, type CloudProvider } from '../src/cloud-protocol.js';
 import { pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
-import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, paths, pruneManagedLeftovers, saveConfig, saveCredentials } from '../src/storage.js';
+import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, markUploading, paths, pruneManagedLeftovers, saveConfig, saveCredentials } from '../src/storage.js';
 import { buildUsageReport } from '../src/usage.js';
 import type { OAuthCredential, Provider, StoredAccount, TeamAIConfig } from '../src/types.js';
 import { commandId, fakeCloud, fakeRelay, inSeconds, type FakeCloud, type FakeRelay } from './cloud-fake.js';
@@ -683,5 +683,18 @@ test('logins.sync asks for the list at once, whatever the five minutes say, and 
     w.cloud.commands = [w.cloud.signSync(c, inSeconds(300))];
     await reportCloud();
     assert.deepEqual((await loadCloud())!.commands.filter((x) => x.id === c).map((x) => [x.result, x.reason]), [['failed', 'local_error']]);
+  } finally { await done(w); }
+});
+
+test('an offered account is checked for personal and marked as being handed over in one step', async () => {
+  const w = await world();
+  try {
+    // Dave is personal: not marked, so nothing of his is read.
+    assert.equal(await markUploading(DAVE.credentialId, true, { skipPersonal: true }), null);
+    assert.equal((await account(DAVE.credentialId))!.managed, undefined);
+    // Alice is not: marked, and a mark as personal now meets managed.uploading (the CLI and the dashboard refuse it).
+    assert.equal((await markUploading(ALICE.credentialId, true, { skipPersonal: true }))?.managed?.uploading, true);
+    await markUploading(ALICE.credentialId, false);
+    assert.equal((await account(ALICE.credentialId))!.managed, undefined);
   } finally { await done(w); }
 });

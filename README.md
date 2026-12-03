@@ -630,6 +630,9 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   formed is ignored whole (the list in the same answer still applies), and
   nothing that is not offered is ever sent. After a hand-over the list is
   asked for again at once, and it decides whether this PC keeps the account.
+  While an account is being handed over (or held after an unknown outcome),
+  `teamai ownership ... personal` and the dashboard's `m` refuse to mark it
+  personal, so a personal account is never read for an offer.
   `teamai cloud status` shows how many of the last offer went over and the
   last refusal (`handed over 1 of 2 offered at ..., last not handed: 409
   already_used`).
