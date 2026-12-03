@@ -13,8 +13,8 @@
 // every answer and every command with the key pinned at enrollment. Only a
 // signed answer changes anything here: deleting acknowledged events and
 // results, carrying out commands, setting events aside.
-import { readdir, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readdir, readFile, rename, rm } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
 import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
@@ -367,8 +367,8 @@ export async function announceIdentity(options: { force?: boolean; signal?: Abor
   }, LOCK_WAIT_MS);
 }
 
-// What to do when the server released this PC. setupCloud clears the old link itself when the line is the same, so no unlink comes first.
-export const RELEASED_FIX = '관리자에게 확인합니다. 다시 써야 하면 관리자가 알린 teamai setup 한 줄을 다시 실행합니다. 이 PC 에 남은 예전 등록은 setup 이 지우고 다시 알립니다';
+// What to do when the server released this PC. setupCloud sets the old link aside itself when the line is the same, so no unlink comes first.
+export const RELEASED_FIX = '관리자에게 확인합니다. 다시 써야 하면 관리자가 알린 teamai setup 한 줄을 다시 실행합니다. 이 PC 에 남은 예전 등록은 setup 이 옆에 옮겨 두고 다시 알립니다';
 
 // What each result means and what to do, one Korean line each (plan 13,
 // D-043, D-354). The first seven are the plan's table for `teamai doctor`.
@@ -479,15 +479,16 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     const again = await announceIdentity({ force: true, signal: options.signal, readHost });
     if (again && typeof again === 'object' && again.outcome !== 'approved') {
       // The administrator released this device on the dashboard and the person runs the install line again: one
-      // unsigned 410 proves nothing, so a report is sent too, and only when that also answers 410 is the old link
-      // cleared here (as `teamai cloud unlink` does) and the same line announced again with a new key, in this run.
-      // The origin and the server key already matched above; an unreachable server or any other answer clears nothing.
+      // unsigned 410 proves nothing, so a report is sent too, and only when that also answers 410 is the old
+      // enrollment set aside (setAsideReleased: moved whole, never deleted) and the same line announced again with
+      // a new key, in this run. The origin and the server key already matched above; an unreachable server or any
+      // other answer sets nothing aside.
       if (again.outcome === 'gone' && !options.healed) {
         let confirmed = false;
         try { confirmed = (await reportCloud({ signal: options.signal })).outcome === 'gone'; } catch { /* not confirmed */ }
-        if (confirmed && !options.signal?.aborted) {
-          log('서버에서 이 PC 의 장비 등록이 해제돼 있어, 이 PC 에 남은 예전 등록을 지우고 같은 설치 한 줄로 다시 알립니다.');
-          await unlinkCloud();
+        const aside = confirmed && !options.signal?.aborted ? await setAsideReleased(store) : null;
+        if (aside) {
+          log(`서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지 않고 ${basename(aside)} 로 옮겨 둔 뒤 같은 설치 한 줄로 다시 알립니다.`);
           return setupCloud({ ...options, healed: true });
         }
       }
@@ -1102,6 +1103,24 @@ export async function cloudStatus(): Promise<string> {
   lines.push(recent.length ? '  commands (latest first):' : '  commands       none received');
   for (const c of recent) lines.push(`    ${c.at}  ${printable(c.kind)}${c.provider ? ` ${c.provider}` : ''}${c.account ? ` ${c.account}` : ''} → ${c.result}${c.reason ? ` (${c.reason})` : ''}`);
   return lines.join('\n');
+}
+
+// setupCloud's recovery once the announce and a report both answered 410. Those answers are unsigned (4.7), so
+// nothing is deleted on them: the enrollment file is moved aside whole (device key, queued events and results, its
+// 0600 mode) beside itself, and moving it back undoes this. Under the lock, and only while the file still holds the
+// very enrollment that was asked about with the report's 410 recorded: an enrollment another run made meanwhile, or
+// one a later report found taken again, is left alone. Returns the file it moved to, or null when nothing moved.
+export async function setAsideReleased(asked: CloudStore): Promise<string | null> {
+  try {
+    return await withFileLock(lockPath(), async () => {
+      const store = await loadCloud();
+      const same = store?.collectorId !== undefined && store.collectorId === asked.collectorId && store.publicKey === asked.publicKey && store.origin === asked.origin && store.serverFingerprint === asked.serverFingerprint;
+      if (!same || !store?.gone) return null;
+      const aside = `${paths().cloud.replace(/\.json$/i, '')}.released-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+      await rename(paths().cloud, aside);
+      return aside;
+    }, LOCK_WAIT_MS);
+  } catch { return null; }
 }
 
 // Deletes the enrollment and the device key here. In phase 1 the server has

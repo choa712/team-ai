@@ -208,6 +208,20 @@ export async function autostartPresent(options: AutostartOptions = {}): Promise<
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
 }
 
+// A value from the task's XML or from a command line, compared with quotes, entities, spacing and case aside.
+const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+// Whether this user's task, as schtasks prints it, is switched on and is the one `on` would write: one action that
+// runs this conhost.exe with these arguments (this node.exe, this checkout, `supervise --keep-relay`, this data
+// folder), at limited rights. A task that runs anything else (plain `supervise` would take over a relay and cut
+// its sessions) is not used.
+function sameTask(text: string, target: TaskTarget): boolean {
+  if (/<Enabled>\s*false\s*<\/Enabled>/i.test(text) || (text.match(/<Exec>/gi) ?? []).length !== 1) return false;
+  if (!/<RunLevel>\s*LeastPrivilege\s*<\/RunLevel>/i.test(text)) return false;
+  const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1]; const args = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
+  return command !== undefined && args !== undefined && plain(command) === plain(target.conhost) && plain(args) === plain(taskArguments(target));
+}
+
 // For restart.ts: whether the process with this command line is this user's task's own copy, for this data folder.
 // The task's arguments (after conhost's --headless) must be what the process runs, quotes and case aside, and
 // the data folder the task names (--teamai-home, or none) must be the one this window uses: a supervise started
@@ -222,7 +236,6 @@ export async function taskRunsProcess(commandLine: string | null, options: Autos
     if (queried.code !== 0 || /<Enabled>\s*false\s*<\/Enabled>/i.test(text)) return false;
     const written = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
     if (!written) return false;
-    const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
     // The program the task runs must be the conhost.exe autostartOn writes: a task whose program was changed
     // (or points nowhere) may not bring the supervise back, so this one is not stopped for it.
     const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1];
@@ -335,9 +348,11 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   // /F replaces this user's task: running `on` again leaves one task, with this install's paths.
   const created = await withTaskFile(taskXml(target), (file) => changing(options, run, schtasks, ['/Create', '/TN', name, '/XML', file, '/F']) ?? Promise.reject(new Error(`${STOPPED} 등록하지 않았습니다`)));
   if (created.code !== 0) {
-    // A task an elevated window registered for this user cannot be replaced from a normal window. If it is
-    // there and switched on, it already starts supervise at sign-in: use it as it is instead of failing.
-    if (await taskState(run, env, name).catch(() => 'absent' as const) === 'on') {
+    // A task an elevated window registered for this user cannot be replaced from a normal window. When it is
+    // switched on and runs exactly what this one would (sameTask), it already starts this supervise at sign-in:
+    // use it as it is instead of failing. Any other task is not started.
+    const existing = await run(schtasks, ['/Query', '/TN', name, '/XML']).catch(() => null);
+    if (existing?.code === 0 && sameTask(existing.out.replace(/\0/g, ''), target)) {
       // Started the same way as a task just registered (startNow), so a supervise started by hand still gets the task's copy behind it.
       const kept = `작업 스케줄러에 "${TASK_LABEL}" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)`;
       if (options.start === false) return { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] };

@@ -17,7 +17,7 @@ import { recordedServerPid, runningPid } from './runtime.js';
 import { loadState, paths } from './storage.js';
 import { recordedSupervisorPid, reportingPid } from './supervisor.js';
 import type { TeamAIConfig } from './types.js';
-import { isStale, restartStale, runningBuilds, staleLines, stopRelayIfIdle, type IdleStop, type Running } from './restart.js';
+import { restartStale, runningBuilds, staleLines, type Running } from './restart.js';
 import { installedVersion, installRoot, updateNotice } from './update.js';
 import { packageVersion } from './version.js';
 
@@ -232,16 +232,16 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
 }
 
 // `teamai doctor --fix`: does what doctor's lines say and is safe to do without a person, then doctor looks again.
-// - A relay on another build: stopped only when it says it relays no request and renews no token (POST /stop-if-idle).
-//   One a supervise runs goes through restartStale, as after `teamai update`; one nothing supervises is stopped, and
-//   the sign-in task (Windows) or the next teamai command starts the installed build.
-// - Windows without the sign-in task: `teamai autostart on`; a task an elevated window made is used as it is.
+// - A relay or supervise on another build: restartStale, as after `teamai update`. It restarts only what the sign-in
+//   task or login item brings back and only once the relay says it relays no request and renews no token; a relay
+//   nothing supervises is left running and named, since sessions open on it would find no relay before the next prompt.
+// - Windows without the sign-in task: `teamai autostart on`; a task an elevated window made is used as it is only when
+//   it runs exactly what `on` would write.
 // - A link the server released: doctor has no announce value (it is deleted once approved), so it says to run the
-//   administrator's setup line again; setup then clears the old link and announces in the same run.
+//   administrator's setup line again; setup then sets the old link aside and announces in the same run.
 // Nothing else is changed. Plain `teamai doctor` stays read-only.
 export interface FixOptions {
-  installed?: string; builds?: () => Promise<Running>;
-  stopIfIdle?: (pid: number) => Promise<IdleStop>;
+  installed?: string;
   restart?: (installed: string) => Promise<string[]>;
   platform?: NodeJS.Platform;
   autostartPresent?: () => Promise<boolean | null>;
@@ -250,24 +250,18 @@ export interface FixOptions {
 export async function fixDoctor(found: DoctorLine[], options: FixOptions = {}): Promise<string[]> {
   const out: string[] = [];
   const installed = options.installed ?? await installedVersion(await installRoot());
-  const running = await (options.builds ?? runningBuilds)();
-  if (isStale(running.relay, installed) || isStale(running.supervisor, installed)) {
-    if (running.relay && !running.supervisor) {
-      const asked = await (options.stopIfIdle ?? ((pid: number) => stopRelayIfIdle(pid, false)))(running.relay.pid);
-      if (asked.kind === 'stopped') out.push(`[고침] 중계: 처리 중인 요청이 없어 옛 빌드 중계(pid ${running.relay.pid})를 멈췄습니다. 다음에 teamai 명령이나 로그인 작업이 설치된 빌드(${installed})로 띄웁니다`);
-      else if (asked.kind === 'busy') out.push(`[그대로] 중계: 처리 중인 요청이 ${asked.inflight}개라 옛 빌드 중계를 멈추지 않았습니다. 요청이 끝난 뒤 teamai doctor --fix 를 다시 실행합니다`);
-      else if (asked.kind === 'refreshing') out.push('[그대로] 중계: 계정 토큰을 갱신하는 중이라 멈추지 않았습니다. 잠시 뒤 teamai doctor --fix 를 다시 실행합니다');
-      else out.push(`[그대로] 중계: 옛 빌드 중계(pid ${running.relay.pid})가 처리 중인 요청이 없는지 답하지 않아 멈추지 않았습니다. 열린 세션이 없을 때 teamai restart 를 실행합니다`);
-    } else for (const line of await (options.restart ?? ((v: string) => restartStale({ installed: v, changed: false })))(installed)) out.push(`[중계] ${line}`);
-  }
+  for (const line of await (options.restart ?? ((v: string) => restartStale({ installed: v, changed: false })))(installed)) out.push(`[중계] ${line}`);
   const platform = options.platform ?? process.platform;
   if (platform === 'win32' && await (options.autostartPresent ?? autostartPresent)() === false) {
-    try { for (const line of (await (options.autostartOn ?? (() => autostartOn({ start: true })))()).lines) out.push(`[고침] 로그인 작업: ${line}`); }
+    try {
+      const result = await (options.autostartOn ?? (() => autostartOn({ start: true })))();
+      for (const line of result.lines) out.push(`${result.ok ? '[고침]' : '[그대로]'} 로그인 작업: ${line}`);
+    }
     catch (error) { out.push(`[그대로] 로그인 작업: ${(error as Error).message}. 관리자에게 이 줄을 전합니다`); }
   }
   if (found.some((line) => line.area === 'TeamAI Cloud' && RELEASED.test(line.text))) {
-    out.push('[할 일] TeamAI Cloud: 서버에서 이 PC 의 등록이 해제돼 있습니다. 관리자가 알린 teamai setup 한 줄을 다시 실행하면 이 PC 의 예전 등록을 지우고 같은 줄로 다시 알립니다');
+    out.push('[할 일] TeamAI Cloud: 서버에서 이 PC 의 등록이 해제돼 있습니다. 관리자가 알린 teamai setup 한 줄을 다시 실행하면 이 PC 의 예전 등록을 옆에 옮겨 두고 같은 줄로 다시 알립니다');
   }
-  if (!out.length) out.push('[고침] 저절로 고칠 것이 없습니다');
+  if (!out.length) out.push('[안내] 저절로 고칠 것이 없습니다');
   return out;
 }

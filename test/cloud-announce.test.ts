@@ -5,11 +5,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, runCloudLoop, setupCloud, unlinkCloud, type SetupOptions } from '../src/cloud.js';
+import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, runCloudLoop, setAsideReleased, setupCloud, unlinkCloud, type CloudStore, type SetupOptions } from '../src/cloud.js';
 import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
 import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
@@ -665,7 +665,7 @@ test('a cloud-run record counts only for a live process that started before it w
   } finally { child.kill(); await done(w); }
 });
 
-test('setup clears a link the server released only when the announce and a report both answer 410, then announces again in the same run', async () => {
+test('setup sets aside a link the server released only when the announce and a report both answer 410, then announces again in the same run', async () => {
   const w = await world();
   try {
     assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
@@ -684,17 +684,47 @@ test('setup clears a link the server released only when the announce and a repor
     w.cloud.announceAnswers.push(() => ({ status: 502, body: { error: 'bad_gateway' } }));
     assert.deepEqual(await setupWith(w).run(), { ok: true, outcome: 'already-linked' });
     assert.equal((await loadCloud())!.publicKey, before.publicKey);
-    // Released on the dashboard: the announce and a report both answer 410. The old link is cleared and the same line announced with a new key.
+    // Released on the dashboard: the announce and a report both answer 410. The old enrollment is moved aside whole, not deleted, and the same line announced with a new key.
     w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
     w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
     const healed = setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } });
     assert.deepEqual(await healed.run(), { ok: true, outcome: 'approved' });
-    assert.ok(healed.lines.includes('서버에서 이 PC 의 장비 등록이 해제돼 있어, 이 PC 에 남은 예전 등록을 지우고 같은 설치 한 줄로 다시 알립니다.'), healed.lines.join('\n'));
+    assert.ok(healed.lines.some((l) => /^서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지 않고 teamai-cloud\.released-[0-9TZ-]+\.json 로 옮겨 둔 뒤 같은 설치 한 줄로 다시 알립니다\.$/.test(l)), healed.lines.join('\n'));
     assert.ok(healed.lines.some((l) => l.startsWith('승인됐습니다.')), healed.lines.join('\n'));
     const after = (await loadCloud())!;
     assert.notEqual(after.publicKey, before.publicKey, 'a new device key');
     assert.equal(after.announce, undefined);
+    const kept = (await readdir(dirname(paths().cloud))).filter((f) => f.startsWith('teamai-cloud.released-'));
+    assert.equal(kept.length, 1);
+    const old = JSON.parse(await readFile(join(dirname(paths().cloud), kept[0]!), 'utf8')) as CloudStore;
+    assert.equal(old.publicKey, before.publicKey, 'the old device key is kept beside it');
+    assert.equal(old.collectorId, before.collectorId);
     assert.equal((await readFile(paths().cloud, 'utf8')).includes(VALUE), false);
     for (const secret of w.secrets) assert.equal(healed.lines.join('\n').includes(secret), false);
+  } finally { await done(w); }
+});
+
+test('setAsideReleased moves only the enrollment that was asked about, and only with the report\'s 410 recorded', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const asked = (await loadCloud())!;
+    const write = (store: CloudStore): Promise<void> => writeFile(paths().cloud, JSON.stringify(store), { mode: 0o600 });
+    const aside = (): Promise<string[]> => readdir(dirname(paths().cloud)).then((files) => files.filter((f) => f.startsWith('teamai-cloud.released-')));
+    // No 410 recorded (a report went through since): left as it is.
+    assert.equal(await setAsideReleased(asked), null);
+    assert.deepEqual(await aside(), []);
+    // Another run replaced it meanwhile (another key): left as it is, even with a 410 recorded.
+    await write({ ...asked, publicKey: 'b'.repeat(43), gone: new Date().toISOString() });
+    assert.equal(await setAsideReleased(asked), null);
+    assert.equal((await loadCloud())!.publicKey, 'b'.repeat(43));
+    assert.deepEqual(await aside(), []);
+    // The very enrollment, with the 410 recorded: moved whole, nothing deleted.
+    await write({ ...asked, gone: new Date().toISOString() });
+    const moved = await setAsideReleased(asked);
+    assert.ok(moved);
+    assert.equal(await loadCloud(), null);
+    assert.equal((JSON.parse(await readFile(moved, 'utf8')) as CloudStore).privateKey, asked.privateKey);
+    assert.deepEqual(await aside(), [moved.slice(dirname(paths().cloud).length + 1)]);
   } finally { await done(w); }
 });

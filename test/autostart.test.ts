@@ -246,9 +246,23 @@ test('on: a switched-on task an elevated window registered, which a normal windo
   s = elevated();
   assert.deepEqual(await autostartOn({ ...windows(s), start: false }), { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] });
   assert.equal(s.calls.some((c) => c.args[0] === '/Run'), false);
-  // Switched off, it would not start TeamAI: the failure is said as before.
-  s = elevated(); s.tasks.set(TASK, made.tasks.get(TASK)!.replaceAll('<Enabled>true</Enabled>', '<Enabled>false</Enabled>'));
-  await assert.rejects(autostartOn(windows(s)), /를 등록하지 못했습니다 \(schtasks 종료 코드 1: ERROR: Access is denied\.\)/);
+  // Anything but the task `on` would write is neither used nor started: switched off, plain `supervise` (it would
+  // take over a running relay and cut its sessions), another node.exe or data folder, elevated, or a second action.
+  const xml = made.tasks.get(TASK)!;
+  const others: Array<[string, string]> = [
+    ['switched off', xml.replaceAll('<Enabled>true</Enabled>', '<Enabled>false</Enabled>')],
+    ['plain supervise', xml.replace(' supervise --keep-relay', ' supervise')],
+    ['another node.exe', xml.replace('C:\\Program Files\\nodejs\\node.exe', 'D:\\node\\node.exe')],
+    ['another data folder', xml.replace(' --keep-relay', ' --keep-relay --teamai-home &quot;D:\\other&quot;')],
+    ['elevated', xml.replace('<RunLevel>LeastPrivilege</RunLevel>', '<RunLevel>HighestAvailable</RunLevel>')],
+    ['a second action', xml.replace('</Exec>', '</Exec>\n    <Exec><Command>C:\\Windows\\System32\\cmd.exe</Command></Exec>')],
+  ];
+  for (const [what, other] of others) {
+    assert.notEqual(other, xml, what);
+    s = elevated(); s.tasks.set(TASK, other);
+    await assert.rejects(autostartOn(windows(s)), /를 등록하지 못했습니다 \(schtasks 종료 코드 1: ERROR: Access is denied\.\)/, what);
+    assert.equal(s.calls.some((c) => c.args[0] === '/Run'), false, what);
+  }
 });
 
 test('off: deletes the task; absent, it succeeds and deletes nothing', async () => {

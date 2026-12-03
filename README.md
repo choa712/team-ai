@@ -316,12 +316,15 @@ leaves the task, since supervise also runs the relay. To uninstall, run
 
 Run `on` (and `setup`) from a normal window, not one opened as administrator.
 A task an elevated window registered for you cannot be replaced from a normal
-one (`schtasks` answers with exit code 1). When that task is there and switched
-on, `on` uses it as it is instead of failing: it prints `작업 스케줄러에 "TeamAI
-Supervise" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로
-씁니다)` and starts it as above. Switched off, it fails as before; delete it
-from an elevated window (`teamai autostart off` there) and run `on` again from a
-normal one.
+one (`schtasks` answers with exit code 1). When that task is switched on and
+runs exactly what `on` would write (one action, this `conhost.exe`, this
+`node.exe` and checkout, `supervise --keep-relay`, the same data folder,
+limited rights), `on` uses it as it is instead of failing: it prints `작업
+스케줄러에 "TeamAI Supervise" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시
+쓰지 못해 그대로 씁니다)` and starts it as above. Any other task (switched off,
+plain `supervise`, other paths) is neither used nor started, and `on` fails as
+before; delete it from an elevated window (`teamai autostart off` there) and run
+`on` again from a normal one.
 
 On macOS and Linux `autostart` creates nothing: `status` shows the
 `com.teamai.proxy` LaunchAgent above if there is one, and `on` and `off` print
@@ -594,7 +597,7 @@ over with `teamai cloud upload`. Nothing else is read from `credentials.json`.
 ```bash
 teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
 teamai doctor           # install, relay, logins and TeamAI Cloud; one Korean line per problem with what to run
-teamai doctor --fix     # then fix what needs no person (an idle old relay, a missing sign-in task) and look again
+teamai doctor --fix     # then fix what needs no person (an old-build relay with no request in flight, a missing sign-in task) and look again
 teamai cloud link <enrollment string> --url https://teamai.example.com
 teamai cloud push       # send one report now
 teamai cloud status     # link or approval state, last report, device and server key fingerprints, commands received
@@ -717,12 +720,15 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   once. When the server released this PC (an administrator unlinked it on the
   dashboard), the same install line is enough: when that announce answers
   unlinked (410), a report sent at once answers 410 too, and the line's `--url`
-  and `--server-key` are the ones stored, `setup` prints `서버에서 이 PC 의 장비
-  등록이 해제돼 있어, 이 PC 에 남은 예전 등록을 지우고 같은 설치 한 줄로 다시
-  알립니다.`, clears the old link as `teamai cloud unlink` does, and announces
-  with a new key in the same run, waiting for approval as on a new PC. It does
-  that once per run. A server it cannot reach, a report the server still takes,
-  another server or another server key clears nothing. A report that fails there does not fail `setup`; it prints `teamai
+  and `--server-key` are the ones stored, `setup` moves the old enrollment aside
+  and announces with a new key in the same run, waiting for approval as on a new
+  PC. It prints `서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지
+  않고 teamai-cloud.released-<time>.json 로 옮겨 둔 뒤 같은 설치 한 줄로 다시
+  알립니다.`. The 410s are unsigned, so nothing is deleted: that file is the old
+  `teamai-cloud.json` whole (device key, queued events and results), and moving
+  it back undoes this. It does that once per run, and only while the file still
+  holds the enrollment it asked about. A server it cannot reach, a report the
+  server still takes, another server or another server key moves nothing. A report that fails there does not fail `setup`; it prints `teamai
   cloud push` to send it again. Last, `setup` says whether anything goes on
   reporting: reports go every minute only while `teamai supervise` or `teamai
   cloud run` runs (`cloud run` names itself in `$TEAMAI_HOME/cloud-run/<pid>.json`
@@ -751,8 +757,8 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
 - **Unsigned answers.** Only the approval is signed. Waiting (202), rejected
   (403), unlinked (410) and the limits (429, 503) store and delete nothing; they
   only move the next ask. A 403 or 410 never deletes the key: only a signed
-  cleanup command, `teamai cloud unlink`, or `teamai setup` run again with the
-  same line after both the announce and a report answered 410 does. `Retry-After` is followed up to
+  cleanup command or `teamai cloud unlink` does (`setup` above only moves it
+  aside). `Retry-After` is followed up to
   an hour; missing, unreadable or longer means the usual interval, and every
   wait gets 0-30% more at random so held-back PCs do not return together. A 400
   that names any of the three identification values (PC name, OS, MAC
@@ -779,12 +785,12 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   address: the identification values are counted, and the device key
   fingerprint is shown. It exits with 1 when any line is a problem.
   `teamai doctor` changes nothing. `teamai doctor --fix` then does what needs no
-  person and looks again: a relay on another build is stopped only when it says
-  it relays no request and renews no token (one `supervise` runs goes through
-  the same restart as `teamai update`; one nothing supervises is stopped, and
-  the sign-in task or the next `teamai` command starts the installed build), and
-  on Windows a missing sign-in task is registered and started (`teamai autostart
-  on`). Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
+  person and looks again: a relay or supervise on another build goes through the
+  same restart as `teamai update` (only once the relay says it relays no request
+  and renews no token, and only what the login item or sign-in task brings back;
+  a relay nothing supervises is left running and named, since sessions open on
+  it would find no relay), and on Windows a missing sign-in task is registered
+  and started (`teamai autostart on`). Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
   (for you): a PC the server released gets `[할 일]` with the install line to run
   again, since the announce value is deleted once approved and doctor cannot
   announce without it. It exits with 1 when a problem is left.
