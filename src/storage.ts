@@ -165,6 +165,11 @@ export async function upsertAccount(provider: ProviderId, label: string, credent
 
 async function upsertLocked(provider: ProviderId, label: string, credential: OAuthCredential, options: { personal?: boolean }): Promise<StoredAccount> {
   const config = await loadConfig();
+  // A hand-over under way reads one of this provider's refresh tokens and may send it. Which account a
+  // sign-in lands on is known only after the legacy lookups, which may renew a stored token; so while
+  // any of this provider's accounts is being handed over (seconds, 5 minutes at most), a sign-in or
+  // import of that provider waits for it to end, before anything is looked up or renewed.
+  if (config.accounts.some((a) => a.provider === provider && handingNow(a))) throw new Error('TeamAI Cloud 로 이 공급사의 계정을 넘기는 중입니다. 1분 뒤 다시 로그인합니다.');
   const credentials = await loadCredentials();
   const key = accountKey(credential);
   const existing = config.accounts.find((a) => a.provider === provider && a.id === key) || await legacyAccount(config, credentials, provider, label, credential);
@@ -175,9 +180,6 @@ async function upsertLocked(provider: ProviderId, label: string, credential: OAu
   account.label = label || account.label;
   // A sign-in or import now: the cloud reads it to see a re-login clear a refused refresh.
   account.loggedInAt = new Date().toISOString();
-  // A hand-over under way reads this account's refresh token and may send it: a new login now would be
-  // read and sent in its place, or spent by its finish. Refused until it ends.
-  if (handingNow(existing)) throw new Error('이 계정은 지금 TeamAI Cloud 로 넘기는 중입니다. 1분 뒤 다시 로그인합니다.');
   if (options.personal) account.ownership = 'personal';
   // A sign-in releases an account held by an upload whose result was not known: renewing it here is
   // this sign-in's own login, not the refresh token the server may hold.

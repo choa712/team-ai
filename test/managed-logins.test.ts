@@ -712,6 +712,7 @@ test('a sign-in or import of an account being handed over is refused until the h
     await reportCloud();
     w.relay.onSync = undefined;
     assert.match(String(refused), /넘기는 중입니다/);
+    // Refused before anything is looked up or renewed: no legacy lookup ran and the files hold what they held.
     // The login that went is the one the PC held when the hand-over began; the refused import changed nothing.
     assert.equal(uploads(w)[0]!.body.refreshToken, w.held[ALICE.credentialId]!.refreshToken);
     assert.equal((await account(ALICE.credentialId))!.ownership, undefined);
