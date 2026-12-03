@@ -1360,16 +1360,24 @@ test('a server account the answer drops is not deduplicated: its records go the 
   } finally { await done(w); }
 });
 
-test('a copy marked personal here is refused by the relay and counted apart', async () => {
+test('a copy marked personal here is refused by the relay, counted apart, and never takes the server\'s token, so it stays personal', async () => {
   const w = await world();
   try {
-    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 24 });
-    const held = await holdCopies(serverId, [oldCopy(served.expiresAt, { ownership: 'personal' }), newCopy(served.expiresAt)]);
+    // Listed first, as the old record is: the new token must still land on the record kept.
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 25 });
+    const expires = new Date(Date.now() + 3_000_000).toISOString();
+    const personal = oldCopy(expires, { ownership: 'personal' });
+    const held = await holdCopies(serverId, [personal, newCopy(expires)]);
     w.cloud.loginList = [served];
-    await reportCloud();
-    assert.equal((await account(OLD_COPY))?.ownership, 'personal');
-    assert.deepEqual((await loadCredentials())[OLD_COPY], held[OLD_COPY]);
-    assert.deepEqual(await duplicatesOf(), { total: 0, personalKept: 1 });
+    for (const pass of ['first', 'second']) {
+      await reportCloud();
+      const old = (await account(OLD_COPY))!;
+      assert.deepEqual([old.ownership, old.managed?.version, old.managed?.cloudId], ['personal', 24, personal.cloudId], `${pass} pass: the personal copy is not written over`);
+      assert.deepEqual((await loadCredentials())[OLD_COPY], held[OLD_COPY], `${pass} pass: it keeps its own token`);
+      assert.deepEqual([(await account(NEW_COPY))?.managed?.version, (await loadCredentials())[NEW_COPY]!.accessToken], [25, served.accessToken], `${pass} pass: the record kept has the new token`);
+      assert.deepEqual(await duplicatesOf(), { total: 0, personalKept: 1 });
+      await lastAskedAgo(5 * 60_000 + 1_000);
+    }
     assert.match(await cloudStatus(), /duplicate company logins removed: 0, kept as personal: 1/);
   } finally { await done(w); }
 });
