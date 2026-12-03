@@ -314,6 +314,19 @@ that relay stops, it starts and supervises its own. `teamai cloud unlink`
 leaves the task, since supervise also runs the relay. To uninstall, run
 `teamai autostart off` before `scripts\install.cmd -Uninstall`.
 
+Run `on` (and `setup`) from a normal window, not one opened as administrator.
+A task an elevated window registered for you cannot be replaced from a normal
+one (`schtasks` answers with exit code 1). When that task is switched on and
+runs exactly what `on` would write (one action, this `conhost.exe`, this
+`node.exe` and checkout, `supervise --keep-relay`, the same data folder,
+limited rights, at your own sign-in, with the same settings: no time limit,
+runs on battery, restart on failure), `on` uses it as it is instead of failing: it prints `작업
+스케줄러에 "TeamAI Supervise" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시
+쓰지 못해 그대로 씁니다)` and starts it as above. Any other task (switched off,
+plain `supervise`, other paths) is neither used nor started, and `on` fails as
+before; delete it from an elevated window (`teamai autostart off` there) and run
+`on` again from a normal one.
+
 On macOS and Linux `autostart` creates nothing: `status` shows the
 `com.teamai.proxy` LaunchAgent above if there is one, and `on` and `off` print
 the steps.
@@ -371,7 +384,7 @@ teamai usage [--json] [--redact partial|full|none]       # quota per account and
 teamai ownership codex user@example.com personal          # or: company; what TeamAI Cloud is told
 teamai setup --url https://teamai.example.com --server-key <fingerprint> --announce <value>   # the install line; see "TeamAI Cloud"
 teamai autostart on|off|status                             # Windows: start teamai supervise at sign-in; see "Starting at sign-in on Windows"
-teamai doctor                                              # install, updates, relay, logins, TeamAI Cloud: one line per problem
+teamai doctor [--fix]                                      # install, updates, relay, logins, TeamAI Cloud: one line per problem (--fix: fix what is safe, look again)
 teamai update [--check]                                    # move to choa712/team-ai main and rebuild; see "Updating"
 teamai --version                                           # this build: package version + commit
 teamai cloud link <enrollment string> --url https://teamai.example.com
@@ -586,6 +599,7 @@ over with `teamai cloud upload`. Nothing else is read from `credentials.json`.
 ```bash
 teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
 teamai doctor           # install, relay, logins and TeamAI Cloud; one Korean line per problem with what to run
+teamai doctor --fix     # then fix what needs no person (an old-build relay with no request in flight, a missing sign-in task) and look again
 teamai cloud link <enrollment string> --url https://teamai.example.com
 teamai cloud push       # send one report now
 teamai cloud status     # link or approval state, last report, device and server key fingerprints, commands received
@@ -741,7 +755,29 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   supervise` or `teamai doctor` takes the approval first, `setup` reads the
   saved link and finishes as approved. On a PC that is already linked, `setup`
   says so, announces the identification values again and sends a report at
-  once. A report that fails there does not fail `setup`; it prints `teamai
+  once. When the server released this PC (an administrator unlinked it on the
+  dashboard), the same install line is enough: when that announce answers
+  unlinked (410), a report sent at once answers 410 too, and the line's `--url`
+  and `--server-key` are the ones stored, `setup` moves the old enrollment aside
+  and announces with a new key in the same run, waiting for approval as on a new
+  PC. It prints `서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지
+  않고 teamai-cloud.released-<time>.json 로 옮겨 둔 뒤 같은 설치 한 줄로 다시
+  알립니다.`. The 410s are unsigned, so nothing is deleted: that file is the old
+  `teamai-cloud.json` whole (device key, queued events and results). The new key
+  replaces it only on an approval the pinned server key signed in that run;
+  waiting past the 10 minutes, a refusal or Ctrl-C puts the old enrollment back
+  (`이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다…`), so 410s
+  from something in between cannot leave the PC unlinked once they stop. The
+  move is written down first (`teamai-cloud.healing.json`): a `setup` killed
+  while it waits, or a PC restarted then, is put back the same way when `setup`
+  or the report loop (`teamai supervise`, `teamai cloud run`) runs next, from
+  whichever step it stopped at. `teamai cloud unlink` ends that record and deletes
+  the waiting key: the old enrollment then stays aside and does not come back. The
+  new key then waits in `teamai-cloud.waiting.json`, and the next run of the
+  line, once the administrator approved it, links with that key instead of
+  making a third. It does that once per run, and only while the file still
+  holds the enrollment it asked about. A server it cannot reach, a report the
+  server still takes, another server or another server key moves nothing. A report that fails there does not fail `setup`; it prints `teamai
   cloud push` to send it again. Last, `setup` says whether anything goes on
   reporting: reports go every minute only while `teamai supervise` or `teamai
   cloud run` runs (`cloud run` names itself in `$TEAMAI_HOME/cloud-run/<pid>.json`
@@ -770,7 +806,8 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
 - **Unsigned answers.** Only the approval is signed. Waiting (202), rejected
   (403), unlinked (410) and the limits (429, 503) store and delete nothing; they
   only move the next ask. A 403 or 410 never deletes the key: only a signed
-  cleanup command or `teamai cloud unlink` does. `Retry-After` is followed up to
+  cleanup command or `teamai cloud unlink` does (`setup` above only moves it
+  aside). `Retry-After` is followed up to
   an hour; missing, unreadable or longer means the usual interval, and every
   wait gets 0-30% more at random so held-back PCs do not return together. A 400
   that names any of the three identification values (PC name, OS, MAC
@@ -796,6 +833,17 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   even while the attempts are fresh. It prints no token, key, full account address or MAC
   address: the identification values are counted, and the device key
   fingerprint is shown. It exits with 1 when any line is a problem.
+  `teamai doctor` changes nothing. `teamai doctor --fix` then does what needs no
+  person and looks again: a relay or supervise on another build goes through the
+  same restart as `teamai update` (only once the relay says it relays no request
+  and renews no token, and only what the login item or sign-in task brings back;
+  a relay nothing supervises is left running and named, since sessions open on
+  it would find no relay), and on a linked Windows PC a missing sign-in task is
+  registered and started (`teamai autostart on`); a task you switched off in Task
+  Scheduler stays off. Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
+  (for you): a PC the server released gets `[할 일]` with the install line to run
+  again, since the announce value is deleted once approved and doctor cannot
+  announce without it. It exits with 1 when a problem is left.
 - **Enrolling with a code.** An administrator issues a one-time enrollment string on the
   dashboard (valid 15 minutes). `link` makes an Ed25519 device key, proves it
   holds both the code and the key, and pins the server's command key only if

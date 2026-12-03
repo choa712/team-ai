@@ -191,7 +191,7 @@ async function windowsTarget(options: AutostartOptions, env: NodeJS.ProcessEnv, 
 // full list, which only fails in the second case, tells them apart. Anything
 // else throws. The XML is read only for its ASCII markup, whatever code page or
 // UTF-16 it comes in (NULs dropped); the paths in it are never read back.
-type TaskState = 'on' | 'off' | 'absent';
+export type TaskState = 'on' | 'off' | 'absent';
 async function taskState(run: Runner, env: NodeJS.ProcessEnv, name: string): Promise<TaskState> {
   const schtasks = system32(env, 'schtasks.exe');
   const queried = await run(schtasks, ['/Query', '/TN', name, '/XML']);
@@ -201,11 +201,68 @@ async function taskState(run: Runner, env: NodeJS.ProcessEnv, name: string): Pro
   throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 가 있는지 묻지 못했습니다 (schtasks 종료 코드 ${listed.code}${detail(listed)})`);
 }
 
+// For doctor --fix: whether this user's task is there and on, switched off (the person's choice), or missing; null off
+// Windows, or when it cannot be told.
+export async function autostartTaskState(options: AutostartOptions = {}): Promise<TaskState | null> {
+  if ((options.platform ?? process.platform) !== 'win32') return null;
+  const env = options.env ?? process.env; const run = options.run ?? runProgram;
+  try { return await taskState(run, env, taskName(await userSid(run, env))); } catch { return null; }
+}
+
 // For doctor: whether this user's task will start TeamAI at sign-in (false when it is missing or switched off); null off Windows, or when it cannot be told.
 export async function autostartPresent(options: AutostartOptions = {}): Promise<boolean | null> {
   if ((options.platform ?? process.platform) !== 'win32') return null;
   const env = options.env ?? process.env; const run = options.run ?? runProgram;
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
+}
+
+// A value from the task's XML or from a command line, compared with quotes, entities, spacing and case aside.
+const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+// What Task Scheduler takes for a setting a definition leaves out (schtasks may print a stored task with or without them).
+const SCHEDULER_DEFAULTS: Record<string, string> = {
+  multipleinstancespolicy: 'ignorenew', disallowstartifonbatteries: 'true', stopifgoingonbatteries: 'true', allowhardterminate: 'true',
+  startwhenavailable: 'false', runonlyifnetworkavailable: 'false', stoponidleend: 'true', restartonidle: 'false', duration: 'pt10m',
+  waittimeout: 'pt1h', allowstartondemand: 'true', enabled: 'true', hidden: 'false', runonlyifidle: 'false', waketorun: 'false',
+  executiontimelimit: 'pt72h', priority: '7', disallowstartonremoteappsession: 'false', useunifiedschedulingengine: 'false',
+};
+// Every value in one block of a task's XML (Triggers, Principals, Settings, Actions), in order, as compared:
+// entities read and the ends trimmed; any case and spacing except in the action (`exact`), where both are the
+// program's own (--KEEP-RELAY is not --keep-relay to the CLI, and spaces inside quotes are part of a path).
+function blockValues(xml: string, block: string, exact = false): Array<[string, string]> {
+  const inner = new RegExp(`<${block}(?:\\s[^>]*)?>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
+  return [...inner.matchAll(/<(\w+)(?:\s[^>]*)?>([^<]*)<\/\1>/g)].map(([, name, value]) => {
+    const read = value!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim();
+    return [name!.toLowerCase(), exact ? read : read.replace(/\s+/g, ' ').toLowerCase()];
+  });
+}
+const listed = (values: Array<[string, string]>): string => values.map(([name, value]) => `${name}=${value}`).sort().join('\n');
+// Every element in one block, empty and self-closing ones too, so a second trigger with nothing in it still counts.
+function blockElements(xml: string, block: string): string {
+  const inner = new RegExp(`<${block}(?:\\s[^>]*)?>([\\s\\S]*?)</${block}>`, 'i').exec(xml)?.[1] ?? '';
+  return [...inner.matchAll(/<(\w+)(?:\s[^>]*)?\/?>/g)].map(([, name]) => name!.toLowerCase()).sort().join(',');
+}
+
+// Whether this user's task, as schtasks prints it, is the one `on` would write, as a whole: the same trigger (this
+// user's sign-in, no delay, limit or repetition, no other trigger), the same principal (this user, no stored
+// password, limited rights), every setting the same (one left out read as the scheduler's default: no time limit,
+// runs on battery, one copy, restart on failure), and one action running this conhost.exe with these arguments
+// (this node.exe, this checkout, `supervise --keep-relay`, this data folder) exactly as written, quotes, case and
+// spacing kept, since `on` writes them the same way every time. A task that differs anywhere is not used: plain `supervise` would take over a relay and
+// cut its sessions, a time limit would stop it.
+function sameTask(text: string, target: TaskTarget): boolean {
+  const written = taskXml(target);
+  for (const block of ['Triggers', 'Principals', 'Actions']) {
+    if (blockElements(text, block) !== blockElements(written, block)) return false;
+    if (listed(blockValues(text, block, block === 'Actions')) !== listed(blockValues(written, block, block === 'Actions'))) return false;
+  }
+  const have = new Map(blockValues(text, 'Settings')); const want = new Map(blockValues(written, 'Settings'));
+  if (blockValues(text, 'Settings').length !== have.size) return false;
+  for (const name of new Set([...have.keys(), ...want.keys()])) {
+    const now = have.get(name) ?? SCHEDULER_DEFAULTS[name];
+    if (now === undefined || now !== (want.get(name) ?? SCHEDULER_DEFAULTS[name])) return false;
+  }
+  return true;
 }
 
 // For restart.ts: whether the process with this command line is this user's task's own copy, for this data folder.
@@ -222,7 +279,6 @@ export async function taskRunsProcess(commandLine: string | null, options: Autos
     if (queried.code !== 0 || /<Enabled>\s*false\s*<\/Enabled>/i.test(text)) return false;
     const written = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(text)?.[1];
     if (!written) return false;
-    const plain = (value: string): string => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/"/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
     // The program the task runs must be the conhost.exe autostartOn writes: a task whose program was changed
     // (or points nowhere) may not bring the supervise back, so this one is not stopped for it.
     const command = /<Command>([\s\S]*?)<\/Command>/i.exec(text)?.[1];
@@ -334,7 +390,19 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   const target = await windowsTarget(options, env, run); const name = taskName(target.sid);
   // /F replaces this user's task: running `on` again leaves one task, with this install's paths.
   const created = await withTaskFile(taskXml(target), (file) => changing(options, run, schtasks, ['/Create', '/TN', name, '/XML', file, '/F']) ?? Promise.reject(new Error(`${STOPPED} 등록하지 않았습니다`)));
-  if (created.code !== 0) throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
+  if (created.code !== 0) {
+    // A task an elevated window registered for this user cannot be replaced from a normal window. When it is
+    // switched on and runs exactly what this one would (sameTask), it already starts this supervise at sign-in:
+    // use it as it is instead of failing. Any other task is not started.
+    const existing = await run(schtasks, ['/Query', '/TN', name, '/XML']).catch(() => null);
+    if (existing?.code === 0 && sameTask(existing.out.replace(/\0/g, ''), target)) {
+      // Started the same way as a task just registered (startNow), so a supervise started by hand still gets the task's copy behind it.
+      const kept = `작업 스케줄러에 "${TASK_LABEL}" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)`;
+      if (options.start === false) return { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] };
+      return startNow(kept, options, run, schtasks, name);
+    }
+    throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
+  }
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
   return startNow(registered, options, run, schtasks, name);
