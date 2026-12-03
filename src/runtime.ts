@@ -391,7 +391,10 @@ function landManaged(pools: AccountPool[], req: import('node:http').IncomingMess
     // If the files cannot be written, memory goes back as it was: a refused landing changes nothing.
     const undo: Array<() => void> = [];
     let answer: Awaited<ReturnType<typeof serveManaged>>;
-    try { answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }, (credentialId) => pools.some((pool) => pool.isRefreshing(credentialId))); }
+    try {
+      answer = await serveManaged(req, async (credentialId, change) => { for (const pool of pools) { const back = await pool.takeManagedSettled(credentialId, change); if (back) undo.push(back); } }, (credentialId) => pools.some((pool) => pool.isRefreshing(credentialId)),
+        async (credentialId) => { for (const pool of pools) { const back = await pool.holdForRemovalSettled(credentialId); if (back) undo.push(back); } });
+    }
     catch (error) { for (const back of undo) back(); throw error; }
     if (answer.status !== 200) { for (const back of undo) back(); return answer; }
     await applyFiles(pools);
@@ -496,9 +499,10 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // credentialId } for an organization-keyed Codex record to move (both rekey.ts). The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
 // server answer, but a shape is cheap to check. `land` updates the pools' memory before the files;
-// `renewing` says whether a pool is renewing an account's token now.
+// `renewing` says whether a pool is renewing an account's token now; `leave` stops the pools renewing an
+// account about to be removed and waits out a renewal under way.
 type Landing = (credentialId: string, change: { accessToken?: string; expiresAt?: number | null; managed: NonNullable<import('./types.js').StoredAccount['managed']> }) => Promise<void>;
-export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined, renewing: (credentialId: string) => boolean = () => false): Promise<{ status: number; body: unknown; note: string }> {
+export async function serveManaged(req: import('node:http').IncomingMessage, land: Landing = async () => undefined, renewing: (credentialId: string) => boolean = () => false, leave: (credentialId: string) => Promise<void> = async () => undefined): Promise<{ status: number; body: unknown; note: string }> {
   const parts: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 64 * 1024) return { status: 413, body: { error: 'too_large' }, note: '' }; parts.push(Buffer.from(chunk as Buffer)); }
   let value: Record<string, unknown>;
@@ -537,7 +541,9 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
   // 400 and the record waits.
   if (value.action === 'remove-copy') {
     if (!text(value.credentialId, 300)) return bad;
-    if (renewing(value.credentialId)) return { status: 409, body: { error: 'busy' }, note: '' };
+    // No renewal of it starts from here and one under way is waited out, before the files go: one landing
+    // after the removal would be thrown away. A refusal below lets it renew again (landManaged undoes).
+    await leave(value.credentialId);
     const done = await removeAccountForCloud(value.credentialId, sameAsManagedNow);
     if (done === 'personal' || done === 'busy' || done === 'changed') return { status: 409, body: { error: done }, note: '' };
     return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An old Codex record of an account TeamAI Cloud manages was removed from this PC' : '' };

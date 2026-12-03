@@ -827,3 +827,25 @@ test('a Codex account rekey.ts corrected on disk is taken in place: a renewal un
   third.sync([stored], { 'codex:a': { accessToken: token(1), refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000, accountId: '00000000-2222-4333-8444-000000000000' } });
   assert.equal(third.accounts[0]!.credential.accountId, org);
 });
+
+test('an account about to be removed starts no renewal, and one under way is waited out first; a refused removal lets it renew again', async () => {
+  let calls = 0; let release: () => void = () => undefined;
+  const p: Provider = { ...provider, refresh: async (c) => { calls++; await new Promise<void>((r) => { release = r; }); return { ...c, accessToken: `renewed-${calls}` }; } };
+  const pool = new AccountPool(p, [account('a')], { 'codex:a': { ...credential('a'), expiresAt: Date.now() - 1 } }, state);
+  const live = pool.accounts[0]!;
+  const renewing = pool.refresh(live);
+  let held: (() => void) | null = null; let settled = false;
+  const hold = pool.holdForRemovalSettled('codex:a').then((undo) => { held = undo; settled = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(settled, false, 'waits for the renewal under way');
+  release(); await renewing; await hold;
+  assert.equal(live.credential.accessToken, 'renewed-1');
+  // Held: a sweep or a 401 starts nothing now.
+  await pool.refresh(live, true);
+  assert.deepEqual([calls, pool.refreshesUnderWay], [1, 0]);
+  // The removal was refused: it renews again.
+  held!();
+  const again = pool.refresh(live, true); release(); await again;
+  assert.deepEqual([calls, live.credential.accessToken], [2, 'renewed-2']);
+  assert.equal(await pool.holdForRemovalSettled('codex:missing'), null);
+});

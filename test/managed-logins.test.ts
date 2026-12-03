@@ -1168,7 +1168,10 @@ test('an old copy is removed only by a relay that checks again under the lock th
     // since the collector decided, and the record stays, the only login left.
     const withCopy = await readFile(paths().config, 'utf8');
     const config = await loadConfig(); config.accounts = config.accounts.filter((a) => a.credentialId !== `codex:${CHATGPT_KEY}`); await saveConfig(config);
-    const ask = () => serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove-copy', credentialId: 'codex:erin-old' }))]) as unknown as IncomingMessage);
+    // The relay holds the record's renewals first (`leave`), while its files are still all there.
+    const left: string[] = [];
+    const ask = () => serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove-copy', credentialId: 'codex:erin-old' }))]) as unknown as IncomingMessage, undefined, undefined,
+      async (credentialId) => { left.push(credentialId); assert.ok((await loadCredentials())[credentialId], 'held before anything is removed'); });
     const refused = await ask();
     assert.deepEqual([refused.status, refused.body], [409, { error: 'changed' }]);
     await intact('the server\'s copy is gone');
@@ -1179,5 +1182,6 @@ test('an old copy is removed only by a relay that checks again under the lock th
     assert.equal(await account('codex:erin-old'), undefined);
     assert.equal((await loadCredentials())['codex:erin-old'], undefined);
     assert.ok((await account(`codex:${CHATGPT_KEY}`))?.managed);
+    assert.deepEqual(left, ['codex:erin-old', 'codex:erin-old']);
   } finally { await done(w); }
 });

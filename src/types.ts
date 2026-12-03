@@ -214,6 +214,8 @@ export interface RuntimeAccount extends StoredAccount {
   // Taken off config.json while a request was under way: kept until that request ends, never picked
   // again, and its credential is not written back to credentials.json.
   draining?: boolean;
+  // Leaving this PC (POST /managed `remove-copy`, rekey.ts): no renewal of it starts while its files go.
+  leaving?: boolean;
   usage: number | null;
   resetsAt: number | null;
   cooldownUntil: number | null;

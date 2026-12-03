@@ -702,9 +702,10 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   answering, or an older one, the record waits. When
   the corrected key is already a server-managed account's, the old record is
   the same login kept twice: the running relay removes it the way `remove`
-  removes one (under the config lock, waiting while it is renewed or handed
-  over), after checking under that lock that the server's copy is still there;
-  with no relay answering it waits. The status counts
+  removes one (under the config lock; it first stops renewing the record and
+  waits out a renewal under way, and waits while it is handed over), after
+  checking under that lock that the server's copy is still there; with no
+  relay answering it waits. The status counts
   `, N removed as a copy of a server-managed account`.
   One marked personal here stays, and the status says
   `old-form keys  N kept because marked personal here: ...`. A Codex import

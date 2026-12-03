@@ -474,6 +474,8 @@ export class AccountPool {
     // A stopping relay starts no refresh, whoever asks (a draining request, the usage read, the sweep): its
     // answer could land after the last save, and the refresh token it replaced would already be spent.
     if (this.stopping) return;
+    // An account whose files are being removed starts none either: its answer would be thrown away with it.
+    if (account.leaving) return;
     // A new token does not lift an organization's OAuth block: only an answer does.
     // A re-login can replace the credential while this runs; that newer one
     // stays, rather than being overwritten by a result for the old one.
@@ -512,6 +514,17 @@ export class AccountPool {
       if (!under) return this.takeManaged(credentialId, change);
       await under.catch(() => undefined);
     }
+  }
+  // An account about to be removed from this PC (POST /managed `remove-copy`): no renewal of it starts
+  // from now, and one under way is waited out, before its files go, so none lands after the removal and
+  // is thrown away with it. Answers how to let it renew again if the removal is refused; null when this
+  // pool does not hold the account.
+  async holdForRemovalSettled(credentialId: string): Promise<(() => void) | null> {
+    const live = this.accounts.find((a) => a.credentialId === credentialId);
+    if (!live) return null;
+    live.leaving = true;
+    for (let under = this.refreshes.get(credentialId); under; under = this.refreshes.get(credentialId)) await under.catch(() => undefined);
+    return () => { delete live.leaving; };
   }
   // Wait out any renewal still under way for a server-managed (or handed-over) account; true when the
   // pool holds one, so the caller saves before it answers.

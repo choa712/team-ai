@@ -250,9 +250,10 @@ relay answering, or one older than that action, the record waits. When the
 corrected key is a
 server-managed account's, the old record is the same login the server already
 manages: only the running relay removes it (`POST /managed`
-`{action: 'remove-copy'}`), the way `remove` does, after checking again under the
-config lock that the server's copy is still there and the record is still that
-login; with no relay answering, or one older than that action, it waits. Never
+`{action: 'remove-copy'}`), the way `remove` does: it first stops renewing the
+record and waits out a renewal under way, then checks again under the config
+lock that the server's copy is still there and the record is still that login;
+with no relay answering, or one older than that action, it waits. Never
 remove it by editing `config.json`. One marked personal here stays and `teamai
 cloud status` says so. New
 imports always take the account from the token's claim; only a token that names
