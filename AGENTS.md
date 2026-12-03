@@ -199,9 +199,12 @@ on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
 deletes the device key and cannot be undone (re-enrolling needs a new code):
 run it only when the user asks. `teamai supervise` also reports when the device
 is linked. The collector reads `credentials.json` for one thing only: the
-refresh token of a company account the server's signed access answer offers
-(`offer`) and this PC is signed in to itself, which it hands over with
-`"auto": true` (choa 2026-12-03). It never reads or sends a personal account
+refresh token and current access token of a company account the server's
+signed access answer offers (`offer`) and this PC is signed in to itself,
+which it hands over with `"auto": true` (choa 2026-12-03). The access token
+goes along so the server can check whose login it is before it renews
+anything; one with less than 2 minutes left is not sent, and the account goes
+on a later ask once the relay has renewed it. It never reads or sends a personal account
 (`teamai ownership ... personal`) or one not offered; keep it that way.
 It also reads the stored access token of an account still keyed in the old
 form (the account id alone), only to ask the Claude profile which organization

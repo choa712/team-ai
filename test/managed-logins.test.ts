@@ -11,7 +11,7 @@ import test from 'node:test';
 import { AccountPool, ManagedTokenUnavailable } from '../src/account-pool.js';
 import { cloudInternals, cloudStatus, linkCloud, loadCloud, reportCloud } from '../src/cloud.js';
 import { cloudAccountId, type CloudProvider } from '../src/cloud-protocol.js';
-import { pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
+import { accessLastsForHandOver, pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
 import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, markUploading, paths, pruneManagedLeftovers, saveConfig, saveCredentials, setHandingPollMs, upsertAccount } from '../src/storage.js';
 setHandingPollMs(20);
 import { buildUsageReport } from '../src/usage.js';
@@ -563,7 +563,7 @@ test('an offered company account this PC is signed in to goes over by itself, wi
     assert.equal((await reportCloud()).outcome, 'sent');
     const sent = uploads(w);
     assert.equal(sent.length, 1);
-    assert.deepEqual(sent[0]!.body, { auto: true, accountId: serverId, refreshToken: w.held[ALICE.credentialId]!.refreshToken }, 'no code, the server\'s account id, the refresh token once');
+    assert.deepEqual(sent[0]!.body, { auto: true, accountId: serverId, refreshToken: w.held[ALICE.credentialId]!.refreshToken, accessToken: w.held[ALICE.credentialId]!.accessToken }, 'no code, the server\'s account id, the refresh token once and the current access token');
     // Asked again right after the hand-over: the access token arrives in the same report.
     assert.equal(accessAsks(w).length, 2);
     const stored = (await account(ALICE.credentialId))!;
@@ -621,7 +621,8 @@ test('a refused hand-over leaves the account renewing here, and it goes again on
     w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
     const refusals: Array<{ status: number; body: unknown }> = [
       { status: 409, body: { error: 'not_offered' } }, { status: 409, body: { error: 'already_used' } },
-      { status: 409, body: { error: 'upload_in_progress' } }, { status: 429, body: { error: 'rate_limited' } },
+      { status: 409, body: { error: 'upload_in_progress' } }, { status: 409, body: { error: 'access_token_needed' } },
+      { status: 429, body: { error: 'rate_limited' } },
     ];
     for (const refusal of refusals) {
       w.cloud.loginAnswers.push(() => undefined, (request) => (request.kind === 'upload' ? refusal : undefined));
@@ -648,6 +649,38 @@ test('a refused hand-over leaves the account renewing here, and it goes again on
     w.cloud.loginAnswers.push(() => undefined, (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; });
     await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
     assert.deepEqual([(await account(ALICE.credentialId))!.managed?.serverId, (await account(ALICE.credentialId))!.managed?.uploading], [serverId, undefined]);
+  } finally { await done(w); }
+});
+
+test('an offered account whose access token ends within 2 minutes waits; once the relay renews it, it goes with that token', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    // 90 seconds left: nothing goes, nothing is marked, the login stays as it was.
+    const ending = { ...w.held, [ALICE.credentialId]: { ...w.held[ALICE.credentialId]!, expiresAt: Date.now() + 90_000 } };
+    await saveCredentials(ending);
+    assert.equal((await reportCloud()).outcome, 'sent');
+    assert.equal(uploads(w).length, 0, 'no upload with an access token about to end');
+    assert.equal((await account(ALICE.credentialId))!.managed, undefined);
+    assert.deepEqual((await loadCredentials())[ALICE.credentialId], ending[ALICE.credentialId]);
+    assert.deepEqual([(await loadCloud())!.logins?.handOver?.notHanded, (await loadCloud())!.logins?.handOver?.last], [1, 'local access_expiring']);
+    // No expiry stored at all counts as ending too.
+    await saveCredentials({ ...w.held, [ALICE.credentialId]: { ...w.held[ALICE.credentialId]!, expiresAt: null } });
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 0);
+    // Renewed by the relay (a new access token, an hour left): still offered, so it goes, with that token.
+    const renewed = { ...w.held, [ALICE.credentialId]: { ...w.held[ALICE.credentialId]!, accessToken: `access-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 3_600_000 } };
+    await saveCredentials(renewed);
+    w.cloud.loginAnswers.push(
+      () => undefined,
+      (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId, version: 1 })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; },
+    );
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 1);
+    assert.deepEqual(uploads(w)[0]!.body, { auto: true, accountId: serverId, refreshToken: renewed[ALICE.credentialId]!.refreshToken, accessToken: renewed[ALICE.credentialId]!.accessToken });
+    assert.equal(accessLastsForHandOver(Date.now() + 120_000 + 5_000), true);
+    assert.equal(accessLastsForHandOver(Date.now() + 119_000), false);
   } finally { await done(w); }
 });
 
@@ -682,7 +715,7 @@ test('an account still keyed in the old form is never handed over; once its key 
     await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
     assert.equal((await account(erin.credentialId))!.id, 'acct-erin:org-7');
     assert.equal(uploads(w).length, 1);
-    assert.deepEqual(uploads(w)[0]!.body, { auto: true, accountId: serverId, refreshToken: held[erin.credentialId]!.refreshToken });
+    assert.deepEqual(uploads(w)[0]!.body, { auto: true, accountId: serverId, refreshToken: held[erin.credentialId]!.refreshToken, accessToken: held[erin.credentialId]!.accessToken });
     assert.match(await cloudStatus(), /old-form keys {2}1 moved to the current key, 1 waiting for identity/);
   } finally { rekeyIdentity.claude = lookup; await done(w); }
 });

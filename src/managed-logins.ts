@@ -14,8 +14,10 @@
 //   signed in to over to the server, with a one-time code from the dashboard read from stdin;
 // - the offer (choa 2026-12-03): the access answer's `offer` names company accounts the server holds no
 //   working login for. One this PC is signed in to itself is handed over the same way, with
-//   `"auto": true` and the server's account id instead of a code. Nothing else is ever sent: an account
-//   not offered, or one this PC marks personal, stays here as it is.
+//   `"auto": true` and the server's account id instead of a code, plus its current access token (with
+//   at least HAND_OVER_ACCESS_MIN_MS left) so the server can check whose login it is before it renews
+//   anything. Nothing else is ever sent: an account not offered, or one this PC marks personal, stays
+//   here as it is.
 //
 // Both calls are signed like a report (only the path line differs) and their answers count only when
 // the pinned server key signed them for this very request (loginResponseSigningText).
@@ -43,6 +45,10 @@ export const LOGIN_PATHS = {
 export const ACCESS_EVERY_MS = 5 * 60_000;
 export const REFETCH_BEFORE_MS = 10 * 60_000;
 export const ACCESS_MIN_GAP_MS = 60_000;
+// An offered account goes with its current access token so the server can check whose login it is
+// before it renews anything (a renewal spends this PC's refresh token). One with less than this left
+// waits for the relay's own renewal and goes on a later cycle while it is still offered.
+export const HAND_OVER_ACCESS_MIN_MS = 2 * 60_000;
 // The error the relay sets on a server-managed account whose token expired or was refused upstream
 // (account-pool.ts ManagedTokenUnavailable).
 const STALE_ERROR = /^server-managed token/;
@@ -257,6 +263,7 @@ async function takeOffers(store: CloudStore, offers: Offer[], options: PollOptio
   const count: HandOverCount = { offered: 0, handed: 0, notHanded: 0 };
   if (offers.length === 0) return count;
   const config = await loadConfig();
+  const credentials = await loadCredentials();
   for (const offer of offers) {
     const local = config.accounts.find((a) => a.provider === offer.provider && cloudIdOf(a) === offer.cloudId);
     if (!local || local.ownership === 'personal' || (local.managed && !local.managed.uploading)) continue;
@@ -265,6 +272,14 @@ async function takeOffers(store: CloudStore, offers: Offer[], options: PollOptio
     if (legacyKey(local)) continue;
     count.offered++;
     const name = maskLabel(local.label, 'partial', 0);
+    // The access token goes with it, and must outlive the server's check: one about to end waits for
+    // the relay's renewal, and goes on a later cycle while the account is still offered.
+    if (!accessLastsForHandOver(credentials[local.credentialId]?.expiresAt)) {
+      count.notHanded++;
+      count.last = 'local access_expiring';
+      options.log?.(`TeamAI Cloud: ${offer.provider} ${name} 계정은 접근 토큰이 곧 끝나 이번에는 올리지 않았습니다. 중계가 갱신한 뒤 다음에 올립니다.`);
+      continue;
+    }
     try {
       await handOver(store, config, local, { auto: true, accountId: offer.serverId }, options.signal);
       count.handed++;
@@ -300,7 +315,12 @@ const REASONS: Record<string, string> = {
   not_company: '이 계정은 회사 계정으로 등록되지 않았습니다. 관리자 화면에서 회사 계정으로 정한 뒤 새 코드로 올립니다.' + KEEPS,
   refresh_refused: '공급사가 이 로그인을 거절했습니다. teamai login 으로 이 계정에 다시 로그인한 뒤 새 코드로 올립니다.',
   account_mismatch: '이 로그인은 코드를 받은 계정이 아닙니다. 코드를 받은 계정을 골라 다시 올립니다.' + KEEPS,
+  access_token_needed: '서버가 이 로그인의 접근 토큰으로 계정을 먼저 확인해야 합니다. 중계가 접근 토큰을 갱신한 뒤 서버가 다시 요청하면 다시 올립니다.' + KEEPS,
 };
+
+// Whether an access token expiring at `expiresAt` (epoch ms, as stored) has HAND_OVER_ACCESS_MIN_MS left.
+export const accessLastsForHandOver = (expiresAt: number | null | undefined, now = Date.now()): boolean =>
+  typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt - now >= HAND_OVER_ACCESS_MIN_MS;
 // Answers that come before the server uses the token: the signature, the device, the rate, the
 // server not taking logins now, or a request it could not read.
 const NOT_USED = [400, 401, 404, 410, 413, 415, 429, 503];
@@ -358,19 +378,26 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     if (cloudInternals.answered(sync) && !named) throw new HandOverError('실행 중인 중계가 이 계정의 갱신을 멈추지 않았습니다(서버 관리 로그인 전의 판일 수 있습니다). 아무것도 보내지 않았습니다. teamai restart 로 중계를 새 판으로 띄운 뒤 다시 실행합니다.');
     // Read under the config lock, with the account still marked by this hand-over and (for an offer)
     // not personal: a sign-in, an import or a mark as personal is refused while it is marked.
-    const refreshToken = await withConfigLock(async () => {
+    const read = await withConfigLock(async () => {
       const now = (await loadConfig()).accounts.find((a) => a.credentialId === account.credentialId);
       if (!now?.managed?.uploading || !now.managed.handing || ('auto' in claim && now.ownership === 'personal')) return null;
       // Still the account that was chosen (for an offer: the one whose provider and provider account id
       // the offer names). A sign-in to another organization may have taken over this row's credential id
       // before the mark; then its token is not this account's and nothing goes.
       if (now.provider !== account.provider || now.id !== account.id || cloudIdOf(now) !== cloudIdOf(account)) return null;
-      return (await loadCredentials())[account.credentialId]?.refreshToken ?? undefined;
+      const credential = (await loadCredentials())[account.credentialId];
+      return { refreshToken: credential?.refreshToken ?? undefined, accessToken: credential?.accessToken, expiresAt: credential?.expiresAt };
     });
-    if (refreshToken === null) throw new HandOverError('넘기는 동안 이 계정이 바뀌었습니다(다시 로그인, 개인 표시). 아무것도 보내지 않았습니다.');
+    if (read === null) throw new HandOverError('넘기는 동안 이 계정이 바뀌었습니다(다시 로그인, 개인 표시). 아무것도 보내지 않았습니다.');
+    const refreshToken = read.refreshToken;
     if (!refreshToken) throw new HandOverError('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
+    // An offer goes with the current access token, so the server can check whose login it is before it
+    // renews anything. One about to end (or missing) does not go: the relay renews it, and it goes on a
+    // later cycle while it is still offered. The code flow sends the refresh token alone, as before.
+    if ('auto' in claim && (!read.accessToken || !accessLastsForHandOver(read.expiresAt))) throw new HandOverError('접근 토큰이 곧 끝나 이번에는 올리지 않았습니다. 중계가 갱신한 뒤 다음에 올립니다.');
+    const body = 'auto' in claim ? { ...claim, refreshToken, accessToken: read.accessToken! } : { ...claim, refreshToken };
     // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.
-    const reply = await signedPost(store, LOGIN_PATHS.upload(store.collectorId!), { ...claim, refreshToken }, signal);
+    const reply = await signedPost(store, LOGIN_PATHS.upload(store.collectorId!), body, signal);
     const serverId = typeof reply?.answer?.accountId === 'string' && UUID.test(reply.answer.accountId) ? reply.answer.accountId.toLowerCase() : null;
     const version = reply?.answer?.version;
     if (!reply || reply.status !== 200 || !reply.verified || !serverId || !Number.isSafeInteger(version) || (version as number) < 1) {

@@ -624,7 +624,10 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   provider and provider account id, not marked personal here with `teamai
   ownership`, and not server-managed already), the PC hands it over in the
   same signed request as an upload, with `"auto": true` and the server's
-  `accountId` instead of a code, and the same rules for the outcome below. A
+  `accountId` instead of a code, plus the account's current `accessToken` so
+  the server can check whose login it is before it renews anything (one with
+  less than 2 minutes left waits for the relay's renewal and goes at a later
+  ask), and the same rules for the outcome below. A
   refusal leaves the account renewing here; it is tried again at a later ask
   only while it is still offered. An offer with an entry that is not well
   formed is ignored whole (the list in the same answer still applies), and
