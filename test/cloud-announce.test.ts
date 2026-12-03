@@ -664,3 +664,37 @@ test('a cloud-run record counts only for a live process that started before it w
     assert.equal(await recordedCloudRunPid(), null);
   } finally { child.kill(); await done(w); }
 });
+
+test('setup clears a link the server released only when the announce and a report both answer 410, then announces again in the same run', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    // One 410 on the announce, but the report goes through: nothing is cleared (one unsigned answer proves nothing).
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const single = setupWith(w);
+    assert.deepEqual(await single.run(), { ok: false, outcome: 'gone' });
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.ok(!single.lines.some((l) => l.includes('예전 등록을 지우고')), single.lines.join('\n'));
+    // Another server key in the line: nothing is asked or cleared.
+    const otherKey = setupWith(w, { serverKey: 'f'.repeat(20) });
+    assert.deepEqual(await otherKey.run(), { ok: false, outcome: 'server-key-mismatch' });
+    assert.equal((await loadCloud())!.collectorId, before.collectorId);
+    // A server that cannot answer: the link stays as it is.
+    w.cloud.announceAnswers.push(() => ({ status: 502, body: { error: 'bad_gateway' } }));
+    assert.deepEqual(await setupWith(w).run(), { ok: true, outcome: 'already-linked' });
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    // Released on the dashboard: the announce and a report both answer 410. The old link is cleared and the same line announced with a new key.
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const healed = setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } });
+    assert.deepEqual(await healed.run(), { ok: true, outcome: 'approved' });
+    assert.ok(healed.lines.includes('서버에서 이 PC 의 장비 등록이 해제돼 있어, 이 PC 에 남은 예전 등록을 지우고 같은 설치 한 줄로 다시 알립니다.'), healed.lines.join('\n'));
+    assert.ok(healed.lines.some((l) => l.startsWith('승인됐습니다.')), healed.lines.join('\n'));
+    const after = (await loadCloud())!;
+    assert.notEqual(after.publicKey, before.publicKey, 'a new device key');
+    assert.equal(after.announce, undefined);
+    assert.equal((await readFile(paths().cloud, 'utf8')).includes(VALUE), false);
+    for (const secret of w.secrets) assert.equal(healed.lines.join('\n').includes(secret), false);
+  } finally { await done(w); }
+});

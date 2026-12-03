@@ -18,7 +18,7 @@ import { autostartOff, autostartOn, autostartStatus, setupAutostart } from './au
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
 import { cloudStatus, linkCloud, loadCloud, markCloudRun, reportCloud, runCloudLoop, setupCloud, unlinkCloud } from './cloud.js';
 import { uploadLogin } from './managed-logins.js';
-import { checkInstall, formatDoctorLine, runDoctor } from './doctor.js';
+import { checkInstall, formatDoctorLine, runDoctor, fixDoctor } from './doctor.js';
 import { hasServableAccount, ownsServerPid, recordedServerPid, releaseServerFile, runServer, runningPid } from './runtime.js';
 import { dataDir, loadConfig, loadCredentials, loadState, paths, providerPort, saveConfig, upsertAccount, withConfigLock } from './storage.js';
 import { legacyKey } from './rekey.js';
@@ -171,10 +171,17 @@ async function autostart(action = 'status'): Promise<void> {
   if (!result.ok) process.exitCode = 1;
 }
 
+// `teamai doctor` reads only. `teamai doctor --fix` then does what is safe without a person (doctor.ts fixDoctor) and looks again.
 async function doctor(): Promise<void> {
+  if (args.some((arg) => arg !== '--fix')) throw new Error('Usage: teamai doctor [--fix]');
   const lines = await runDoctor();
   for (const line of lines) console.log(formatDoctorLine(line));
-  if (lines.some((line) => line.level === 'problem')) process.exitCode = 1;
+  if (!hasFlag('--fix')) { if (lines.some((line) => line.level === 'problem')) process.exitCode = 1; return; }
+  for (const line of await fixDoctor(lines)) console.log(line);
+  console.log('다시 확인합니다:');
+  const after = await runDoctor();
+  for (const line of after) console.log(formatDoctorLine(line));
+  if (after.some((line) => line.level === 'problem')) process.exitCode = 1;
 }
 
 // `teamai update [--check]` (update.ts), then what still runs the old build
@@ -412,8 +419,11 @@ Usage:
                                        "supervise --keep-relay"; on starts it now
                                        too. macOS/Linux: status shows the launchd
                                        login item, on/off print steps
-  teamai doctor                        Check install, updates, relay, logins and
-                                       TeamAI Cloud; one line per problem (Korean)
+  teamai doctor [--fix]                Check install, updates, relay, logins and
+                                       TeamAI Cloud; one line per problem (Korean).
+                                       --fix restarts an old-build relay that
+                                       relays nothing, turns on Windows' sign-in
+                                       task, then checks again
   teamai update [--check]              Move this install to choa712/team-ai main
                                        (fast-forward only) and rebuild it with the
                                        install script; --check only says whether a

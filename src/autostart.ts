@@ -334,7 +334,17 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
   const target = await windowsTarget(options, env, run); const name = taskName(target.sid);
   // /F replaces this user's task: running `on` again leaves one task, with this install's paths.
   const created = await withTaskFile(taskXml(target), (file) => changing(options, run, schtasks, ['/Create', '/TN', name, '/XML', file, '/F']) ?? Promise.reject(new Error(`${STOPPED} 등록하지 않았습니다`)));
-  if (created.code !== 0) throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
+  if (created.code !== 0) {
+    // A task an elevated window registered for this user cannot be replaced from a normal window. If it is
+    // there and switched on, it already starts supervise at sign-in: use it as it is instead of failing.
+    if (await taskState(run, env, name).catch(() => 'absent' as const) === 'on') {
+      // Started the same way as a task just registered (startNow), so a supervise started by hand still gets the task's copy behind it.
+      const kept = `작업 스케줄러에 "${TASK_LABEL}" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)`;
+      if (options.start === false) return { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] };
+      return startNow(kept, options, run, schtasks, name);
+    }
+    throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
+  }
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
   return startNow(registered, options, run, schtasks, name);

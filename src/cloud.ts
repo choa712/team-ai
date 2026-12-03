@@ -367,6 +367,9 @@ export async function announceIdentity(options: { force?: boolean; signal?: Abor
   }, LOCK_WAIT_MS);
 }
 
+// What to do when the server released this PC. setupCloud clears the old link itself when the line is the same, so no unlink comes first.
+export const RELEASED_FIX = '관리자에게 확인합니다. 다시 써야 하면 관리자가 알린 teamai setup 한 줄을 다시 실행합니다. 이 PC 에 남은 예전 등록은 setup 이 지우고 다시 알립니다';
+
 // What each result means and what to do, one Korean line each (plan 13,
 // D-043, D-354). The first seven are the plan's table for `teamai doctor`.
 export function announceAdvice(record: Pick<AnnounceRecord, 'outcome' | 'status' | 'fields' | 'clockSkewSec' | 'retryAfterSec'>, fingerprint: string): { cause: string; action: string } {
@@ -383,7 +386,7 @@ export function announceAdvice(record: Pick<AnnounceRecord, 'outcome' | 'status'
       if (skew !== undefined && Math.abs(skew) > 300) return { cause: `이 PC 의 시계가 서버보다 ${Math.round(Math.abs(skew) / 60)}분 ${skew > 0 ? '빠릅니다' : '느립니다'}`, action: '시계를 인터넷 시간에 자동으로 맞추게 한 뒤 teamai setup 을 다시 실행합니다' };
       return { cause: `서버가 거부했습니다. 설치 한 줄의 값이 맞지 않거나 알리기가 닫혔습니다${skew === undefined ? ' (서버 시각을 받지 못해 시계는 보지 못했습니다)' : ' (시계는 맞습니다)'}`, action: '관리자에게 설치 한 줄을 다시 받아 teamai setup 을 실행합니다' };
     }
-    case 'gone': return { cause: '이 PC 의 장비 등록이 해제됐습니다', action: '관리자에게 확인합니다. 다시 써야 하면 teamai cloud unlink 뒤에 teamai setup 을 다시 실행합니다' };
+    case 'gone': return { cause: '이 PC 의 장비 등록이 해제됐습니다', action: RELEASED_FIX };
     case 'rate-limited': return { cause: `요청이 잦아 서버가 잠시 받지 않습니다.${wait}`, action: '기다리면 PC 가 다시 묻습니다' };
     case 'unavailable': return { cause: '서버가 지금 승인 응답을 만들지 못했습니다', action: '기다리면 PC 가 다시 묻습니다. 계속되면 관리자에게 알립니다' };
     case 'bad-request': {
@@ -414,6 +417,8 @@ export interface SetupOptions {
   // Windows: registers the sign-in task and starts supervise (autostart.ts setupAutostart), once linked; the line it returns is printed.
   // Not run once setup was stopped; the signal goes with it.
   autostart?: (signal?: AbortSignal) => Promise<string>;
+  // Set on the second run after setup cleared a link the server had released, so it never clears twice in one call.
+  healed?: boolean;
 }
 export type SetupOutcome = AnnounceOutcome | 'already-linked' | 'linked-elsewhere' | 'server-key-mismatch' | 'waiting' | 'stopped' | 'lost';
 
@@ -473,6 +478,19 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     log(`장비 키 지문: ${groupedFingerprint(deviceFingerprint(store))}`);
     const again = await announceIdentity({ force: true, signal: options.signal, readHost });
     if (again && typeof again === 'object' && again.outcome !== 'approved') {
+      // The administrator released this device on the dashboard and the person runs the install line again: one
+      // unsigned 410 proves nothing, so a report is sent too, and only when that also answers 410 is the old link
+      // cleared here (as `teamai cloud unlink` does) and the same line announced again with a new key, in this run.
+      // The origin and the server key already matched above; an unreachable server or any other answer clears nothing.
+      if (again.outcome === 'gone' && !options.healed) {
+        let confirmed = false;
+        try { confirmed = (await reportCloud({ signal: options.signal })).outcome === 'gone'; } catch { /* not confirmed */ }
+        if (confirmed && !options.signal?.aborted) {
+          log('서버에서 이 PC 의 장비 등록이 해제돼 있어, 이 PC 에 남은 예전 등록을 지우고 같은 설치 한 줄로 다시 알립니다.');
+          await unlinkCloud();
+          return setupCloud({ ...options, healed: true });
+        }
+      }
       const advice = announceAdvice(again, groupedFingerprint(deviceFingerprint(store)));
       log(`식별값을 다시 알리지 못했습니다. ${advice.cause}.`);
       // The server said it does not take this device (released, rejected, refused): setup fails so an install script does not read it as done.

@@ -7,8 +7,8 @@
 // values are counted, and only the device key's fingerprint is shown.
 import { access, constants, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
-import { autostartPresent } from './autostart.js';
-import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, pollAnnounce, printable, REPORT_LOOP_FIX, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
+import { autostartOn, autostartPresent, type AutostartResult } from './autostart.js';
+import { announceAdvice, announceIdentity, deviceFingerprint, loadCloud, pollAnnounce, printable, RELEASED_FIX, REPORT_LOOP_FIX, type AnnounceRecord, type CloudStore, type HostReader, type ReportOutcome } from './cloud.js';
 import { groupedFingerprint, type AnnounceOutcome } from './cloud-protocol.js';
 import { refreshErrorKind } from './frame.js';
 import { describeHost, readHostIdentity } from './host-identity.js';
@@ -17,7 +17,7 @@ import { recordedServerPid, runningPid } from './runtime.js';
 import { loadState, paths } from './storage.js';
 import { recordedSupervisorPid, reportingPid } from './supervisor.js';
 import type { TeamAIConfig } from './types.js';
-import { runningBuilds, staleLines, type Running } from './restart.js';
+import { isStale, restartStale, runningBuilds, staleLines, stopRelayIfIdle, type IdleStop, type Running } from './restart.js';
 import { installedVersion, installRoot, updateNotice } from './update.js';
 import { packageVersion } from './version.js';
 
@@ -131,13 +131,15 @@ function announceLine(record: AnnounceRecord, fingerprint: string, looping: bool
 
 // Every way a report can end other than taken ('sent'); the type makes a new outcome fail to compile until it has a line.
 // `persist` is what to do when the result has lasted ten minutes past the last report the server took.
+// Both ways doctor says the server released this PC (the announce answered 410, or a report did); fixDoctor finds them by this.
+const RELEASED = /장비 등록이 해제됐습니다|장비를 해제됐다고 답했습니다/;
 type ReportResult = { level: DoctorLevel; text: string; fix: string; fixLabel?: DoctorLine['fixLabel']; persist?: string };
 const REPORT_RESULTS: Record<Exclude<ReportOutcome, 'sent' | 'unlinked'>, ReportResult> = {
   'state-refused': { level: 'problem', text: '서버가 마지막 보고를 받지 않았습니다 (보고 안에 키처럼 보이는 값이 있다고 답했습니다)', fix: 'teamai usage --json 의 오류 칸에 키처럼 긴 값이 있는지 본 뒤 teamai cloud push 로 다시 보냅니다. 계속되면 이 줄을 관리자에게 전합니다' },
   'stale-seq': { level: 'problem', text: '서버가 마지막 보고를 이미 받은 번호로 보았습니다 (같은 장비 키를 다른 PC 에서 쓰거나 이 PC 의 시계가 뒤로 갔을 수 있습니다)', fix: 'TeamAI 폴더를 다른 PC 에 복사했는지 확인하고, 시계를 자동으로 맞춘 뒤 teamai cloud push' },
   refused: { level: 'problem', text: '서버가 마지막 보고를 거부했습니다 (서명이나 이 PC 의 시계)', fix: '시계를 자동으로 맞추게 한 뒤 teamai cloud push 로 다시 보냅니다' },
   unverified: { level: 'problem', text: '마지막 보고의 응답 서명을 이 PC 가 믿는 서버 키로 확인하지 못했습니다', fix: '관리자에게 서버 키 지문을 확인합니다' },
-  gone: { level: 'problem', text: '서버가 이 장비를 해제됐다고 답했습니다', fix: '관리자에게 확인합니다. 다시 써야 하면 teamai cloud unlink 뒤에 teamai setup 을 다시 실행합니다' },
+  gone: { level: 'problem', text: '서버가 이 장비를 해제됐다고 답했습니다', fix: RELEASED_FIX },
   failed: { level: 'problem', text: '마지막 보고가 실패했습니다', fix: 'teamai cloud push 로 다시 보내 결과를 봅니다' },
   unreachable: { level: 'problem', text: '마지막 보고가 서버에 닿지 못했습니다', fix: '네트워크와 서버 주소를 확인한 뒤 teamai cloud push 로 다시 보냅니다' },
   busy: { level: 'wait', text: '서버가 바빠 마지막 보고를 받지 않았습니다', fix: 'PC 가 서버가 정한 시간 뒤에 다시 보냅니다', fixLabel: '할 일', persist: '서버가 계속 바쁩니다. 관리자에게 서버 상태를 알립니다' },
@@ -227,4 +229,45 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
   // A lock another teamai command holds too long, or a save that fails, is one line too.
   try { lines.push(...await checkCloud(options)); } catch { lines.push({ level: 'problem', area: 'TeamAI Cloud', text: '상태를 확인하지 못했습니다 (다른 teamai 명령이 연결 정보를 쓰는 중이거나, 이 PC 의 식별값을 읽지 못했습니다)', fix: '잠시 뒤 teamai doctor 를 다시 실행합니다. 그래도 같으면 teamai cloud status 의 내용을 관리자에게 알립니다', fixLabel: '할 일' }); }
   return lines;
+}
+
+// `teamai doctor --fix`: does what doctor's lines say and is safe to do without a person, then doctor looks again.
+// - A relay on another build: stopped only when it says it relays no request and renews no token (POST /stop-if-idle).
+//   One a supervise runs goes through restartStale, as after `teamai update`; one nothing supervises is stopped, and
+//   the sign-in task (Windows) or the next teamai command starts the installed build.
+// - Windows without the sign-in task: `teamai autostart on`; a task an elevated window made is used as it is.
+// - A link the server released: doctor has no announce value (it is deleted once approved), so it says to run the
+//   administrator's setup line again; setup then clears the old link and announces in the same run.
+// Nothing else is changed. Plain `teamai doctor` stays read-only.
+export interface FixOptions {
+  installed?: string; builds?: () => Promise<Running>;
+  stopIfIdle?: (pid: number) => Promise<IdleStop>;
+  restart?: (installed: string) => Promise<string[]>;
+  platform?: NodeJS.Platform;
+  autostartPresent?: () => Promise<boolean | null>;
+  autostartOn?: () => Promise<AutostartResult>;
+}
+export async function fixDoctor(found: DoctorLine[], options: FixOptions = {}): Promise<string[]> {
+  const out: string[] = [];
+  const installed = options.installed ?? await installedVersion(await installRoot());
+  const running = await (options.builds ?? runningBuilds)();
+  if (isStale(running.relay, installed) || isStale(running.supervisor, installed)) {
+    if (running.relay && !running.supervisor) {
+      const asked = await (options.stopIfIdle ?? ((pid: number) => stopRelayIfIdle(pid, false)))(running.relay.pid);
+      if (asked.kind === 'stopped') out.push(`[고침] 중계: 처리 중인 요청이 없어 옛 빌드 중계(pid ${running.relay.pid})를 멈췄습니다. 다음에 teamai 명령이나 로그인 작업이 설치된 빌드(${installed})로 띄웁니다`);
+      else if (asked.kind === 'busy') out.push(`[그대로] 중계: 처리 중인 요청이 ${asked.inflight}개라 옛 빌드 중계를 멈추지 않았습니다. 요청이 끝난 뒤 teamai doctor --fix 를 다시 실행합니다`);
+      else if (asked.kind === 'refreshing') out.push('[그대로] 중계: 계정 토큰을 갱신하는 중이라 멈추지 않았습니다. 잠시 뒤 teamai doctor --fix 를 다시 실행합니다');
+      else out.push(`[그대로] 중계: 옛 빌드 중계(pid ${running.relay.pid})가 처리 중인 요청이 없는지 답하지 않아 멈추지 않았습니다. 열린 세션이 없을 때 teamai restart 를 실행합니다`);
+    } else for (const line of await (options.restart ?? ((v: string) => restartStale({ installed: v, changed: false })))(installed)) out.push(`[중계] ${line}`);
+  }
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32' && await (options.autostartPresent ?? autostartPresent)() === false) {
+    try { for (const line of (await (options.autostartOn ?? (() => autostartOn({ start: true })))()).lines) out.push(`[고침] 로그인 작업: ${line}`); }
+    catch (error) { out.push(`[그대로] 로그인 작업: ${(error as Error).message}. 관리자에게 이 줄을 전합니다`); }
+  }
+  if (found.some((line) => line.area === 'TeamAI Cloud' && RELEASED.test(line.text))) {
+    out.push('[할 일] TeamAI Cloud: 서버에서 이 PC 의 등록이 해제돼 있습니다. 관리자가 알린 teamai setup 한 줄을 다시 실행하면 이 PC 의 예전 등록을 지우고 같은 줄로 다시 알립니다');
+  }
+  if (!out.length) out.push('[고침] 저절로 고칠 것이 없습니다');
+  return out;
 }

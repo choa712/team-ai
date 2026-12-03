@@ -226,6 +226,31 @@ test('failures: nothing is registered without the user\'s SID; a refused registr
   await assert.rejects(autostartOn(windows(s)), (error: Error) => error.message.endsWith('(schtasks 종료 코드 1)'));
 });
 
+test('on: a switched-on task an elevated window registered, which a normal window cannot replace, is used as it is', async () => {
+  const made = scheduler(); await autostartOn({ ...windows(made), start: false });
+  const elevated = (): ReturnType<typeof scheduler> => {
+    const s = scheduler({ create: { code: 1, out: '', err: 'ERROR: Access is denied.' } });
+    for (const [name, xml] of made.tasks) s.tasks.set(name, xml);
+    return s;
+  };
+  const kept = `작업 스케줄러에 "${TASK_LABEL}" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)`;
+  // Nothing runs: the task is started as it is and the supervisor it started is named.
+  let s = elevated(); let looks = 0;
+  assert.deepEqual(await autostartOn(windows(s, { supervisorPid: async () => (++looks >= 3 ? 4242 : null) })), { ok: true, lines: [`${kept}. 지금 띄웠습니다 (teamai supervise pid 4242).`] });
+  assert.deepEqual(s.calls.at(-1)!.args, ['/Run', '/TN', TASK]);
+  assert.equal(s.tasks.get(TASK), made.tasks.get(TASK), 'the task is not changed');
+  // The task's own copy already runs: said so.
+  s = elevated();
+  assert.deepEqual(await autostartOn(windows(s, { supervisorPid: async () => 778, commandLine: () => '"C:\\nodejs\\node.exe" "C:\\team-ai\\dist\\src\\cli.js" supervise --keep-relay' })), { ok: true, lines: [`${kept}. teamai supervise(pid 778)가 이미 돌고 있습니다.`] });
+  // --no-start (setup): kept, not started.
+  s = elevated();
+  assert.deepEqual(await autostartOn({ ...windows(s), start: false }), { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] });
+  assert.equal(s.calls.some((c) => c.args[0] === '/Run'), false);
+  // Switched off, it would not start TeamAI: the failure is said as before.
+  s = elevated(); s.tasks.set(TASK, made.tasks.get(TASK)!.replaceAll('<Enabled>true</Enabled>', '<Enabled>false</Enabled>'));
+  await assert.rejects(autostartOn(windows(s)), /를 등록하지 못했습니다 \(schtasks 종료 코드 1: ERROR: Access is denied\.\)/);
+});
+
 test('off: deletes the task; absent, it succeeds and deletes nothing', async () => {
   const s = scheduler();
   assert.deepEqual(await autostartOff(windows(s)), { ok: true, lines: [`작업 스케줄러에 "${TASK_LABEL}" 가 없습니다. 지울 것이 없습니다.`] });

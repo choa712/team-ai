@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { AutostartResult, RunResult } from '../src/autostart.js';
-import { formatDoctorLine, runDoctor } from '../src/doctor.js';
+import { fixDoctor, formatDoctorLine, runDoctor, type FixOptions } from '../src/doctor.js';
 import { createServer } from 'node:http';
 import { writeFile } from 'node:fs/promises';
-import { isStale, restartStale, staleLines, stopRelayIfIdle, type RestartOptions, type Running } from '../src/restart.js';
+import { isStale, restartStale, staleLines, stopRelayIfIdle, type IdleStop, type RestartOptions, type Running } from '../src/restart.js';
 import { stopIfIdle } from '../src/runtime.js';
 import { defaultConfig } from '../src/storage.js';
 import { paths } from '../src/storage.js';
@@ -227,4 +227,44 @@ test('asking a relay to stop if idle: stopped, busy, too old to ask, or no usabl
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (previous === undefined) delete process.env.TEAMAI_HOME; else process.env.TEAMAI_HOME = previous;
   }
+});
+
+test('doctor --fix: an old relay alone is stopped only with no requests in flight; the sign-in task is put back; a released link points to the setup line', async () => {
+  const stops: number[] = [];
+  const fix = (running: Running, answer: IdleStop, extra: Partial<FixOptions> = {}): Promise<string[]> => fixDoctor([], {
+    installed: NEW, builds: async () => running, platform: 'darwin',
+    stopIfIdle: async (pid) => { stops.push(pid); return answer; },
+    restart: async () => { throw new Error('restart is not asked for a relay alone'); }, ...extra,
+  });
+  const oldRelay: Running = { supervisor: null, relay: { pid: 4321, version: OLD } };
+  assert.deepEqual(await fix(oldRelay, { kind: 'stopped' }), [`[고침] 중계: 처리 중인 요청이 없어 옛 빌드 중계(pid 4321)를 멈췄습니다. 다음에 teamai 명령이나 로그인 작업이 설치된 빌드(${NEW})로 띄웁니다`]);
+  assert.deepEqual(await fix(oldRelay, { kind: 'busy', inflight: 2 }), ['[그대로] 중계: 처리 중인 요청이 2개라 옛 빌드 중계를 멈추지 않았습니다. 요청이 끝난 뒤 teamai doctor --fix 를 다시 실행합니다']);
+  assert.deepEqual(await fix(oldRelay, { kind: 'refreshing' }), ['[그대로] 중계: 계정 토큰을 갱신하는 중이라 멈추지 않았습니다. 잠시 뒤 teamai doctor --fix 를 다시 실행합니다']);
+  assert.match((await fix(oldRelay, { kind: 'unsupported' }))[0]!, /^\[그대로\] 중계: 옛 빌드 중계\(pid 4321\)가 처리 중인 요청이 없는지 답하지 않아 멈추지 않았습니다/);
+  assert.deepEqual(stops, [4321, 4321, 4321, 4321]);
+  // The installed build runs: nothing is asked of it.
+  assert.deepEqual(await fix({ supervisor: null, relay: { pid: 4321, version: NEW } }, { kind: 'stopped' }), ['[고침] 저절로 고칠 것이 없습니다']);
+  assert.equal(stops.length, 4);
+  // Under a supervisor, restartStale (which itself waits for in-flight 0) does it.
+  const restarted: string[] = [];
+  assert.deepEqual(await fix({ supervisor: { pid: 10, version: OLD }, relay: { pid: 11, version: OLD } }, { kind: 'stopped' }, { restart: async (v) => { restarted.push(v); return ['옛 빌드를 새 빌드로 바꿨습니다']; } }), ['[중계] 옛 빌드를 새 빌드로 바꿨습니다']);
+  assert.deepEqual(restarted, [NEW]);
+  assert.equal(stops.length, 4);
+  // Windows with the sign-in task missing: put back and started; a refusal is passed on, not thrown.
+  const current: Running = { supervisor: null, relay: null };
+  let ons = 0;
+  const on = async (): Promise<AutostartResult> => { ons++; return { ok: true, lines: ['로그인할 때 TeamAI 가 저절로 뜨도록 등록했습니다'] }; };
+  assert.deepEqual(await fix(current, { kind: 'stopped' }, { platform: 'win32', autostartPresent: async () => false, autostartOn: on }), ['[고침] 로그인 작업: 로그인할 때 TeamAI 가 저절로 뜨도록 등록했습니다']);
+  assert.deepEqual(await fix(current, { kind: 'stopped' }, { platform: 'win32', autostartPresent: async () => true, autostartOn: on }), ['[고침] 저절로 고칠 것이 없습니다']);
+  assert.deepEqual(await fix(current, { kind: 'stopped' }, { platform: 'win32', autostartPresent: async () => null, autostartOn: on }), ['[고침] 저절로 고칠 것이 없습니다'], 'not when it cannot be told');
+  assert.equal(ons, 1);
+  assert.deepEqual(await fix(current, { kind: 'stopped' }, { platform: 'win32', autostartPresent: async () => false, autostartOn: async () => { throw new Error('작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다'); } }), ['[그대로] 로그인 작업: 작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다. 관리자에게 이 줄을 전합니다']);
+  // A link the server released: doctor cannot announce again (the value is gone once approved), so it names the setup line.
+  const todo = '[할 일] TeamAI Cloud: 서버에서 이 PC 의 등록이 해제돼 있습니다. 관리자가 알린 teamai setup 한 줄을 다시 실행하면 이 PC 의 예전 등록을 지우고 같은 줄로 다시 알립니다';
+  // Both lines doctor prints for it: the announce answered 410, or the last report did.
+  for (const text of ['이 PC 의 장비 등록이 해제됐습니다', '서버가 이 장비를 해제됐다고 답했습니다']) {
+    assert.deepEqual(await fixDoctor([{ level: 'problem', area: 'TeamAI Cloud', text }], { installed: NEW, builds: async () => current, platform: 'darwin' }), [todo]);
+  }
+  // Another Cloud problem is not taken for it.
+  assert.deepEqual(await fixDoctor([{ level: 'problem', area: 'TeamAI Cloud', text: '마지막 보고가 실패했습니다' }], { installed: NEW, builds: async () => current, platform: 'darwin' }), ['[고침] 저절로 고칠 것이 없습니다']);
 });
