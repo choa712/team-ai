@@ -723,9 +723,10 @@ test('setAsideReleased moves only the enrollment that was asked about, and only 
     await write({ ...asked, gone: new Date().toISOString() });
     const moved = await setAsideReleased(asked);
     assert.ok(moved);
+    assert.equal(moved.waitingKey, undefined);
     assert.equal(await loadCloud(), null);
-    assert.equal((JSON.parse(await readFile(moved, 'utf8')) as CloudStore).privateKey, asked.privateKey);
-    assert.deepEqual(await aside(), [moved.slice(dirname(paths().cloud).length + 1)]);
+    assert.equal((JSON.parse(await readFile(moved.aside, 'utf8')) as CloudStore).privateKey, asked.privateKey);
+    assert.deepEqual(await aside(), [moved.aside.slice(dirname(paths().cloud).length + 1)]);
   } finally { await done(w); }
 });
 
@@ -764,7 +765,45 @@ test('setup puts the old enrollment back unless the new key is approved in that 
     assert.equal(files.includes('teamai-cloud.waiting.json'), false);
     assert.equal(files.filter((f) => f.startsWith('teamai-cloud.released-')).length, 1, 'the old enrollment stays beside it');
     // Linked meanwhile (a loop took the approval): nothing is put back.
-    assert.equal(await restoreReleased(join(folder, files.find((f) => f.startsWith('teamai-cloud.released-'))!)), false);
+    assert.equal(await restoreReleased(join(folder, files.find((f) => f.startsWith('teamai-cloud.released-'))!), waiting.publicKey), false);
     assert.equal((await loadCloud())!.publicKey, waiting.publicKey);
+  } finally { await done(w); }
+});
+
+test('setup puts the old enrollment back on every path but its own approval, and never over a state that is not its own', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    const folder = dirname(paths().cloud);
+    const released = async (): Promise<string[]> => (await readdir(folder)).filter((f) => f.startsWith('teamai-cloud.released-'));
+    const twice410 = (): void => {
+      w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+      w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    };
+    // An unreadable waiting file is checked before anything moves: a new key is made and the old enrollment still comes back.
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), '{ not json');
+    twice410();
+    const unreadable = setupWith(w);
+    assert.deepEqual(await unreadable.run(), { ok: false, outcome: 'waiting' });
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.deepEqual(await released(), []);
+    const firstNew = (JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey;
+    assert.notEqual(firstNew, before.publicKey);
+    // The second run throws (here: the PC's values cannot be read): put back all the same, and the error is not hidden.
+    let reads = 0;
+    twice410();
+    await assert.rejects(setupWith(w, { readHost: () => { reads++; if (reads === 2) return Promise.reject(new Error('식별값을 읽지 못했습니다')); return readHost(); } }).run(), /식별값을 읽지 못했습니다/);
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.equal((JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey, firstNew, 'the waiting key is kept');
+    assert.deepEqual(await released(), []);
+    // Unlinked from another window while it waits: that is left as the person made it, nothing comes back.
+    twice410();
+    const unlinked = setupWith(w, { onSleep: async (count) => { if (count === 1) await unlinkCloud(); } });
+    const result = await unlinked.run();
+    assert.equal(result.ok, false);
+    assert.ok(!unlinked.lines.some((l) => l.startsWith('이번 실행에서 승인을 받지 못해')), unlinked.lines.join('\n'));
+    assert.equal(await loadCloud(), null);
+    assert.equal((await released()).length, 1, 'the old enrollment stays beside it, not back in place');
   } finally { await done(w); }
 });

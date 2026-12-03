@@ -417,8 +417,9 @@ export interface SetupOptions {
   // Windows: registers the sign-in task and starts supervise (autostart.ts setupAutostart), once linked; the line it returns is printed.
   // Not run once setup was stopped; the signal goes with it.
   autostart?: (signal?: AbortSignal) => Promise<string>;
-  // Set on the second run after setup cleared a link the server had released, so it never clears twice in one call.
-  healed?: boolean;
+  // Set on the second run after setup set aside a link the server had released, so it never does that twice in one
+  // call; that run writes the key it announces into publicKey, which the first run checks before putting anything back.
+  healed?: { publicKey?: string };
 }
 export type SetupOutcome = AnnounceOutcome | 'already-linked' | 'linked-elsewhere' | 'server-key-mismatch' | 'waiting' | 'stopped' | 'lost';
 
@@ -468,6 +469,7 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
     await saveCloud(store);
     return { linked: false as const, store, reused: existing !== null };
   }, LOCK_WAIT_MS);
+  if (options.healed && !prepared.linked) options.healed.publicKey = prepared.store.publicKey;
 
   if (prepared.linked) {
     const store = prepared.store;
@@ -486,18 +488,20 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
       if (again.outcome === 'gone' && !options.healed) {
         let confirmed = false;
         try { confirmed = (await reportCloud({ signal: options.signal })).outcome === 'gone'; } catch { /* not confirmed */ }
-        const aside = confirmed && !options.signal?.aborted ? await setAsideReleased(store) : null;
-        if (aside) {
-          log(`서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지 않고 ${basename(aside)} 로 옮겨 둔 뒤 같은 설치 한 줄로 다시 알립니다.`);
-          const result = await setupCloud({ ...options, healed: true });
+        const set = confirmed && !options.signal?.aborted ? await setAsideReleased(store) : null;
+        if (set) {
+          log(`서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지 않고 ${basename(set.aside)} 로 옮겨 둔 뒤 같은 설치 한 줄로 다시 알립니다.`);
           // The new key replaces the old enrollment only on an approval the pinned server key signed. Anything else
-          // (waiting, refused, stopped) puts the old enrollment back, so 410s from something in between cannot leave
-          // this PC without its link once they stop; the new key waits beside it and the next run of this line goes on with it.
-          if (result.outcome !== 'approved' && await restoreReleased(aside)) {
-            log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
-            return { ok: false, outcome: result.outcome };
+          // (waiting, refused, stopped, an error) puts the old enrollment back, so 410s from something in between
+          // cannot leave this PC without its link once they stop; the new key waits beside it and the next run of
+          // this line goes on with it. Nothing is put back once the state is no longer this run's (restoreReleased).
+          const healing: { publicKey?: string } = { ...(set.waitingKey ? { publicKey: set.waitingKey } : {}) };
+          let result: { ok: boolean; outcome: SetupOutcome } | undefined; let restored = false;
+          try { result = await setupCloud({ ...options, healed: healing }); } finally {
+            if (result?.outcome !== 'approved') restored = await restoreReleased(set.aside, healing.publicKey);
+            if (restored) log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
           }
-          return result;
+          return restored ? { ok: false, outcome: result.outcome } : result;
         }
       }
       const advice = announceAdvice(again, groupedFingerprint(deviceFingerprint(store)));
@@ -1123,32 +1127,42 @@ const besideCloud = (suffix: string): string => `${paths().cloud.replace(/\.json
 // 0600 mode) beside itself, and restoreReleased moves it back unless the new key is approved in that run. Under the
 // lock, and only while the file still holds the very enrollment that was asked about with the report's 410
 // recorded: an enrollment another run made meanwhile, or one a later report found taken again, is left alone. A
-// key an earlier run left waiting for this server comes back in its place, so an approval of it is not lost.
-// Returns the file the enrollment moved to, or null when nothing moved.
-export async function setAsideReleased(asked: CloudStore): Promise<string | null> {
+// key an earlier run left waiting for this server (read and checked before anything moves) comes back in its
+// place, so an approval of it is not lost. Returns where the enrollment went and the waiting key that took its
+// place, or null when nothing moved; nothing after the move can fail the call.
+export async function setAsideReleased(asked: CloudStore): Promise<{ aside: string; waitingKey?: string } | null> {
   try {
     return await withFileLock(lockPath(), async () => {
       const store = await loadCloud();
       const same = store?.collectorId !== undefined && store.collectorId === asked.collectorId && store.publicKey === asked.publicKey && store.origin === asked.origin && store.serverFingerprint === asked.serverFingerprint;
       if (!same || !store?.gone) return null;
+      let waiting: CloudStore | null = null;
+      try { waiting = JSON.parse(await readFile(besideCloud('waiting'), 'utf8')) as CloudStore; } catch { /* none, or unreadable: a new key instead */ }
+      const reuse = waiting !== null && typeof waiting.publicKey === 'string' && typeof waiting.privateKey === 'string' && !waiting.collectorId && waiting.origin === asked.origin && waiting.announce?.serverKey === asked.serverFingerprint;
       const aside = besideCloud(`released-${new Date().toISOString().replace(/[:.]/g, '-')}`);
       await rename(paths().cloud, aside);
-      const waiting = await readFile(besideCloud('waiting'), 'utf8').then((text) => JSON.parse(text) as CloudStore, () => null);
-      if (waiting && !waiting.collectorId && waiting.origin === asked.origin && waiting.announce?.serverKey === asked.serverFingerprint) await rename(besideCloud('waiting'), paths().cloud);
-      return aside;
+      if (reuse) {
+        try { await rename(besideCloud('waiting'), paths().cloud); return { aside, waitingKey: waiting!.publicKey }; } catch { /* a new key instead */ }
+      }
+      return { aside };
     }, LOCK_WAIT_MS);
   } catch { return null; }
 }
 
-// Puts an enrollment setAsideReleased moved back, with the new key that was not approved set beside it as the
-// waiting key. Under the lock; nothing moves once a signed approval linked the new key (by setup or a loop).
-export async function restoreReleased(aside: string): Promise<boolean> {
+// Puts an enrollment setAsideReleased moved back, and sets the new key that was not approved beside it as the
+// waiting key. Under the lock, and only while the state is still the recovery's own: the key it announced, not
+// linked (`key`), or nothing at all when that run never got as far as writing one. A key a loop linked meanwhile,
+// an unlink, or another setup's key is left as it is.
+export async function restoreReleased(aside: string, key: string | undefined): Promise<boolean> {
   try {
     return await withFileLock(lockPath(), async () => {
       const current = await loadCloud();
-      if (current?.collectorId) return false;
+      if (key === undefined ? current !== null : current?.collectorId !== undefined || current?.publicKey !== key) return false;
       if (current) await rename(paths().cloud, besideCloud('waiting'));
-      await rename(aside, paths().cloud);
+      try { await rename(aside, paths().cloud); } catch (error) {
+        if (current) await rename(besideCloud('waiting'), paths().cloud).catch(() => undefined);
+        throw error;
+      }
       return true;
     }, LOCK_WAIT_MS);
   } catch { return false; }
