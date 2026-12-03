@@ -409,6 +409,11 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     const version = reply?.answer?.version;
     if (!reply || reply.status !== 200 || !reply.verified || !serverId || !Number.isSafeInteger(version) || (version as number) < 1) {
       const reason = reply?.verified && typeof reply.answer?.error === 'string' ? reply.answer.error.slice(0, 40) : null;
+      // A signed access_token_needed says the server has never used this refresh token (it answers so
+      // only for a token it holds no record of, before anything is renewed). So an earlier upload whose
+      // result was not known did not spend it either: the hold ends and the relay renews it again; the
+      // account goes, with a fresh access token, at a later ask while it is still offered.
+      if (reply?.verified && reply.status === 409 && reason === 'access_token_needed') held = false;
       // Turned away before the token was used, or a reason the server signed: renewing here goes on.
       if (reply && (NOT_USED.includes(reply.status) || (reply.verified && (reply.status === 403 || reply.status === 409)))) throw new HandOverError(uploadRefusal(reply.status, reply.answer), reply.status, reason);
       // Anything else may have reached the server, which renews the token at once: renewing the spent

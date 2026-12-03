@@ -709,6 +709,38 @@ test('an account held by an upload whose result was not known goes again when of
   } finally { await done(w); }
 });
 
+test('a held account the server answers access_token_needed is released: renewed here again, it goes with a fresh access token', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    w.cloud.loginAnswers.push(() => undefined, (request) => (request.kind === 'upload' ? { status: 502, body: {} } : undefined));
+    await reportCloud();
+    assert.equal((await account(ALICE.credentialId))!.managed?.uploading, true, 'held');
+    // Held with its access token ending: it goes without one, and the server answers that it needs one
+    // (it has never used this refresh token). Every retry would be the same, so the hold ends here.
+    await saveCredentials({ ...w.held, [ALICE.credentialId]: { ...w.held[ALICE.credentialId]!, expiresAt: Date.now() + 30_000 } });
+    w.cloud.loginAnswers.push(() => undefined, (request) => (request.kind === 'upload' ? { status: 409, body: { error: 'access_token_needed' } } : undefined));
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 2);
+    assert.equal(uploads(w)[1]!.body.accessToken, undefined);
+    assert.equal((await account(ALICE.credentialId))!.managed, undefined, 'released: the relay renews it again');
+    assert.equal((await loadCredentials())[ALICE.credentialId]!.refreshToken, w.held[ALICE.credentialId]!.refreshToken, 'the refresh token stays here');
+    assert.deepEqual([(await loadCloud())!.logins?.handOver?.notHanded, (await loadCloud())!.logins?.handOver?.last], [1, '409 access_token_needed']);
+    // The relay renewed it: still offered, it goes with the fresh access token.
+    const renewed = { ...w.held, [ALICE.credentialId]: { ...w.held[ALICE.credentialId]!, accessToken: `access-${randomBytes(12).toString('hex')}`, expiresAt: Date.now() + 3_600_000 } };
+    await saveCredentials(renewed);
+    w.cloud.loginAnswers.push(
+      () => undefined,
+      (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId, version: 1 })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; },
+    );
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 3);
+    assert.equal(uploads(w)[2]!.body.accessToken, renewed[ALICE.credentialId]!.accessToken);
+    assert.deepEqual([(await account(ALICE.credentialId))!.managed?.serverId, (await account(ALICE.credentialId))!.managed?.uploading], [serverId, undefined]);
+  } finally { await done(w); }
+});
+
 test('an account still keyed in the old form is never handed over; once its key moves, the offer for the new id goes', async () => {
   const w = await world();
   const lookup = rekeyIdentity.claude;
