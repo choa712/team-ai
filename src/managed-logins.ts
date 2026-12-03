@@ -273,8 +273,10 @@ async function takeOffers(store: CloudStore, offers: Offer[], options: PollOptio
     count.offered++;
     const name = maskLabel(local.label, 'partial', 0);
     // The access token goes with it, and must outlive the server's check: one about to end waits for
-    // the relay's renewal, and goes on a later cycle while the account is still offered.
-    if (!accessLastsForHandOver(credentials[local.credentialId]?.expiresAt)) {
+    // the relay's renewal, and goes on a later cycle while the account is still offered. An account held
+    // by an upload whose result was not known is not renewed here, so it never waits for that: it goes
+    // as before, with its access token only while that still lasts (handOver).
+    if (!local.managed?.uploading && !accessLastsForHandOver(credentials[local.credentialId]?.expiresAt)) {
       count.notHanded++;
       count.last = 'local access_expiring';
       options.log?.(`TeamAI Cloud: ${offer.provider} ${name} 계정은 접근 토큰이 곧 끝나 이번에는 올리지 않았습니다. 중계가 갱신한 뒤 다음에 올립니다.`);
@@ -393,9 +395,14 @@ async function handOver(store: CloudStore, config: TeamAIConfig, account: Stored
     if (!refreshToken) throw new HandOverError('이 PC 에 이 계정의 갱신 토큰이 없습니다. teamai login 으로 다시 로그인한 뒤 올립니다.');
     // An offer goes with the current access token, so the server can check whose login it is before it
     // renews anything. One about to end (or missing) does not go: the relay renews it, and it goes on a
-    // later cycle while it is still offered. The code flow sends the refresh token alone, as before.
-    if ('auto' in claim && (!read.accessToken || !accessLastsForHandOver(read.expiresAt))) throw new HandOverError('접근 토큰이 곧 끝나 이번에는 올리지 않았습니다. 중계가 갱신한 뒤 다음에 올립니다.');
-    const body = 'auto' in claim ? { ...claim, refreshToken, accessToken: read.accessToken! } : { ...claim, refreshToken };
+    // later cycle while it is still offered. An account held by an earlier upload whose result was not
+    // known is the exception: the relay does not renew a held account, so waiting would keep it stuck
+    // until its access token ran out. It goes as before, with the access token only while it lasts, and
+    // the server decides (a signed refusal keeps it held, as any refusal of a held account does).
+    // The code flow sends the refresh token alone, as before.
+    const fresh = Boolean(read.accessToken) && accessLastsForHandOver(read.expiresAt);
+    if ('auto' in claim && !fresh && !heldBefore) throw new HandOverError('접근 토큰이 곧 끝나 이번에는 올리지 않았습니다. 중계가 갱신한 뒤 다음에 올립니다.');
+    const body = 'auto' in claim && fresh ? { ...claim, refreshToken, accessToken: read.accessToken! } : { ...claim, refreshToken };
     // 2. Hand it over. Only a signed 200 counts; anything else leaves this PC renewing it as before.
     const reply = await signedPost(store, LOGIN_PATHS.upload(store.collectorId!), body, signal);
     const serverId = typeof reply?.answer?.accountId === 'string' && UUID.test(reply.answer.accountId) ? reply.answer.accountId.toLowerCase() : null;

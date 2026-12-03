@@ -684,6 +684,31 @@ test('an offered account whose access token ends within 2 minutes waits; once th
   } finally { await done(w); }
 });
 
+test('an account held by an upload whose result was not known goes again when offered, even with its access token ending', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID();
+    w.cloud.loginOffer = [offerOf(serverId, 'claude', ALICE.id)];
+    // The first upload's result is not known: the account is held, and the relay no longer renews it.
+    w.cloud.loginAnswers.push(() => undefined, (request) => (request.kind === 'upload' ? { status: 502, body: {} } : undefined));
+    await reportCloud();
+    assert.equal((await account(ALICE.credentialId))!.managed?.uploading, true, 'held');
+    assert.equal(uploads(w)[0]!.body.accessToken, w.held[ALICE.credentialId]!.accessToken, 'the first try carried the access token');
+    // Its access token runs out while it is held: it is not stuck waiting for a renewal that never
+    // comes. Offered again, it goes as before, without the spent access token.
+    const ending = { ...w.held, [ALICE.credentialId]: { ...w.held[ALICE.credentialId]!, expiresAt: Date.now() + 30_000 } };
+    await saveCredentials(ending);
+    w.cloud.loginAnswers.push(
+      () => undefined,
+      (request) => { if (request.kind !== 'upload') return undefined; w.cloud.loginList = [login('claude', ALICE.id, { serverId, version: 1 })]; w.cloud.loginOffer = []; return { status: 200, body: { accountId: serverId, version: 1 } }; },
+    );
+    await lastAskedAgo(5 * 60_000 + 1_000); await reportCloud();
+    assert.equal(uploads(w).length, 2);
+    assert.deepEqual(uploads(w)[1]!.body, { auto: true, accountId: serverId, refreshToken: w.held[ALICE.credentialId]!.refreshToken });
+    assert.deepEqual([(await account(ALICE.credentialId))!.managed?.serverId, (await account(ALICE.credentialId))!.managed?.uploading], [serverId, undefined]);
+  } finally { await done(w); }
+});
+
 test('an account still keyed in the old form is never handed over; once its key moves, the offer for the new id goes', async () => {
   const w = await world();
   const lookup = rekeyIdentity.claude;
