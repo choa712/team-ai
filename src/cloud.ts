@@ -93,8 +93,9 @@ export interface CloudStore {
   // The last ask for the company accounts the server renews for this PC (logins/access), and how many
   // server-managed accounts it left here.
   // `removed`: accounts the server's `remove` took off this PC so far, when the last went, and how many
-  // the last answer named that stay because they are marked personal here.
-  logins?: { at: string; outcome: string; status?: number; held?: number; handOver?: { at: string; offered: number; handed: number; notHanded: number; last?: string }; removed?: { total: number; at?: string; personalKept: number } };
+  // the last answer named that stay because they are marked personal here. `duplicates`: the same for
+  // second records of one server account taken off (managed-logins.ts removeDuplicateLogins).
+  logins?: { at: string; outcome: string; status?: number; held?: number; handOver?: { at: string; offered: number; handed: number; notHanded: number; last?: string }; removed?: { total: number; at?: string; personalKept: number }; duplicates?: { total: number; at?: string; personalKept: number } };
   // The last pass that moved accounts keyed in the old form to the current key (rekey.ts), and how
   // many old-form records were still waiting for their identity then. `removed`: Codex records keyed by
   // an organization id removed so far because their corrected key is a server-managed account's (the
@@ -1168,6 +1169,7 @@ export async function cloudStatus(): Promise<string> {
   if (store.rekey?.personalKept) lines.push(`  old-form keys  ${store.rekey.personalKept} kept because marked personal here: the same login as a server-managed account (remove it with teamai accounts if it is not needed)`);
   if (store.logins?.handOver) { const h = store.logins.handOver; lines.push(`  handed over    ${h.handed} of ${h.offered} offered at ${h.at}${h.notHanded ? `, last not handed: ${h.last ?? 'local'}` : ''}`); }
   if (store.logins?.removed) { const r = store.logins.removed; lines.push(`  removed by TeamAI Cloud: ${r.total}${r.at ? ` (last ${r.at})` : ''}${r.personalKept ? `, kept as personal: ${r.personalKept}` : ''}`); }
+  if (store.logins?.duplicates) { const d = store.logins.duplicates; lines.push(`  duplicate company logins removed: ${d.total}${d.at ? ` (last ${d.at})` : ''}${d.personalKept ? `, kept as personal: ${d.personalKept}` : ''}`); }
   if (store.identity?.last) lines.push(`  identity       announced ${store.identity.last.at}  ${store.identity.last.outcome}${store.identity.last.status ? ` (HTTP ${store.identity.last.status})` : ''}`);
   if (store.staleSeqs) lines.push(`  warning        the server took ${store.staleSeqs} report(s) as old. If this keeps happening, the device key may be in use elsewhere.`);
   if (store.gone) lines.push(`  the server says this device is unlinked (since ${store.gone}). Run "teamai cloud unlink" to delete its key here.`);

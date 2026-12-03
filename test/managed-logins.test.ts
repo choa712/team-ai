@@ -11,7 +11,7 @@ import test from 'node:test';
 import { AccountPool, ManagedTokenUnavailable } from '../src/account-pool.js';
 import { cloudInternals, cloudStatus, linkCloud, loadCloud, reportCloud } from '../src/cloud.js';
 import { cloudAccountId, type CloudProvider } from '../src/cloud-protocol.js';
-import { accessLastsForHandOver, pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
+import { accessLastsForHandOver, keptCopy, pollLogins, tokenIdentity, uploadLogin, uploadRefusal } from '../src/managed-logins.js';
 import { defaultConfig, forgetManagedAccount, loadConfig, loadCredentials, markUploading, paths, pruneManagedLeftovers, saveConfig, saveCredentials, setHandingPollMs, upsertAccount } from '../src/storage.js';
 setHandingPollMs(20);
 import { buildUsageReport } from '../src/usage.js';
@@ -1183,5 +1183,238 @@ test('an old copy is removed only by a relay that checks again under the lock th
     assert.equal((await loadCredentials())['codex:erin-old'], undefined);
     assert.ok((await account(`codex:${CHATGPT_KEY}`))?.managed);
     assert.deepEqual(left, ['codex:erin-old', 'codex:erin-old']);
+  } finally { await done(w); }
+});
+
+// ---------------------------------------------------------------------------
+// One server account held under two or more server-managed records. Seen on a real PC on 2026-12-03:
+// the server merged two of its account rows, so the old record (keyed `org-…:user-…`, cloud id of one
+// row) and a newer one (the current key, cloud id of the other) both name one server account. Every id
+// here is made up.
+const MERGED_AT = '2026-12-03T07:17:00.000Z';
+type Copy = { key: string; credentialId: string; createdAt: string; cloudId: string; version?: number; expiresIso: string; managed?: Partial<NonNullable<StoredAccount['managed']>>; ownership?: 'personal' };
+const OLD_COPY = 'codex:erin-old'; const NEW_COPY = `codex:${CHATGPT_KEY}`;
+
+// Erin's records, each server-managed with the given server id, in this order after the world's accounts.
+async function holdCopies(serverId: string, copies: Copy[]): Promise<Record<string, OAuthCredential>> {
+  const config = await loadConfig(); const credentials = await loadCredentials(); const held: Record<string, OAuthCredential> = {};
+  for (const c of copies) {
+    config.accounts.push({ id: c.key, provider: 'codex', label: 'erin@example.com', enabled: true, priority: null, credentialId: c.credentialId, createdAt: c.createdAt, ...(c.ownership ? { ownership: c.ownership } : {}),
+      managed: { version: c.version ?? 24, serverId, cloudId: c.cloudId, expiresAt: c.expiresIso, receivedAt: c.createdAt, ...c.managed } });
+    held[c.credentialId] = credentials[c.credentialId] = { accessToken: codexToken(CHATGPT, 'user-erin'), refreshToken: null, expiresAt: Date.parse(c.expiresIso), accountId: c.key.split(':')[0]!, userId: 'user-erin' };
+  }
+  await saveConfig(config); await saveCredentials(credentials);
+  return held;
+}
+// The old record and the newer one of the real PC; the answer delivers the newer one's cloud id.
+const oldCopy = (expiresIso: string, more: Partial<Copy> = {}): Copy => ({ key: ORG_KEY, credentialId: OLD_COPY, createdAt: earlier, cloudId: randomUUID(), expiresIso, ...more });
+const newCopy = (expiresIso: string, more: Partial<Copy> = {}): Copy => ({ key: CHATGPT_KEY, credentialId: NEW_COPY, createdAt: MERGED_AT, cloudId: cloudAccountId('codex', CHATGPT_KEY), expiresIso, ...more });
+const duplicatesOf = async () => (await loadCloud())!.logins?.duplicates;
+const managedAsks = (w: World) => w.relay.calls.filter((c) => c === 'POST /managed').length;
+
+test('one server account held twice: the record whose cloud id the answer delivers stays, the other leaves through the relay, and the new token lands on the one kept', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 25 });
+    const held = await holdCopies(serverId, [oldCopy(new Date(Date.now() + 3_000_000).toISOString()), newCopy(new Date(Date.now() + 3_000_000).toISOString())]);
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.equal(await account(OLD_COPY), undefined, 'the old record is gone');
+    assert.equal((await loadCredentials())[OLD_COPY], undefined, 'its token leaves the disk too');
+    const kept = (await account(NEW_COPY))!;
+    assert.deepEqual([kept.id, kept.managed?.serverId, kept.managed?.cloudId, kept.managed?.version], [CHATGPT_KEY, serverId, served.providerAccountId, 25]);
+    assert.equal((await loadCredentials())[NEW_COPY]!.accessToken, served.accessToken, 'the token of this answer lands on the record kept');
+    assert.equal((await loadConfig()).accounts.filter((a) => a.managed?.serverId === serverId).length, 1);
+    for (const other of [ALICE, CAROL, DAVE]) assert.deepEqual((await loadCredentials())[other.credentialId], w.held[other.credentialId]);
+    const duplicates = (await duplicatesOf())!;
+    assert.deepEqual([duplicates.total, duplicates.personalKept, typeof duplicates.at], [1, 0, 'string']);
+    const status = await cloudStatus();
+    assert.match(status, /duplicate company logins removed: 1 \(last \S+\)/);
+    assert.ok(!status.includes('erin@example.com') && !status.includes(held[OLD_COPY]!.accessToken) && !status.includes(served.accessToken), 'no address or token in the status');
+  } finally { await done(w); }
+});
+
+test('neither cloud id is the one delivered: the record keyed in the current form stays, even against a higher version and a newer record', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const expires = new Date(Date.now() + 3_000_000).toISOString();
+    const served = { ...login('codex', CHATGPT_KEY, { serverId, version: 26 }), providerAccountId: randomUUID() };
+    await holdCopies(serverId, [oldCopy(expires, { version: 25, createdAt: MERGED_AT }), newCopy(expires, { cloudId: randomUUID(), createdAt: earlier })]);
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.equal(await account(OLD_COPY), undefined);
+    const kept = (await account(NEW_COPY))!;
+    assert.deepEqual([kept.id, kept.managed?.cloudId, kept.managed?.version], [CHATGPT_KEY, served.providerAccountId, 26], 'the record kept takes the delivered cloud id with the token');
+    assert.equal((await duplicatesOf())!.total, 1);
+  } finally { await done(w); }
+});
+
+test('keptCopy: the delivered cloud id first, then the current form, then the higher version, then the newest, then the first held', () => {
+  const at = (key: string, cloudId: string, version: number, createdAt: string, credentialId = key): StoredAccount => ({ id: key, provider: 'codex', label: 'x@example.com', enabled: true, priority: null, credentialId, createdAt, managed: { version, serverId: randomUUID(), cloudId } });
+  const delivered = randomUUID();
+  const oldMatching = at(ORG_KEY, delivered, 1, earlier); const current = at(CHATGPT_KEY, randomUUID(), 9, MERGED_AT);
+  for (const order of [[oldMatching, current], [current, oldMatching]]) assert.equal(keptCopy(order, delivered), oldMatching, 'the delivered cloud id beats everything');
+  const lower = at('ws-a:user-1', randomUUID(), 24, MERGED_AT); const higher = at('ws-b:user-1', randomUUID(), 25, earlier);
+  for (const order of [[lower, higher], [higher, lower]]) assert.equal(keptCopy(order, delivered), higher, 'then the higher version');
+  const older = at('ws-a:user-1', randomUUID(), 24, earlier); const newer = at('ws-b:user-1', randomUUID(), 24, MERGED_AT);
+  for (const order of [[older, newer], [newer, older]]) assert.equal(keptCopy(order, delivered), newer, 'then the newest');
+  const first = at('ws-a:user-1', randomUUID(), 24, earlier, 'a'); const second = at('ws-a:user-1', randomUUID(), 24, earlier, 'b');
+  assert.equal(keptCopy([first, second], delivered), first, 'a full tie keeps the first held');
+});
+
+test('records being uploaded or handed over are left alone: nothing is asked of the relay for them', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 24 });
+    // The record kept already holds this answer's version and expiry, so nothing else goes to the relay.
+    const held = await holdCopies(serverId, [newCopy(served.expiresAt),
+      { key: 'ws-u1:user-erin', credentialId: 'codex:erin-u1', createdAt: earlier, cloudId: randomUUID(), expiresIso: served.expiresAt, managed: { uploading: true, handing: new Date().toISOString() } },
+      { key: 'ws-u2:user-erin', credentialId: 'codex:erin-u2', createdAt: earlier, cloudId: randomUUID(), expiresIso: served.expiresAt, managed: { uploading: true } }]);
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 1, 'the answer was read');
+    assert.equal(managedAsks(w), 0, 'no copy is asked to go');
+    for (const id of ['codex:erin-u1', 'codex:erin-u2', NEW_COPY]) assert.deepEqual((await loadCredentials())[id], held[id], id);
+    assert.equal((await account('codex:erin-u1'))?.managed?.uploading, true);
+    assert.equal((await account('codex:erin-u2'))?.managed?.uploading, true);
+    assert.equal(await duplicatesOf(), undefined);
+  } finally { await done(w); }
+});
+
+test('with a relay older than remove-duplicate, or none answering, nothing is removed and the copies wait', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 25 });
+    const expires = new Date(Date.now() + 3_000_000).toISOString();
+    const held = await holdCopies(serverId, [oldCopy(expires), newCopy(expires)]);
+    const records = async () => (await loadConfig()).accounts.filter((a) => a.managed?.serverId === serverId);
+    const before = await records();
+    const intact = async (why: string) => {
+      assert.deepEqual(await records(), before, why);
+      for (const id of [OLD_COPY, NEW_COPY]) assert.deepEqual((await loadCredentials())[id], held[id], why);
+    };
+    w.cloud.loginList = [served];
+    w.relay.managed = 400;
+    await reportCloud();
+    assert.ok(managedAsks(w) > 0, 'the relay was asked');
+    await intact('an older relay');
+    assert.equal(await duplicatesOf(), undefined);
+    await w.relay.close();
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    await intact('no relay answering');
+  } finally { await done(w); }
+});
+
+test('a second pass changes nothing', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 25 });
+    const expires = new Date(Date.now() + 3_000_000).toISOString();
+    const held = await holdCopies(serverId, [oldCopy(expires), newCopy(expires)]);
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.equal(await account(OLD_COPY), undefined);
+    const [config, credentials, asks] = [await readFile(paths().config, 'utf8'), await readFile(paths().credentials, 'utf8'), managedAsks(w)];
+    await lastAskedAgo(5 * 60_000 + 1_000);
+    await reportCloud();
+    assert.equal(accessAsks(w).length, 2, 'asked again');
+    assert.equal(managedAsks(w), asks, 'nothing more is asked of the relay');
+    assert.equal(await readFile(paths().config, 'utf8'), config);
+    assert.equal(await readFile(paths().credentials, 'utf8'), credentials);
+    assert.equal((await duplicatesOf())!.total, 1);
+    // The report names the server account once, under the record kept.
+    const ids = reportedCodexIds(w);
+    assert.equal(ids.filter((id) => id === served.providerAccountId).length, 1);
+    assert.ok(!w.cloud.reports.at(-1)!.text.includes(held[OLD_COPY]!.accessToken));
+  } finally { await done(w); }
+});
+
+test('three copies of one server account collapse to one', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 24 });
+    const third: Copy = { key: `cloud:${randomUUID()}`, credentialId: 'codex:erin-third', createdAt: MERGED_AT, cloudId: randomUUID(), version: 23, expiresIso: served.expiresAt };
+    await holdCopies(serverId, [third, oldCopy(served.expiresAt), newCopy(served.expiresAt)]);
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.deepEqual((await loadConfig()).accounts.filter((a) => a.managed?.serverId === serverId).map((a) => a.credentialId), [NEW_COPY]);
+    const credentials = await loadCredentials();
+    assert.deepEqual([credentials['codex:erin-third'], credentials[OLD_COPY], Boolean(credentials[NEW_COPY])], [undefined, undefined, true]);
+    assert.equal((await duplicatesOf())!.total, 2);
+    assert.match(await cloudStatus(), /duplicate company logins removed: 2 \(last \S+\)/);
+  } finally { await done(w); }
+});
+
+test('a server account the answer drops is not deduplicated: its records go the way the list takes them', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 24 });
+    await holdCopies(serverId, [oldCopy(served.expiresAt), newCopy(served.expiresAt)]);
+    w.cloud.loginList = [served]; w.cloud.loginDrop = [serverId];
+    await reportCloud();
+    assert.equal(await account(OLD_COPY), undefined);
+    assert.equal(await account(NEW_COPY), undefined);
+    assert.equal(await duplicatesOf(), undefined, 'dropped, not counted as copies removed');
+    assert.ok((await loadCloud())!.logins!.held === 0);
+  } finally { await done(w); }
+});
+
+test('a copy marked personal here is refused by the relay and counted apart', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId, version: 24 });
+    const held = await holdCopies(serverId, [oldCopy(served.expiresAt, { ownership: 'personal' }), newCopy(served.expiresAt)]);
+    w.cloud.loginList = [served];
+    await reportCloud();
+    assert.equal((await account(OLD_COPY))?.ownership, 'personal');
+    assert.deepEqual((await loadCredentials())[OLD_COPY], held[OLD_COPY]);
+    assert.deepEqual(await duplicatesOf(), { total: 0, personalKept: 1 });
+    assert.match(await cloudStatus(), /duplicate company logins removed: 0, kept as personal: 1/);
+  } finally { await done(w); }
+});
+
+test('the relay removes a copy only while, under the config lock, it and the record kept are still server-managed records of that server account', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const expires = new Date(Date.now() + 3_000_000).toISOString();
+    const held = await holdCopies(serverId, [oldCopy(expires), newCopy(expires)]);
+    const baseline = await readFile(paths().config, 'utf8');
+    const left: string[] = [];
+    const ask = (body: Record<string, unknown> = {}) => serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove-duplicate', credentialId: OLD_COPY, keep: NEW_COPY, serverId, ...body }))]) as unknown as IncomingMessage, undefined, undefined,
+      async (credentialId) => { left.push(credentialId); assert.ok((await loadCredentials())[credentialId], 'held before anything is removed'); });
+    const intact = async (why: string) => { assert.equal((await account(OLD_COPY))?.id, ORG_KEY, why); assert.deepEqual((await loadCredentials())[OLD_COPY], held[OLD_COPY], why); };
+    for (const body of [{ keep: OLD_COPY }, { keep: '' }, { serverId: 'not-a-uuid' }]) {
+      const answer = await ask(body);
+      assert.deepEqual([answer.status, answer.body], [400, { error: 'bad_request' }], JSON.stringify(body));
+      await intact(JSON.stringify(body));
+    }
+    assert.deepEqual(left, [], 'a malformed ask holds nothing');
+    const find = (config: TeamAIConfig, credentialId: string): StoredAccount => config.accounts.find((a) => a.credentialId === credentialId)!;
+    const refusals: Array<[string, string, (config: TeamAIConfig) => void]> = [
+      ['the record kept is gone', 'changed', (c) => { c.accounts = c.accounts.filter((a) => a.credentialId !== NEW_COPY); }],
+      ['the record kept names another server account', 'changed', (c) => { find(c, NEW_COPY).managed!.serverId = randomUUID(); }],
+      ['the record kept is held by an upload', 'changed', (c) => { find(c, NEW_COPY).managed!.uploading = true; }],
+      ['the record kept is another provider\'s', 'changed', (c) => { find(c, NEW_COPY).provider = 'claude'; }],
+      ['the copy names another server account', 'changed', (c) => { find(c, OLD_COPY).managed!.serverId = randomUUID(); }],
+      ['the copy is held by an upload', 'changed', (c) => { find(c, OLD_COPY).managed!.uploading = true; }],
+      ['the copy is no longer server-managed', 'changed', (c) => { delete find(c, OLD_COPY).managed; }],
+      ['the copy is being handed over', 'busy', (c) => { find(c, OLD_COPY).managed = { version: 0, uploading: true, handing: new Date().toISOString() }; }],
+      ['the copy is marked personal here', 'personal', (c) => { find(c, OLD_COPY).ownership = 'personal'; }],
+    ];
+    for (const [why, error, edit] of refusals) {
+      const config = await loadConfig(); edit(config); await saveConfig(config);
+      const answer = await ask();
+      assert.deepEqual([answer.status, answer.body], [409, { error }], why);
+      await intact(why);
+      await writeFile(paths().config, baseline);
+    }
+    // As the collector decided: the copy goes, tokens and all; the record kept stays.
+    const removed = await ask();
+    assert.deepEqual([removed.status, removed.body], [200, { removed: true }]);
+    assert.equal(await account(OLD_COPY), undefined);
+    assert.equal((await loadCredentials())[OLD_COPY], undefined);
+    assert.deepEqual((await loadCredentials())[NEW_COPY], held[NEW_COPY]);
+    assert.deepEqual(left, Array(refusals.length + 1).fill(OLD_COPY), 'renewals are held first, every time');
   } finally { await done(w); }
 });

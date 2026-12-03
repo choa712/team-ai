@@ -21,7 +21,10 @@
 // - the remove list (choa 2026-12-03, "PC 에서 빼기"): the access answer's `remove` names company
 //   accounts an administrator took off this PC. Each one here with that provider and provider account
 //   id goes, a sign-in made on this PC included, the way `teamai accounts` removes one; one this PC
-//   marks personal stays, and one being handed over or renewed waits for a later cycle.
+//   marks personal stays, and one being handed over or renewed waits for a later cycle;
+// - one server account held twice (2026-12-03): two or more server-managed records with one server id,
+//   after the server merged two of its account rows into one. One stays (keptCopy) and the running relay
+//   removes the others (removeDuplicateLogins).
 //
 // Both calls are signed like a report (only the path line differs) and their answers count only when
 // the pinned server key signed them for this very request (loginResponseSigningText).
@@ -32,7 +35,7 @@
 import { createInterface } from 'node:readline/promises';
 import { claudeIdentity, codexIdentity } from './auth.js';
 import { maskLabel } from './redact.js';
-import { legacyKey } from './rekey.js';
+import { legacyKey, organizationKeyed } from './rekey.js';
 import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
 import { CLOUD_PROVIDERS, cloudAccountId, loginResponseSigningText, requestSigningTextAt, responseSignatureVerifies, serverKeyFromSpki, sha256Hex, signWithDeviceKey, UUID, type CloudProvider } from './cloud-protocol.js';
 import { withFileLock } from './process-identity.js';
@@ -188,10 +191,16 @@ export async function relayRoutes(config: TeamAIConfig, provider: CloudProvider,
     && (cloudAccountId(provider, a.id) === cloudId || a.id === `cloud:${cloudId}`));
 }
 
-export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number; handOver?: HandOverCount; removal?: RemovalCount }
+export interface LoginsOutcome { outcome: 'received' | 'unreachable' | 'unverified' | 'refused' | 'malformed'; status?: number; received: number; dropped: number; failed: number; handOver?: HandOverCount; removal?: RemovalCount; duplicates?: RemovalCount }
 // What the `remove` of one access answer came to: accounts that left this PC, ones kept because they are
-// marked personal here, and ones asked again next cycle (a hand-over or a renewal under way).
+// marked personal here, and ones asked again next cycle (a hand-over or a renewal under way). The same
+// for the second records of one server account it took off (`duplicates`).
 export interface RemovalCount { removed: number; personalKept: number; waiting: number }
+type Tally = { total: number; at?: string; personalKept: number };
+// A running total of what left this PC, with the time of the last; the personal ones kept are this
+// answer's count (the server keeps naming them). An answer not read leaves it as it was.
+const tallied = (before: Tally | undefined, count: RemovalCount | undefined, at: string): Tally | undefined =>
+  count && (before || count.removed || count.personalKept) ? { total: (before?.total ?? 0) + count.removed, ...(count.removed ? { at } : before?.at ? { at: before.at } : {}), personalKept: count.personalKept } : before;
 // What the offer of one access answer came to: accounts offered that this PC holds itself, how many
 // went over, and the last refusal or failure in a short form (status and reason, never a token).
 export interface HandOverCount { offered: number; handed: number; notHanded: number; last?: string }
@@ -209,8 +218,9 @@ function relayRows(view: RelayView): Map<string, Row> {
 // Cloud starts its relay with no account for this). Callers hold the cloud lock. Null when not due.
 export async function pollLogins(store: CloudStore, view: RelayView, options: PollOptions = {}): Promise<LoginsOutcome | null> {
   if (!view.running || !store.collectorId) return null;
-  const now = Date.now(); const config = await loadConfig(); const rows = relayRows(view);
-  const held = config.accounts.filter((a) => a.managed && !a.managed.uploading && CLOUD_PROVIDERS.includes(a.provider as CloudProvider));
+  const now = Date.now(); let config = await loadConfig(); const rows = relayRows(view);
+  const heldIn = (c: TeamAIConfig): StoredAccount[] => c.accounts.filter((a) => a.managed && !a.managed.uploading && CLOUD_PROVIDERS.includes(a.provider as CloudProvider));
+  let held = heldIn(config);
   // Refused upstream or expired: asked for again, naming the version that failed.
   const stale = held.filter((a) => a.managed!.serverId && STALE_ERROR.test(rows.get(`${a.provider}\n${a.id}`)?.error ?? '')).map((a) => ({ accountId: a.managed!.serverId!, version: a.managed!.version }));
   const soon = held.some((a) => { const expiry = Date.parse(rows.get(`${a.provider}\n${a.id}`)?.tokenExpiresAt ?? a.managed!.expiresAt ?? ''); return !Number.isFinite(expiry) || expiry - now < REFETCH_BEFORE_MS; });
@@ -221,11 +231,11 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   const finish = async (result: LoginsOutcome): Promise<LoginsOutcome> => {
     // Removals add up with the time of the last; the personal ones kept are this answer's count (the
     // server keeps naming them until it is told otherwise). An answer not read leaves both as they were.
-    const before = store.logins?.removed; const r = result.removal;
-    const removed = r && (before || r.removed || r.personalKept) ? { total: (before?.total ?? 0) + r.removed, ...(r.removed ? { at: new Date(now).toISOString() } : before?.at ? { at: before.at } : {}), personalKept: r.personalKept } : before;
+    const removed = tallied(store.logins?.removed, result.removal, new Date(now).toISOString());
+    const duplicates = tallied(store.logins?.duplicates, result.duplicates, new Date(now).toISOString());
     store.logins = { at: new Date(now).toISOString(), outcome: result.outcome, ...(result.status !== undefined ? { status: result.status } : {}), held: (await loadConfig()).accounts.filter((a) => a.managed && !a.managed.uploading).length,
       ...(result.handOver?.offered ? { handOver: { at: new Date(now).toISOString(), ...result.handOver } } : store.logins?.handOver ? { handOver: store.logins.handOver } : {}),
-      ...(removed ? { removed } : {}) };
+      ...(removed ? { removed } : {}), ...(duplicates ? { duplicates } : {}) };
     await cloudInternals.saveCloud(store); return result;
   };
   const reply = await signedPost(store, LOGIN_PATHS.access(store.collectorId), stale.length ? { stale } : {}, options.signal);
@@ -243,8 +253,14 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   const named = (entry: { provider: string; cloudId: string }): boolean => (removal ?? []).some((r) => r.provider === entry.provider && r.cloudId === entry.cloudId);
   const removalCount: RemovalCount = { removed: 0, personalKept: 0, waiting: 0 };
   const staleIds = new Set(stale.map((s) => s.accountId));
-  for (const login of list.logins) {
-    if (list.drop.has(login.serverId) || named(login)) continue;
+  // The logins this answer lands: not dropped, not removed.
+  const landing = list.logins.filter((login) => !list.drop.has(login.serverId) && !named(login));
+  // One server account held under two or more records goes down to one before the list lands, so its
+  // token lands on the record kept. The others leave through the relay; the files are read again after.
+  const duplicates: RemovalCount = { removed: 0, personalKept: 0, waiting: 0 };
+  await removeDuplicateLogins(config, landing, duplicates, options);
+  if (duplicates.removed) { config = await loadConfig(); held = heldIn(config); }
+  for (const login of landing) {
     // An account still marked as being uploaded is one whose upload result was not known (the upload
     // itself holds the cloud lock): listed, the server has it, and it turns server-managed here.
     const local = config.accounts.find((a) => matches(a, login));
@@ -263,6 +279,7 @@ export async function pollLogins(store: CloudStore, view: RelayView, options: Po
   // held by a hand-over.
   if (removal?.length) await removeNamed(config, removal, removalCount, options);
   if (removal) outcome.removal = removalCount;
+  outcome.duplicates = duplicates;
   if (options.offers === false) return finish({ ...outcome, status: 200 });
   // The offer, after the list: an account handed over now is not in this answer, and is not dropped.
   const offers = parseOffer(reply.answer);
@@ -293,6 +310,45 @@ async function removeNamed(config: TeamAIConfig, removal: Offer[], count: Remova
       const said = cloudInternals.answered(answer) ? answer : null;
       if (said?.status === 200) {
         if (said.json?.removed === true) { count.removed++; options.log?.(`TeamAI Cloud: 관리자가 뺀 ${entry.provider} ${name} 계정을 이 PC 에서 지웠습니다.`); }
+      } else if (said?.status === 409 && said.json?.error === 'personal') count.personalKept++;
+      else count.waiting++;
+    }
+  }
+}
+
+// Which of the records holding one server account stays: the one whose cloud id is the provider account
+// id the answer delivers for that server account, then one keyed in the current form (no `org-…`
+// account part, rekey.ts), then the higher login version, then the newest; on a full tie the first held.
+export function keptCopy(copies: StoredAccount[], deliveredCloudId: string): StoredAccount {
+  const rank = (a: StoredAccount): number[] => [a.managed?.cloudId === deliveredCloudId ? 1 : 0, organizationKeyed(a) ? 0 : 1, a.managed?.version ?? 0, Date.parse(a.createdAt) || 0];
+  return copies.reduce((best, a) => {
+    const [mine, theirs] = [rank(a), rank(best)];
+    const differ = mine.findIndex((value, i) => value !== theirs[i]);
+    return differ >= 0 && mine[differ]! > theirs[differ]! ? a : best;
+  });
+}
+
+// One server account this answer lands, held here under two or more server-managed records: the server
+// merged two of its account rows into one, and each record came in under one of them (seen 2026-12-03:
+// two cloud ids of one Codex login now name one server account). rekey.ts moves or removes only records
+// signed in here, so both stayed and the pool listed the account twice. One stays (keptCopy); each other
+// goes the way `remove-copy` takes one off: the running relay stops renewing it, waits out a renewal
+// under way and checks again under the config lock that the record kept is still there with the same
+// server id (`remove-duplicate`). Nothing here writes the files: with no relay answering, or one older
+// than that action, the copies wait for the next answer. A record being uploaded or handed over is
+// neither kept nor removed, and one signed in here carries no server id and is not looked at. One marked
+// personal here is refused by the relay and counted.
+async function removeDuplicateLogins(config: TeamAIConfig, landing: ServerLogin[], count: RemovalCount, options: PollOptions): Promise<void> {
+  for (const login of landing) {
+    const copies = config.accounts.filter((a) => a.provider === login.provider && a.managed?.serverId === login.serverId && !a.managed.uploading);
+    if (copies.length < 2) continue;
+    const keep = keptCopy(copies, login.cloudId);
+    for (const copy of copies) {
+      if (copy === keep) continue;
+      const answer = await cloudInternals.relayPost(config, '/managed', { action: 'remove-duplicate', credentialId: copy.credentialId, keep: keep.credentialId, serverId: login.serverId }, options.signal);
+      const said = cloudInternals.answered(answer) ? answer : null;
+      if (said?.status === 200) {
+        if (said.json?.removed === true) { count.removed++; options.log?.(`TeamAI Cloud: 서버 계정 하나를 두 번 가진 ${login.provider} ${maskLabel(copy.label, 'partial', 0)} 기록 하나를 이 PC 에서 지웠습니다.`); }
       } else if (said?.status === 409 && said.json?.error === 'personal') count.personalKept++;
       else count.waiting++;
     }

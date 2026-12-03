@@ -231,6 +231,16 @@ export async function removeAccountForCloud(credentialId: string, stillWanted?: 
   });
 }
 
+// One server account (`managed.serverId`) held under two or more server-managed records
+// (managed-logins.ts removeDuplicateLogins): the relay removes a copy only while, under the config lock
+// with the files as they are then, both it and the record kept (`keep`) are still server-managed records
+// of that provider and that server account, neither being uploaded. A kept record gone, moved to another
+// server account or taken back by an upload, and nothing is removed (removeAccountForCloud 'changed').
+export const duplicateOfKept = (keep: string, serverId: string) => (config: TeamAIConfig, _credentials: Record<string, OAuthCredential>, account: StoredAccount): boolean => {
+  const heldAs = (a: StoredAccount | undefined): boolean => !!a && a.provider === account.provider && !!a.managed && !a.managed.uploading && a.managed.serverId === serverId;
+  return heldAs(account) && heldAs(config.accounts.find((a) => a.credentialId === keep));
+};
+
 // ---------------------------------------------------------------------------
 // Server-managed company accounts (bs-teamai-cloud security design 4.18.8)
 

@@ -671,6 +671,24 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   not well formed is ignored whole (the list and `drop` in the same answer still
   apply). `teamai cloud status` shows `removed by TeamAI Cloud: 1 (last ...)`,
   and `, kept as personal: 1` while the last answer named one marked personal.
+- **One server account held twice.** When the server merges two of its
+  account rows into one, two provider account ids name one server account, and
+  a PC that took a login under each holds it under two records with the same
+  server id; the pool then lists the account twice. Before the access answer's
+  list lands, the PC keeps one record for each server account the answer lands:
+  the one whose cloud id is the `providerAccountId` the answer delivers for it,
+  else the one keyed in the current form (no `org-…` account part), else the
+  higher login version, else the newest. Only the running relay removes the
+  others, the way `remove` takes one off: it first stops renewing the record and
+  waits out a renewal under way, then, under the config lock, removes it only
+  while the kept record is still there with the same server id and neither is
+  being uploaded. With no relay answering, or an older one, nothing is removed
+  and the copies wait. A server account the answer drops or removes goes that
+  way instead. A record being uploaded or handed over is never removed, a
+  sign-in made on this PC carries no server id and is not looked at, and one
+  marked personal here stays. `teamai cloud status` shows `duplicate company
+  logins removed: 1 (last ...)`, and `, kept as personal: 1` while the last
+  answer left one marked personal.
 - **Accounts keyed in the old form.** A login stored before the key carried
   the organization (Claude) or the user (Codex) is keyed by the account id
   alone, and TeamAI Cloud derives ids from the current form only. Before each
