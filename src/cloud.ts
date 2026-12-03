@@ -514,13 +514,18 @@ export async function setupCloud(options: SetupOptions): Promise<{ ok: boolean; 
           // (waiting, refused, stopped, an error) puts the old enrollment back, so 410s from something in between
           // cannot leave this PC without its link once they stop; the new key waits beside it and the next run of
           // this line goes on with it. Nothing is put back once the state is no longer this run's (restoreReleased).
-          let result: { ok: boolean; outcome: SetupOutcome } | undefined; let restored = false;
+          // Only an approval ends this well: without one, setup fails whether the put-back happened, was not this
+          // run's to do (an unlink meanwhile), or failed (then the journal stays and the next setup or loop does it).
+          let result: { ok: boolean; outcome: SetupOutcome } | undefined; let back: PutBack | null = null;
           try { result = await setupCloud({ ...options, healed: true }); } finally {
             if (result?.outcome === 'approved') await endHealing();
-            else restored = await restoreReleased();
-            if (restored) log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
+            else {
+              back = await restoreReleased();
+              if (back === 'restored') log('이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
+              if (back === 'failed') log('승인을 받지 못했고 예전 등록도 지금 제자리로 되돌리지 못했습니다. 다음에 teamai setup 이나 보고 루프(teamai supervise, teamai cloud run)가 돌 때 되돌립니다.');
+            }
           }
-          return restored ? { ok: false, outcome: result.outcome } : result;
+          return back === null ? result : { ok: false, outcome: result.outcome };
         }
       }
       const advice = announceAdvice(again, groupedFingerprint(deviceFingerprint(store)));
@@ -1219,9 +1224,11 @@ async function putBack(owner?: number): Promise<boolean> {
   await rm(besideCloud('healing'), { force: true });
   return restored;
 }
-// The put-back for this run's own set-aside (setupCloud, when its new key was not approved).
-export async function restoreReleased(): Promise<boolean> {
-  try { return await withFileLock(lockPath(), () => putBack(process.pid), LOCK_WAIT_MS); } catch { return false; }
+// The put-back for this run's own set-aside (setupCloud, when its new key was not approved): done, not this run's to
+// do any more (no journal of its own, or a state that is not the set-aside's), or failed (the journal stays).
+export type PutBack = 'restored' | 'left' | 'failed';
+export async function restoreReleased(): Promise<PutBack> {
+  try { return await withFileLock(lockPath(), () => putBack(process.pid), LOCK_WAIT_MS) ? 'restored' : 'left'; } catch { return 'failed'; }
 }
 
 // Finishes the put-back for a setup that set the enrollment aside and was killed (or the PC restarted) before its

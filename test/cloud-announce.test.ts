@@ -766,7 +766,7 @@ test('setup puts the old enrollment back unless the new key is approved in that 
     assert.equal(files.includes('teamai-cloud.waiting.json'), false);
     assert.equal(files.filter((f) => f.startsWith('teamai-cloud.released-')).length, 1, 'the old enrollment stays beside it');
     // Linked meanwhile (a loop took the approval): nothing is put back.
-    assert.equal(await restoreReleased(), false);
+    assert.equal(await restoreReleased(), 'left');
     assert.equal((await loadCloud())!.publicKey, waiting.publicKey);
   } finally { await done(w); }
 });
@@ -985,7 +985,7 @@ test('a waiting key that does not read as an enrollment is not put in place, and
     assert.equal(await loadCloud(), null);
     // Something unreadable lands in place meanwhile: the put-back moves it beside and brings the enrollment back.
     await writeFile(paths().cloud, '{ not json', { mode: 0o600 });
-    assert.equal(await restoreReleased(), true);
+    assert.equal(await restoreReleased(), 'restored');
     assert.equal((await loadCloud())!.publicKey, linked.publicKey);
     assert.ok((await loadCloud())!.restoredAt, 'marked, so a running report loop starts it on its own schedule');
     const files = await readdir(folder);
