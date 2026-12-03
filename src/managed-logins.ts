@@ -26,6 +26,7 @@
 import { createInterface } from 'node:readline/promises';
 import { claudeIdentity, codexUserId, decodeJwt } from './auth.js';
 import { maskLabel } from './redact.js';
+import { legacyKey } from './rekey.js';
 import { cloudInternals, loadCloud, type CloudStore, type RelayView } from './cloud.js';
 import { CLOUD_PROVIDERS, cloudAccountId, loginResponseSigningText, requestSigningTextAt, responseSignatureVerifies, serverKeyFromSpki, sha256Hex, signWithDeviceKey, UUID, type CloudProvider } from './cloud-protocol.js';
 import { withFileLock } from './process-identity.js';
@@ -259,6 +260,9 @@ async function takeOffers(store: CloudStore, offers: Offer[], options: PollOptio
   for (const offer of offers) {
     const local = config.accounts.find((a) => a.provider === offer.provider && cloudIdOf(a) === offer.cloudId);
     if (!local || local.ownership === 'personal' || (local.managed && !local.managed.uploading)) continue;
+    // Still keyed in the old form (rekey.ts): the server would renew the token before finding the
+    // identity does not match the id it offered, and the renewal spends this PC's refresh token.
+    if (legacyKey(local)) continue;
     count.offered++;
     const name = maskLabel(local.label, 'partial', 0);
     try {

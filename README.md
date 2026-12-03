@@ -639,6 +639,20 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   `teamai cloud status` shows how many of the last offer went over and the
   last refusal (`handed over 1 of 2 offered at ..., last not handed: 409
   already_used`).
+- **Accounts keyed in the old form.** A login stored before the key carried
+  the organization (Claude) or the user (Codex) is keyed by the account id
+  alone, and TeamAI Cloud derives ids from the current form only. Before each
+  report the collector moves such a record to the current key once its
+  identity is known: a Codex token names its user (read locally), and a
+  Claude access token is asked for its profile (at most once per half hour per
+  account, never renewed for it; a lapsed token is asked again after the relay
+  renewed it). Only the key changes: the entry, its tokens, settings, order
+  and personal mark stay, and the running relay takes the change at once. A
+  login stored under both forms keeps the copy with the later token. An
+  old-form record is never handed over until its key has moved. `teamai
+  accounts` marks one `(old key form: not handed to TeamAI Cloud until moved)`
+  and a moved one `(key moved <date>)`; `teamai cloud status` shows
+  `old-form keys  N moved to the current key, M waiting for identity`.
 - **Handing an account over (`teamai cloud upload <account>`).** An
   administrator gets a one-time code (`tlu_...`, 10 minutes, one use) from the
   dashboard for an account and this PC, then runs the command on the PC that
