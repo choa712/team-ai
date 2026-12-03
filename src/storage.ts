@@ -216,13 +216,16 @@ export async function removeAccount(credentialId: string): Promise<boolean> {
 // TeamAI Cloud's `remove` (choa 2026-12-03, "PC 에서 빼기"): the same removal as by hand, under the same
 // lock, of an account an administrator took off this PC, whether the server or a sign-in here put it
 // here. An account marked personal on this PC stays, and one being handed over waits for a later cycle.
-export async function removeAccountForCloud(credentialId: string): Promise<'removed' | 'personal' | 'busy' | 'missing'> {
+// `stillWanted`, asked under the same lock with the files as they are then, can refuse ('changed'): the
+// reason the caller decided to remove the account no longer holds (rekey.ts sameAsManagedNow).
+export async function removeAccountForCloud(credentialId: string, stillWanted?: (config: TeamAIConfig, credentials: Record<string, OAuthCredential>, account: StoredAccount) => boolean): Promise<'removed' | 'personal' | 'busy' | 'missing' | 'changed'> {
   return withConfigLock(async () => {
     const config = await loadConfig(); const account = config.accounts.find((a) => a.credentialId === credentialId);
     if (!account) return 'missing';
     if (account.ownership === 'personal') return 'personal';
     if (handingNow(account)) return 'busy';
     const credentials = await loadCredentials();
+    if (stillWanted && !stillWanted(config, credentials, account)) return 'changed';
     config.accounts = config.accounts.filter((a) => a.credentialId !== credentialId); delete credentials[credentialId];
     await Promise.all([saveConfig(config), saveCredentials(credentials)]); return 'removed';
   });

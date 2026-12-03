@@ -17,7 +17,7 @@ import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildUsageReport, type UsageReport } from './usage.js';
-import { atomicWrite, loadConfig, loadState, paths, removeAccountForCloud, saveConfig, withConfigLock } from './storage.js';
+import { atomicWrite, loadConfig, loadState, paths, saveConfig, withConfigLock } from './storage.js';
 import { processAlive, processCommandLine, startedBy, withFileLock } from './process-identity.js';
 import { EMAIL, maskLabel, redactor } from './redact.js';
 import { canonicalWindowName, windowNameFor } from './signals.js';
@@ -965,19 +965,15 @@ function settleEvents(store: CloudStore, carried: CloudEvent[], ackedTo: number,
 
 // Codex records keyed by an organization id whose corrected key a server-managed account holds
 // (rekey.ts): the same login, which the server manages and already handed this PC. Each goes the way
-// the access answer's `remove` takes one off (#27): a running relay removes it under the config lock
-// and refuses while it renews or hands it over, or while it is marked personal; with no relay running
-// the same guarded removal runs here (a relay started meanwhile lets go of it at the /sync after, and
-// its entry then goes, forgetDroppedCredentials). Anything else waits for the next report.
-async function removeSameAsManaged(config: TeamAIConfig, credentialIds: string[], relayDown: boolean, signal?: AbortSignal): Promise<{ removed: number; personalKept: number; waiting: number; dropped: string[] }> {
-  const count = { removed: 0, personalKept: 0, waiting: 0, dropped: [] as string[] };
+// the access answer's `remove` takes one off (#27), through the running relay only (`remove-copy`): it
+// removes the record under the config lock, after checking under that lock that the server's copy is
+// still there and the record is still the same login (sameAsManagedNow), and refuses while it renews or
+// hands the record over, or while it is marked personal. With no relay answering (none running, or one
+// still starting), or one older than `remove-copy`, nothing is removed and the record waits.
+async function removeSameAsManaged(config: TeamAIConfig, credentialIds: string[], signal?: AbortSignal): Promise<{ removed: number; personalKept: number; waiting: number }> {
+  const count = { removed: 0, personalKept: 0, waiting: 0 };
   for (const credentialId of credentialIds) {
-    if (relayDown) {
-      const done = await removeAccountForCloud(credentialId);
-      if (done === 'removed') { count.removed++; count.dropped.push(credentialId); } else if (done === 'personal') count.personalKept++; else if (done === 'busy') count.waiting++;
-      continue;
-    }
-    const answer = await relayPost(config, '/managed', { action: 'remove', credentialId }, signal);
+    const answer = await relayPost(config, '/managed', { action: 'remove-copy', credentialId }, signal);
     if (answered(answer) && answer.status === 200) { if (answer.json?.removed === true) count.removed++; }
     else if (answered(answer) && answer.status === 409 && answer.json?.error === 'personal') count.personalKept++;
     else count.waiting++;
@@ -1004,10 +1000,10 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
       // A Codex login keyed by an organization id takes its corrected ids in credentials.json, which a
       // running relay writes back over from memory unless it takes them from disk (`takesIdentity`).
       const moved = await rekeyLegacyAccounts({ mergeDuplicates: down, correctCredentials: down || (answered(probe) && probe.json?.takesIdentity === true) });
-      const removal = await removeSameAsManaged(await loadConfig(), moved.sameAsManaged, down, options.signal);
-      if (moved.rekeyed || moved.merged || removal.dropped.length) {
+      const removal = await removeSameAsManaged(await loadConfig(), moved.sameAsManaged, options.signal);
+      if (moved.rekeyed || moved.merged) {
         await relayCall(await loadConfig(), '/sync', { method: 'POST', signal: options.signal });
-        await forgetDroppedCredentials([...moved.dropped, ...removal.dropped]);
+        await forgetDroppedCredentials(moved.dropped);
       }
       const personalKept = moved.personalKept + removal.personalKept;
       if (moved.rekeyed || moved.merged || moved.waiting || moved.duplicates || removal.removed || personalKept || store.rekey) {

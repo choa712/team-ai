@@ -11,6 +11,7 @@ import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderI
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
 import { packageVersion, SERVER_VERSION } from './version.js';
+import { sameAsManagedNow } from './rekey.js';
 
 // How long a stopping server waits for in-flight responses before cutting them.
 const DRAIN_MS = 5_000;
@@ -492,7 +493,8 @@ export async function ownsServerPid(pid: number, config?: TeamAIConfig): Promise
 // POST /managed: { action: 'put', provider, accountKey, label, version, serverId, cloudId, expiresAt,
 // credential }, { action: 'drop', credentialId }, or { action: 'handed', credentialId, version,
 // serverId, cloudId } from `teamai cloud upload` once the server took the login, or { action: 'remove',
-// credentialId } for an account the access answer's `remove` names. The values are checked
+// credentialId } for an account the access answer's `remove` names, or { action: 'remove-copy',
+// credentialId } for an old Codex record of an account the server manages (rekey.ts). The values are checked
 // here, not trusted: the body comes from the collector or the upload, which got them from a signed
 // server answer, but a shape is cheap to check. `land` updates the pools' memory before the files;
 // `renewing` says whether a pool is renewing an account's token now.
@@ -529,6 +531,17 @@ export async function serveManaged(req: import('node:http').IncomingMessage, lan
     const done = await removeAccountForCloud(value.credentialId);
     if (done === 'personal' || done === 'busy') return { status: 409, body: { error: done }, note: '' };
     return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An account was removed from this PC (TeamAI Cloud)' : '' };
+  }
+  // rekey.ts: a Codex record keyed by an organization id whose corrected key a server-managed account
+  // holds, the same login kept twice. Removed the way `remove` removes one, and only while that is still
+  // so, asked again under the config lock (sameAsManagedNow): a relay older than this action answers
+  // 400 and the record waits.
+  if (value.action === 'remove-copy') {
+    if (!text(value.credentialId, 300)) return bad;
+    if (renewing(value.credentialId)) return { status: 409, body: { error: 'busy' }, note: '' };
+    const done = await removeAccountForCloud(value.credentialId, sameAsManagedNow);
+    if (done === 'personal' || done === 'busy' || done === 'changed') return { status: 409, body: { error: done }, note: '' };
+    return { status: 200, body: { removed: done === 'removed' }, note: done === 'removed' ? 'An old Codex record of an account TeamAI Cloud manages was removed from this PC' : '' };
   }
   const credential = value.credential && typeof value.credential === 'object' && !Array.isArray(value.credential) ? value.credential as Record<string, unknown> : undefined;
   if (value.action !== 'put' || !(PROVIDER_IDS as readonly unknown[]).includes(value.provider) || !text(value.accountKey, 300) || typeof value.label !== 'string' || value.label.length > 300

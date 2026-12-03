@@ -223,9 +223,12 @@ another user than the key, waits. The credential is written to
 `takesIdentity: true` on `/health` (it takes the correction from disk; an older
 relay would write the organization id back). When the corrected key is a
 server-managed account's, the old record is the same login the server already
-manages: it goes through the relay's `POST /managed` `{action: 'remove'}` (with
-no relay, `removeAccountForCloud`), never by editing `config.json` while a relay
-runs; one marked personal here stays and `teamai cloud status` says so. New
+manages: only the running relay removes it (`POST /managed`
+`{action: 'remove-copy'}`), the way `remove` does, after checking again under the
+config lock that the server's copy is still there and the record is still that
+login; with no relay answering, or one older than that action, it waits. Never
+remove it by editing `config.json`. One marked personal here stays and `teamai
+cloud status` says so. New
 imports always take the account from the token's claim; only a token that names
 none falls back to the file's id.
 Company accounts the server renews reach this PC as access tokens only: the

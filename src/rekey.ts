@@ -23,12 +23,13 @@
 // which a running relay writes back over from memory: only a relay that takes the correction from disk
 // (account-pool.ts, `takesIdentity` on /health) lets it stand, so with an older one the record waits.
 // When the corrected key is a server-managed account's, this record is the very login the server
-// already manages and handed this PC: the caller removes it the guarded way (cloud.ts, the relay's
-// `remove`), never this file; one marked personal here stays, and is counted.
+// already manages and handed this PC: the caller asks the running relay to remove it (cloud.ts, the
+// relay's `remove-copy`, which checks that again under the config lock), never this file; one marked
+// personal here stays, and is counted.
 import { claudeIdentity, codexIdentity, codexUserId, isOrganizationId } from './auth.js';
 import { cloudAccountId, type CloudProvider } from './cloud-protocol.js';
 import { handingNow, loadConfig, loadCredentials, saveConfig, saveCredentials, withConfigLock } from './storage.js';
-import type { OAuthCredential, StoredAccount } from './types.js';
+import type { OAuthCredential, StoredAccount, TeamAIConfig } from './types.js';
 
 // A Claude record whose profile could not be read is asked again after this long.
 export const CLAUDE_CHECK_EVERY_MS = 30 * 60_000;
@@ -98,6 +99,21 @@ async function targetKey(account: StoredAccount, credential: OAuthCredential, no
 const serverManaged = (account: StoredAccount): boolean => !!account.managed && !account.managed.uploading;
 // The id a record is reported under (managed-logins.ts cloudIdOf, not imported: that module imports this one).
 const reportedId = (account: StoredAccount): string => account.managed?.cloudId ?? cloudAccountId(account.provider as CloudProvider, account.id);
+// The server-managed account that holds a corrected Codex key: by that key, or keyed by the server's id
+// alone (`cloud:<id>`, managed-logins.ts placeLogin) and reported under the id the key gives.
+const managedHolder = (accounts: StoredAccount[], account: StoredAccount, key: string): StoredAccount | undefined =>
+  accounts.find((a) => a !== account && a.provider === account.provider && serverManaged(a) && (a.id === key || reportedId(a) === cloudAccountId('codex', key)));
+
+// Whether a record is, right now, an organization-keyed Codex record whose corrected key a server-managed
+// account holds: the same login kept twice. The relay asks this again under the config lock, with the
+// files as they are then, before it removes the record (`remove-copy`, runtime.ts): a server copy gone, a
+// record moved, signed in to again or being handed over in between, and nothing is removed.
+export function sameAsManagedNow(config: TeamAIConfig, credentials: Record<string, OAuthCredential>, account: StoredAccount): boolean {
+  if (!organizationKeyed(account) || !legacyKey(account) || handingNow(account)) return false;
+  const credential = credentials[account.credentialId];
+  const target = credential ? organizationTarget(account, credential) : undefined;
+  return !!target?.key && !!managedHolder(config.accounts, account, target.key);
+}
 // The login entry with the corrected ids; tokens, expiry and everything else as they are on disk now.
 const withIds = (credential: OAuthCredential, ids: CodexIds): OAuthCredential => ({ ...credential, accountId: ids.accountId, ...(ids.userId ? { userId: ids.userId } : {}) });
 
@@ -137,10 +153,8 @@ export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: 
       if (plan.ids) { const again = held[account.credentialId] ? organizationTarget(account, held[account.credentialId]!) : undefined; if (!again || again.key !== plan.to) { result.waiting++; continue; } }
       if (plan.to === null) { account.keyChecked = at; configChanged = true; result.checked++; continue; }
       const to = plan.to;
-      // For a corrected Codex key, a server-managed copy may also be keyed by the server's id alone
-      // (`cloud:<id>`, managed-logins.ts placeLogin): the id it is reported under tells.
-      const other = config.accounts.find((a) => a !== account && a.provider === account.provider
-        && (a.id === to || (!!plan.ids && serverManaged(a) && reportedId(a) === cloudAccountId('codex', to))));
+      // For a corrected Codex key, a server-managed copy may also be keyed by the server's id alone.
+      const other = (plan.ids ? managedHolder(config.accounts, account, to) : undefined) ?? config.accounts.find((a) => a !== account && a.provider === account.provider && a.id === to);
       if (!other) {
         if (plan.ids) {
           if (!correct) { result.waiting++; continue; }
@@ -149,8 +163,8 @@ export async function rekeyLegacyAccounts(options: { now?: number; log?: (line: 
         account.id = to; account.keyChecked = at; account.rekeyedAt = at; configChanged = true; result.rekeyed++; continue;
       }
       // The corrected key is a login the server already manages and handed this PC: this record is the
-      // same login kept beside it. Not touched here; the caller removes it through the relay's guarded
-      // `remove`. One marked personal here stays as it is.
+      // same login kept beside it. Not touched here; the caller asks the running relay to remove it
+      // (`remove-copy`), which checks sameAsManagedNow again under the lock. One marked personal stays.
       if (plan.ids && serverManaged(other)) {
         if (account.ownership === 'personal') result.personalKept++; else result.sameAsManaged.push(account.credentialId);
         continue;

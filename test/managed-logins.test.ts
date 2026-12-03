@@ -1146,3 +1146,38 @@ test('an organization-keyed record is never handed over, and moves, credential a
     assert.match(await cloudStatus(), /old-form keys {2}1 moved to the current key, 1 waiting for identity/);
   } finally { await done(w); }
 });
+
+test('an old copy is removed only by a relay that checks again under the lock that the server\'s copy is still there; with an older relay or none answering it waits', async () => {
+  const w = await world();
+  try {
+    const serverId = randomUUID(); const served = login('codex', CHATGPT_KEY, { serverId });
+    const { local } = await orgKeyedErin({ serverCopy: { serverId, token: served.accessToken, expiresIso: served.expiresAt } });
+    w.cloud.loginList = [served];
+    const intact = async (why: string) => { assert.equal((await account('codex:erin-old'))?.id, ORG_KEY, why); assert.deepEqual((await loadCredentials())['codex:erin-old'], local, why); };
+    // A relay older than `remove-copy` answers 400: nothing is removed.
+    w.relay.managed = 400;
+    await reportCloud();
+    await intact('an older relay');
+    // Erin, and Dave (personal, Claude, old form, no profile here), who waits throughout.
+    assert.match(await cloudStatus(), /old-form keys {2}0 moved to the current key, 2 waiting for identity/);
+    // No relay answering (none running, or one still starting): nothing is removed here either.
+    await w.relay.close();
+    await reportCloud();
+    await intact('no relay answering');
+    // The relay's own check, with the files as they are when it takes the lock: the server's copy gone
+    // since the collector decided, and the record stays, the only login left.
+    const withCopy = await readFile(paths().config, 'utf8');
+    const config = await loadConfig(); config.accounts = config.accounts.filter((a) => a.credentialId !== `codex:${CHATGPT_KEY}`); await saveConfig(config);
+    const ask = () => serveManaged(Readable.from([Buffer.from(JSON.stringify({ action: 'remove-copy', credentialId: 'codex:erin-old' }))]) as unknown as IncomingMessage);
+    const refused = await ask();
+    assert.deepEqual([refused.status, refused.body], [409, { error: 'changed' }]);
+    await intact('the server\'s copy is gone');
+    // With the server's copy there, it goes, tokens and all; a personal mark is refused like `remove`.
+    await writeFile(paths().config, withCopy);
+    const removed = await ask();
+    assert.deepEqual([removed.status, removed.body], [200, { removed: true }]);
+    assert.equal(await account('codex:erin-old'), undefined);
+    assert.equal((await loadCredentials())['codex:erin-old'], undefined);
+    assert.ok((await account(`codex:${CHATGPT_KEY}`))?.managed);
+  } finally { await done(w); }
+});
