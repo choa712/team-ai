@@ -1310,7 +1310,7 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
   const log = options.log ?? ((line: string) => console.error(`[TeamAI] cloud: ${line}`));
   const stopped = (): boolean => options.signal?.aborted ?? false;
   const pause = async (ms: number): Promise<void> => { try { await sleep(ms, undefined, { signal: options.signal }); } catch { /* aborted */ } };
-  let nextAt = 0; let failures = 0; let lastDigest: string | null = null; let lastSent = 0; let lastOutcome: string | null = null;
+  let nextAt = 0; let failures = 0; let lastDigest: string | null = null; let lastSent = 0; let lastOutcome: string | null = null; let lastIdentity: string | null = null;
   // The identification values are looked at once a day (announceIdentity keeps the day); the loop checks that every 10 minutes, the first a minute in.
   let identityAt = Date.now() + PERIOD_MS;
   while (!stopped()) {
@@ -1338,6 +1338,13 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
       if (!unlinked) { await pause(TICK_MS); continue; }
       if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; }
       await pause(PERIOD_MS); continue;
+    }
+    // Another enrollment than the one this loop reported for (a setup's new key approved, or an enrollment put back):
+    // its own schedule from now, not the old one's day-long wait after 410s or its failure count.
+    const identity = `${store.collectorId}\n${store.publicKey}`;
+    if (identity !== lastIdentity) {
+      if (lastIdentity !== null) { log('the enrollment changed; reporting for it now'); nextAt = 0; failures = 0; lastDigest = null; }
+      lastIdentity = identity;
     }
     const now = Date.now();
     let due = now >= nextAt;

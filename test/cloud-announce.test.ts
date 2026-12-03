@@ -936,3 +936,32 @@ test('the report loop waits instead of stopping while a setup that runs has the 
     assert.deepEqual(alone, ['this device is not linked; stopping']);
   } finally { await done(w); }
 });
+
+test('the report loop reports for a new enrollment at once, not on the released one\'s day-long wait', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    // Answered 410 for two hours already: the loop's next report is a day away after this one.
+    const linked = JSON.parse(await readFile(paths().cloud, 'utf8')) as CloudStore;
+    await writeFile(paths().cloud, JSON.stringify({ ...linked, gone: new Date(Date.now() - 2 * 60 * 60_000).toISOString() }), { mode: 0o600 });
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const stop = new AbortController(); const said: string[] = [];
+    let saw410: () => void = () => undefined; const gone = new Promise<void>((resolve) => { saw410 = resolve; });
+    const looping = runCloudLoop({ signal: stop.signal, idleWhenUnlinked: true, log: (line) => { said.push(line); if (line === 'report gone (HTTP 410)') saw410(); } });
+    try {
+      await gone;
+      // The same line again while the loop waits: the announce and a report answer 410, a new key is approved.
+      w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+      w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+      assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+      const healedKey = (await loadCloud())!.publicKey;
+      assert.notEqual(healedKey, linked.publicKey);
+      const sent = w.cloud.reports.length;
+      // The loop wakes within its ten-second tick and reports for the new key, not a day later.
+      const until = Date.now() + 15_000;
+      while (w.cloud.reports.length === sent && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.ok(w.cloud.reports.length > sent, said.join('\n'));
+      assert.ok(said.includes('the enrollment changed; reporting for it now'), said.join('\n'));
+    } finally { stop.abort(); await looping; }
+  } finally { await done(w); }
+});
