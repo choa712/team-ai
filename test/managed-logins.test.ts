@@ -677,6 +677,14 @@ test('logins.sync asks for the list at once, whatever the five minutes say, and 
     await reportCloud();
     assert.equal(accessAsks(w).length, 2);
     assert.deepEqual((await loadCloud())!.commands.slice(-3).map((c) => [c.kind, c.result, c.reason]), [['logins.sync', 'rejected', 'bad_signature'], ['logins.sync', 'rejected', 'bad_signature'], ['logins.sync', 'rejected', 'expired']]);
+    // A signed list the relay could not take (POST /managed refused): failed, not done.
+    w.relay.managed = 500;
+    w.cloud.loginList = [entry, second, login('codex', 'ws-three:user-9')];
+    const d = commandId();
+    w.cloud.commands = [w.cloud.signSync(d, inSeconds(300))];
+    await reportCloud();
+    assert.deepEqual((await loadCloud())!.commands.filter((x) => x.id === d).map((x) => [x.result, x.reason]), [['failed', 'local_error']]);
+    delete w.relay.managed;
     // With no relay running there is nothing to serve the list to: failed, so it can be pressed again.
     await w.relay.close();
     const c = commandId();

@@ -1007,12 +1007,12 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     summary.executed = commands.executed;
     // The company accounts the server renews for this PC (4.18.8): asked for every 5 minutes, and
     // sooner for a token about to expire or refused upstream. A failure here never fails the report.
-    // A "기기 반영" (logins.sync) asks now. It is done when a list this key signed came back and was
-    // applied; otherwise failed, and the administrator can press it again.
+    // A "기기 반영" (logins.sync) asks now. It is done when a list this key signed came back and every
+    // entry of it was applied; otherwise failed, and the administrator can press it again.
     if (!commands.unlinkId) {
       let polled: Awaited<ReturnType<typeof pollLogins>> = null;
       try { polled = await pollLogins(store, view, { force: commands.syncIds.length > 0, signal: options.signal }); } catch { /* asked again with the next report */ }
-      for (const id of commands.syncIds) recordCommand(store, { id, kind: 'logins.sync', ...(polled?.outcome === 'received' ? { result: 'done', reason: null } : { result: 'failed', reason: 'local_error' }) }, Date.now());
+      for (const id of commands.syncIds) recordCommand(store, { id, kind: 'logins.sync', ...(polled?.outcome === 'received' && polled.failed === 0 ? { result: 'done', reason: null } : { result: 'failed', reason: 'local_error' }) }, Date.now());
       summary.executed += commands.syncIds.length;
       if (commands.syncIds.length) await saveCloud(store);
     }

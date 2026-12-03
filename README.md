@@ -773,8 +773,8 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   `login.drop` (it deletes a server-managed account and its token at once and
   leaves any other account as it is), `logins.sync` (the dashboard's "기기 반영":
   the list and offer are asked for right after the commands, whatever the five
-  minutes say; it is answered `done` when a signed list came back and was
-  applied, `failed` otherwise)
+  minutes say; it is answered `done` when a signed list came back and every
+  entry of it was applied, `failed` otherwise)
   and the server's cleanup after an administrator unlinks the device. Each must
   carry a valid server signature for this device, be unexpired and newer than
   the last one run for that account; anything else is refused and reported with
