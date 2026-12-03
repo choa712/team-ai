@@ -1330,6 +1330,8 @@ export async function runCloudLoop(options: { signal?: AbortSignal; idleWhenUnli
       if (polled?.linked) { log(`approved as ${polled.linked.machineName}; reporting starts`); nextAt = 0; failures = 0; }
       continue;
     }
+    // No enrollment while a setup that still runs has it set aside (a journal it owns): its new key comes in a moment, so wait.
+    if (!store && await readHealing()) { await pause(TICK_MS); continue; }
     if (!store?.collectorId) { if (!options.idleWhenUnlinked) { log('this device is not linked; stopping'); return; } await pause(PERIOD_MS); continue; }
     const now = Date.now();
     let due = now >= nextAt;

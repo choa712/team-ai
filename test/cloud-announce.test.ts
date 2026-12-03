@@ -916,3 +916,23 @@ test('a setup killed while it waits leaves a journal; setup and the report loop 
     assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
   } finally { await done(w); }
 });
+
+test('the report loop waits instead of stopping while a setup that runs has the enrollment set aside', async () => {
+  const w = await world();
+  try {
+    const folder = dirname(paths().cloud);
+    await writeFile(join(folder, 'teamai-cloud.released-2026-12-03T00-00-00-000Z.json'), '{}');
+    await writeFile(join(folder, 'teamai-cloud.healing.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), aside: join(folder, 'teamai-cloud.released-2026-12-03T00-00-00-000Z.json') }));
+    const stop = new AbortController(); const said: string[] = [];
+    const looping = runCloudLoop({ signal: stop.signal, log: (line) => said.push(line) });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    stop.abort();
+    await looping;
+    assert.deepEqual(said, [], 'no "not linked; stopping"');
+    // Without that journal, `teamai cloud run` stops as before.
+    await rm(join(folder, 'teamai-cloud.healing.json'));
+    const alone: string[] = [];
+    await runCloudLoop({ log: (line) => alone.push(line) });
+    assert.deepEqual(alone, ['this device is not linked; stopping']);
+  } finally { await done(w); }
+});
