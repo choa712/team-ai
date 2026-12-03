@@ -5,11 +5,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, reportCloud, runCloudLoop, setupCloud, unlinkCloud, type SetupOptions } from '../src/cloud.js';
+import { announceIdentity, cloudStatus, linkCloud, loadCloud, markCloudRun, pollAnnounce, recordedCloudRunPid, recoverHealing, reportCloud, restoreReleased, runCloudLoop, setAsideReleased, setupCloud, unlinkCloud, type CloudStore, type SetupOptions } from '../src/cloud.js';
 import { announceRequestText, announceResponseText, groupedFingerprint, nextAnnounceIn, retryAfterSeconds, type AnnounceHost, type AnnounceOutcome } from '../src/cloud-protocol.js';
 import { checkInstall, formatDoctorLine, runDoctor } from '../src/doctor.js';
 import { defaultConfig, paths } from '../src/storage.js';
@@ -663,4 +663,333 @@ test('a cloud-run record counts only for a live process that started before it w
     child.kill(); await new Promise((resolve) => child.once('exit', resolve));
     assert.equal(await recordedCloudRunPid(), null);
   } finally { child.kill(); await done(w); }
+});
+
+test('setup sets aside a link the server released only when the announce and a report both answer 410, then announces again in the same run', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    // One 410 on the announce, but the report goes through: nothing is cleared (one unsigned answer proves nothing).
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const single = setupWith(w);
+    assert.deepEqual(await single.run(), { ok: false, outcome: 'gone' });
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.ok(!single.lines.some((l) => l.includes('예전 등록을 지우고')), single.lines.join('\n'));
+    // Another server key in the line: nothing is asked or cleared.
+    const otherKey = setupWith(w, { serverKey: 'f'.repeat(20) });
+    assert.deepEqual(await otherKey.run(), { ok: false, outcome: 'server-key-mismatch' });
+    assert.equal((await loadCloud())!.collectorId, before.collectorId);
+    // A server that cannot answer: the link stays as it is.
+    w.cloud.announceAnswers.push(() => ({ status: 502, body: { error: 'bad_gateway' } }));
+    assert.deepEqual(await setupWith(w).run(), { ok: true, outcome: 'already-linked' });
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    // Released on the dashboard: the announce and a report both answer 410. The old enrollment is moved aside whole, not deleted, and the same line announced with a new key.
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const healed = setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } });
+    assert.deepEqual(await healed.run(), { ok: true, outcome: 'approved' });
+    assert.ok(healed.lines.some((l) => /^서버에서 이 PC 의 장비 등록이 해제돼 있어, 예전 등록을 지우지 않고 teamai-cloud\.released-[0-9TZ-]+\.json 로 옮겨 둔 뒤 같은 설치 한 줄로 다시 알립니다\.$/.test(l)), healed.lines.join('\n'));
+    assert.ok(healed.lines.some((l) => l.startsWith('승인됐습니다.')), healed.lines.join('\n'));
+    const after = (await loadCloud())!;
+    assert.notEqual(after.publicKey, before.publicKey, 'a new device key');
+    assert.equal(after.announce, undefined);
+    const kept = (await readdir(dirname(paths().cloud))).filter((f) => f.startsWith('teamai-cloud.released-'));
+    assert.equal(kept.length, 1);
+    const old = JSON.parse(await readFile(join(dirname(paths().cloud), kept[0]!), 'utf8')) as CloudStore;
+    assert.equal(old.publicKey, before.publicKey, 'the old device key is kept beside it');
+    assert.equal(old.collectorId, before.collectorId);
+    assert.equal((await readdir(dirname(paths().cloud))).includes('teamai-cloud.healing.json'), false, 'approved: the transaction is over');
+    assert.equal((await readFile(paths().cloud, 'utf8')).includes(VALUE), false);
+    for (const secret of w.secrets) assert.equal(healed.lines.join('\n').includes(secret), false);
+  } finally { await done(w); }
+});
+
+test('setAsideReleased moves only the enrollment that was asked about, and only with the report\'s 410 recorded', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const asked = (await loadCloud())!;
+    const write = (store: CloudStore): Promise<void> => writeFile(paths().cloud, JSON.stringify(store), { mode: 0o600 });
+    const aside = (): Promise<string[]> => readdir(dirname(paths().cloud)).then((files) => files.filter((f) => f.startsWith('teamai-cloud.released-')));
+    // No 410 recorded (a report went through since): left as it is.
+    assert.equal(await setAsideReleased(asked), null);
+    assert.deepEqual(await aside(), []);
+    // Another run replaced it meanwhile (another key): left as it is, even with a 410 recorded.
+    await write({ ...asked, publicKey: 'b'.repeat(43), gone: new Date().toISOString() });
+    assert.equal(await setAsideReleased(asked), null);
+    assert.equal((await loadCloud())!.publicKey, 'b'.repeat(43));
+    assert.deepEqual(await aside(), []);
+    // The very enrollment, with the 410 recorded: moved whole, nothing deleted.
+    await write({ ...asked, gone: new Date().toISOString() });
+    const moved = await setAsideReleased(asked);
+    assert.ok(moved);
+    assert.equal(moved.waitingKey, undefined);
+    assert.equal(await loadCloud(), null);
+    assert.equal((JSON.parse(await readFile(moved.aside, 'utf8')) as CloudStore).privateKey, asked.privateKey);
+    assert.deepEqual(await aside(), [moved.aside.slice(dirname(paths().cloud).length + 1)]);
+  } finally { await done(w); }
+});
+
+test('setup puts the old enrollment back unless the new key is approved in that run, and the next run goes on with that key', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    const folder = dirname(paths().cloud);
+    // Two 410s, then no approval in the ten minutes (as when something in between answers 410): the old enrollment comes back.
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const unanswered = setupWith(w);
+    assert.deepEqual(await unanswered.run(), { ok: false, outcome: 'waiting' });
+    assert.ok(unanswered.lines.includes('10분 안에 승인되지 않았습니다.'), unanswered.lines.join('\n'));
+    assert.equal(unanswered.lines.at(-1), '이번 실행에서 승인을 받지 못해 예전 등록을 제자리로 되돌렸습니다. 새 키는 옆에 두었다가, 관리자가 승인한 뒤 같은 설치 한 줄을 다시 실행하면 그 키로 이어서 연결합니다.');
+    assert.ok(!unanswered.lines.some((l) => l.includes('10분마다 다시 묻습니다')), 'no promise the background loop keeps asking with a key it does not hold');
+    const restored = (await loadCloud())!;
+    assert.equal(restored.publicKey, before.publicKey);
+    assert.equal(restored.collectorId, before.collectorId);
+    assert.deepEqual((await readdir(folder)).filter((f) => f.startsWith('teamai-cloud.released-')), []);
+    const waiting = JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore;
+    assert.notEqual(waiting.publicKey, before.publicKey);
+    assert.equal(waiting.collectorId, undefined);
+    // The administrator approves that key; the same line again sets the old enrollment aside and links with it, no third key.
+    w.cloud.approve(waiting.publicKey);
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const linked = setupWith(w);
+    assert.deepEqual(await linked.run(), { ok: true, outcome: 'approved' });
+    assert.ok(linked.lines.includes('장비 키: 이 서버에 쓰던 키를 그대로 씁니다.'), linked.lines.join('\n'));
+    const after = (await loadCloud())!;
+    assert.equal(after.publicKey, waiting.publicKey);
+    assert.ok(after.collectorId);
+    const files = await readdir(folder);
+    assert.equal(files.includes('teamai-cloud.waiting.json'), false);
+    assert.equal(files.filter((f) => f.startsWith('teamai-cloud.released-')).length, 1, 'the old enrollment stays beside it');
+    // Linked meanwhile (a loop took the approval): nothing is put back.
+    assert.equal(await restoreReleased(), 'left');
+    assert.equal((await loadCloud())!.publicKey, waiting.publicKey);
+  } finally { await done(w); }
+});
+
+test('setup puts the old enrollment back on every path but its own approval, and never over a state that is not its own', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    const folder = dirname(paths().cloud);
+    const released = async (): Promise<string[]> => (await readdir(folder)).filter((f) => f.startsWith('teamai-cloud.released-'));
+    const twice410 = (): void => {
+      w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+      w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    };
+    // An unreadable waiting file is checked before anything moves: a new key is made and the old enrollment still comes back.
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), '{ not json');
+    twice410();
+    const unreadable = setupWith(w);
+    assert.deepEqual(await unreadable.run(), { ok: false, outcome: 'waiting' });
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.deepEqual(await released(), []);
+    const firstNew = (JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey;
+    assert.notEqual(firstNew, before.publicKey);
+    // The second run throws (here: the PC's values cannot be read): put back all the same, and the error is not hidden.
+    let reads = 0;
+    twice410();
+    await assert.rejects(setupWith(w, { readHost: () => { reads++; if (reads === 2) return Promise.reject(new Error('식별값을 읽지 못했습니다')); return readHost(); } }).run(), /식별값을 읽지 못했습니다/);
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.equal((JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey, firstNew, 'the waiting key is kept');
+    assert.deepEqual(await released(), []);
+    // Unlinked from another window after the set-aside but before the second run saved a key: no key is made at all.
+    let looks = 0;
+    twice410();
+    const early = setupWith(w, { readHost: async () => { looks++; if (looks === 2) await unlinkCloud(); return readHost(); } });
+    assert.deepEqual(await early.run(), { ok: false, outcome: 'lost' });
+    assert.ok(early.lines.some((l) => l.startsWith('이 PC 의 등록이 그사이 바뀌었습니다')), early.lines.join('\n'));
+    assert.equal(await loadCloud(), null, 'nothing saved over the unlink');
+    assert.equal((await released()).length, 1, 'the old enrollment stays aside');
+    await rm(join(folder, (await released())[0]!));
+    await writeFile(paths().cloud, JSON.stringify(before), { mode: 0o600 });
+    // Unlinked from another window while it waits: that is left as the person made it, nothing comes back.
+    twice410();
+    const unlinked = setupWith(w, { onSleep: async (count) => { if (count === 1) await unlinkCloud(); } });
+    const result = await unlinked.run();
+    assert.equal(result.ok, false);
+    assert.ok(!unlinked.lines.some((l) => l.startsWith('이번 실행에서 승인을 받지 못해')), unlinked.lines.join('\n'));
+    assert.equal(await loadCloud(), null);
+    assert.equal((await released()).length, 1, 'the old enrollment stays beside it, not back in place');
+  } finally { await done(w); }
+});
+
+test('a setup killed while it waits leaves a journal; setup and the report loop put the old enrollment back from it', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const before = (await loadCloud())!;
+    const folder = dirname(paths().cloud);
+    // The state at the moment the run would be killed: the new key in place, the old enrollment aside, the journal naming both.
+    let killed: { store: string; asideName: string; aside: string; journal: { pid: number; startedAt: string; aside: string; key?: string } } | null = null;
+    w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    await setupWith(w, { onSleep: async (count) => {
+      if (count !== 1) return;
+      const asideName = (await readdir(folder)).find((f) => f.startsWith('teamai-cloud.released-'))!;
+      const journal = JSON.parse(await readFile(join(folder, 'teamai-cloud.healing.json'), 'utf8')) as { pid: number; startedAt: string; aside: string; key?: string };
+      killed = { store: await readFile(paths().cloud, 'utf8'), asideName, aside: await readFile(join(folder, asideName), 'utf8'), journal };
+    } }).run();
+    assert.ok(killed);
+    const state = killed as { store: string; asideName: string; aside: string; journal: { pid: number; startedAt: string; aside: string; key?: string } };
+    assert.equal(state.journal.pid, process.pid);
+    assert.equal(state.journal.aside, join(folder, state.asideName));
+    const newKey = (JSON.parse(state.store) as CloudStore).publicKey;
+    assert.equal(state.journal.key, newKey, 'the journal names the key the run announced');
+    const deadPid = await new Promise<number>((resolve) => { const child = spawn(process.execPath, ['-e', '']); child.on('exit', () => resolve(child.pid!)); });
+    const leaveKilled = async (pid: number): Promise<void> => {
+      await rm(join(folder, 'teamai-cloud.waiting.json'), { force: true });
+      await writeFile(join(folder, state.asideName), state.aside, { mode: 0o600 });
+      await writeFile(paths().cloud, state.store, { mode: 0o600 });
+      await writeFile(join(folder, 'teamai-cloud.healing.json'), JSON.stringify({ ...state.journal, pid }));
+    };
+    const putBack = async (): Promise<void> => {
+      assert.equal((await loadCloud())!.publicKey, before.publicKey);
+      assert.equal((JSON.parse(await readFile(join(folder, 'teamai-cloud.waiting.json'), 'utf8')) as CloudStore).publicKey, newKey);
+      const files = await readdir(folder);
+      assert.equal(files.includes('teamai-cloud.healing.json'), false);
+      assert.equal(files.includes(state.asideName), false);
+    };
+    // A setup that still runs (here, this very process) is left alone.
+    await leaveKilled(process.pid);
+    assert.equal(await recoverHealing(), false);
+    assert.equal((await loadCloud())!.publicKey, newKey);
+    // Its owner gone: put back.
+    await leaveKilled(deadPid);
+    assert.equal(await recoverHealing(), true);
+    await putBack();
+    assert.equal(await recoverHealing(), false, 'nothing left to do');
+    // The next setup puts it back before it looks, then finds the old link as it was.
+    await leaveKilled(deadPid);
+    const next = setupWith(w);
+    assert.deepEqual(await next.run(), { ok: true, outcome: 'already-linked' });
+    await putBack();
+    // After a restart only the report loop runs: it puts it back and reports with the old enrollment.
+    await leaveKilled(deadPid);
+    const stop = new AbortController(); const said: string[] = [];
+    await runCloudLoop({ signal: stop.signal, log: (line) => { said.push(line); if (line.startsWith('a setup that stopped half way')) stop.abort(); } });
+    assert.ok(said.some((l) => l.startsWith('a setup that stopped half way')), said.join('\n'));
+    await putBack();
+    // Killed after the journal named the new key but before that key was saved: nothing of the run is in place, so it comes back.
+    await leaveKilled(deadPid);
+    await rm(paths().cloud);
+    assert.equal(await recoverHealing(), true);
+    assert.equal((await loadCloud())!.publicKey, before.publicKey);
+    assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
+    // Killed half way through a put-back (the new key already beside, the old one not yet back): finished.
+    await leaveKilled(deadPid);
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), state.store, { mode: 0o600 });
+    await rm(paths().cloud);
+    assert.equal(await recoverHealing(), true);
+    await putBack();
+    // Unlinked by the person after such a kill: the journal ends with it and the old enrollment stays aside, not resurrected.
+    await leaveKilled(deadPid);
+    await unlinkCloud();
+    assert.equal(await recoverHealing(), false);
+    assert.equal(await loadCloud(), null);
+    assert.equal((await readdir(folder)).includes(state.asideName), true);
+    assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
+    // Killed before the new key was saved and unlinked then, with nothing in place to delete: the journal still ends.
+    await leaveKilled(deadPid);
+    await rm(paths().cloud);
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), state.store, { mode: 0o600 });
+    assert.equal(await unlinkCloud(), `TeamAI Cloud: not linked; nothing to delete. The enrollment a stopped teamai setup had set aside stays in ${state.asideName} and is not put back.`);
+    assert.equal((await readdir(folder)).includes('teamai-cloud.waiting.json'), false, 'the unapproved key goes with the unlink');
+    assert.equal(await recoverHealing(), false);
+    assert.equal(await loadCloud(), null);
+    assert.equal((await readdir(folder)).includes(state.asideName), true);
+    // A journal naming any other file is not followed: nothing is moved into place from it.
+    await leaveKilled(deadPid);
+    await writeFile(join(folder, 'credentials-copy.json'), '{}');
+    await writeFile(join(folder, 'teamai-cloud.healing.json'), JSON.stringify({ ...state.journal, pid: deadPid, aside: join(folder, 'credentials-copy.json') }));
+    assert.equal(await recoverHealing(), false);
+    assert.equal((await loadCloud())!.publicKey, newKey);
+    await rm(join(folder, 'teamai-cloud.healing.json'));
+    // Approved before it was killed: the replacement stands and only the journal goes.
+    await leaveKilled(deadPid);
+    await writeFile(paths().cloud, JSON.stringify({ ...(JSON.parse(state.store) as CloudStore), collectorId: 'c-new' }), { mode: 0o600 });
+    assert.equal(await recoverHealing(), false);
+    assert.equal((await loadCloud())!.collectorId, 'c-new');
+    assert.equal((await readdir(folder)).includes('teamai-cloud.healing.json'), false);
+  } finally { await done(w); }
+});
+
+test('the report loop waits instead of stopping while a setup that runs has the enrollment set aside', async () => {
+  const w = await world();
+  try {
+    const folder = dirname(paths().cloud);
+    await writeFile(join(folder, 'teamai-cloud.released-2026-12-03T00-00-00-000Z.json'), '{}');
+    await writeFile(join(folder, 'teamai-cloud.healing.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), aside: join(folder, 'teamai-cloud.released-2026-12-03T00-00-00-000Z.json') }));
+    const stop = new AbortController(); const said: string[] = [];
+    const looping = runCloudLoop({ signal: stop.signal, log: (line) => said.push(line) });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    stop.abort();
+    await looping;
+    assert.deepEqual(said, [], 'no "not linked; stopping"');
+    // Without that journal, `teamai cloud run` stops as before.
+    await rm(join(folder, 'teamai-cloud.healing.json'));
+    const alone: string[] = [];
+    await runCloudLoop({ log: (line) => alone.push(line) });
+    assert.deepEqual(alone, ['this device is not linked; stopping']);
+  } finally { await done(w); }
+});
+
+test('the report loop reports for a new enrollment at once, not on the released one\'s day-long wait', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    // Answered 410 for two hours already: the loop's next report is a day away after this one.
+    const linked = JSON.parse(await readFile(paths().cloud, 'utf8')) as CloudStore;
+    await writeFile(paths().cloud, JSON.stringify({ ...linked, gone: new Date(Date.now() - 2 * 60 * 60_000).toISOString() }), { mode: 0o600 });
+    w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+    const stop = new AbortController(); const said: string[] = [];
+    let saw410: () => void = () => undefined; const gone = new Promise<void>((resolve) => { saw410 = resolve; });
+    const looping = runCloudLoop({ signal: stop.signal, idleWhenUnlinked: true, log: (line) => { said.push(line); if (line === 'report gone (HTTP 410)') saw410(); } });
+    try {
+      await gone;
+      // The same line again while the loop waits: the announce and a report answer 410, a new key is approved.
+      w.cloud.announceAnswers.push(() => ({ status: 410, body: { error: 'gone' } }));
+      w.cloud.answers.push(() => ({ status: 410, body: { error: 'gone' } }));
+      assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+      const healedKey = (await loadCloud())!.publicKey;
+      assert.notEqual(healedKey, linked.publicKey);
+      const sent = w.cloud.reports.length;
+      // The loop wakes within its ten-second tick and reports for the new key, not a day later.
+      const until = Date.now() + 15_000;
+      while (w.cloud.reports.length === sent && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.ok(w.cloud.reports.length > sent, said.join('\n'));
+      assert.ok(said.includes('the enrollment changed; reporting for it now'), said.join('\n'));
+    } finally { stop.abort(); await looping; }
+  } finally { await done(w); }
+});
+
+test('a waiting key that does not read as an enrollment is not put in place, and an unreadable file in place does not stop the put-back', async () => {
+  const w = await world();
+  try {
+    assert.deepEqual(await setupWith(w, { onSleep: (count) => { if (count === 1) w.cloud.approve(); } }).run(), { ok: true, outcome: 'approved' });
+    const linked = JSON.parse(await readFile(paths().cloud, 'utf8')) as CloudStore;
+    const folder = dirname(paths().cloud);
+    // A waiting file with the right key, server and line but no version: a new key instead.
+    const versionless: Partial<CloudStore> = { ...linked, publicKey: 'w'.repeat(43), announce: { value: VALUE, serverKey: linked.serverFingerprint!, firstAt: new Date().toISOString() } };
+    delete versionless.version; delete versionless.collectorId;
+    await writeFile(join(folder, 'teamai-cloud.waiting.json'), JSON.stringify(versionless), { mode: 0o600 });
+    await writeFile(paths().cloud, JSON.stringify({ ...linked, gone: new Date().toISOString() }), { mode: 0o600 });
+    const moved = await setAsideReleased(linked);
+    assert.ok(moved);
+    assert.equal(moved.waitingKey, undefined);
+    assert.equal(await loadCloud(), null);
+    // Something unreadable lands in place meanwhile: the put-back moves it beside and brings the enrollment back.
+    await writeFile(paths().cloud, '{ not json', { mode: 0o600 });
+    assert.equal(await restoreReleased(), 'restored');
+    assert.equal((await loadCloud())!.publicKey, linked.publicKey);
+    assert.ok((await loadCloud())!.restoredAt, 'marked, so a running report loop starts it on its own schedule');
+    const files = await readdir(folder);
+    assert.equal(files.filter((f) => f.startsWith('teamai-cloud.unreadable-')).length, 1);
+    assert.equal(files.includes('teamai-cloud.healing.json'), false);
+  } finally { await done(w); }
 });

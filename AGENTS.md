@@ -148,6 +148,7 @@ teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud
 teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX> [--no-autostart]   # announce this PC, wait up to 10 min for approval
 teamai autostart on [--no-start]|off|status   # Windows: Task Scheduler task "TeamAI Supervise-<SID>" runs supervise at sign-in; macOS/Linux: status only, on/off print steps
 teamai doctor                             # install, updates, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
+teamai doctor --fix                       # then fix what needs no person (old-build relay with no request in flight, missing sign-in task) and look again
 teamai update [--check]                   # see "Update"
 teamai --version                          # <package version>+<commit>[.dirty]
 teamai cloud link <enrollment string> --url <https origin>   # enroll with TeamAI Cloud (http only for loopback)
@@ -164,7 +165,29 @@ linked (also when it already was), `setup` sends one report and says whether
 anything goes on reporting. Only `teamai supervise` and `teamai cloud run`
 report; the relay `teamai start` runs does not. Do not start either for the
 user: `supervise` takes over a relay that already runs, which cuts its sessions
-(`supervise --keep-relay` does not).
+(`supervise --keep-relay` does not). A PC an administrator released on the
+dashboard needs only the same install line again: when the announce and a
+report sent at once both answer 410 and `--url` and `--server-key` match what is
+stored, `setup` moves the old enrollment aside whole (to
+`teamai-cloud.released-<time>.json` beside it; nothing is deleted on unsigned
+410s), prints `서버에서 이 PC 의 장비 등록이 해제돼 있어 …`, and announces with a
+new key in the same run. The new key replaces it only on a signed approval in
+that run; otherwise the old enrollment is put back and the new key waits in
+`teamai-cloud.waiting.json` for the next run of the line. A `setup` killed while
+it waits leaves `teamai-cloud.healing.json`; the next `setup` or report loop puts
+the old enrollment back from it, from whichever step it stopped at. `teamai cloud
+unlink` ends that record and deletes the waiting key; the old enrollment stays aside. Do not move these
+files by hand. An unreachable server, a
+report that goes through, or another server key moves nothing; do not run
+`teamai cloud unlink` first.
+
+`teamai doctor` only reads. `teamai doctor --fix` then fixes what needs no
+person and runs the checks again: a relay or supervise on another build goes
+through the same restart as `teamai update` (in-flight 0 only; a relay nothing
+supervises is left running and named); on a linked Windows PC a missing sign-in
+task is registered and started, while one the user switched off stays off. A released PC gets `[할 일]` with the install line, since doctor has
+no announce value once approved. Lines read `[고침]`, `[그대로]` (left, with why)
+or `[할 일]`. It is safe to run for the user when they ask why reports stopped.
 
 On Windows, once the PC is linked (also when it already was), `setup` runs
 `teamai autostart on` itself: it registers the per-user Task Scheduler task
@@ -190,7 +213,8 @@ needs no new task, since it moves the checkout in place.
 | Symptom | Cause | Action |
 | --- | --- | --- |
 | `지금 띄우라고 했지만 15초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다` | The task started but supervise did not name itself in time, or exited (another supervisor, a broken path) | Run `teamai autostart status` and `teamai doctor`; if the paths moved, `teamai autostart on` again. |
-| `작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다` | Policy forbids the user's own tasks, or Task Scheduler is off | Hand the line to the user; an administrator may need to allow it. Do not register it as another user or elevated. |
+| `작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다` | Policy forbids the user's own tasks, Task Scheduler is off, or a task an elevated window made (switched off, or running anything else) cannot be replaced | Hand the line to the user; an administrator may need to allow it, or delete the old task from an elevated window (`teamai autostart off`). Do not register it as another user or elevated. |
+| `작업 스케줄러에 "TeamAI Supervise" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)` | An elevated window registered the task before; a normal window cannot replace it | Nothing: the task is switched on and runs exactly what `on` would write, so it is used and started as it is. Run `setup` and `autostart` from a normal window. |
 | `작업 스케줄러에 "TeamAI Supervise" 가 있는지 묻지 못했습니다` | schtasks could not list tasks (service stopped, policy) | Hand the line to the user; `off` deleted nothing. |
 | `경로에 % 나 " 가 있어 로그인 작업에 넣지 않았습니다` | The checkout or node.exe path holds `%` (the scheduler expands it) or `"` | Install into a folder without those characters, then `teamai autostart on`. |
 

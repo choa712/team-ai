@@ -226,6 +226,65 @@ test('failures: nothing is registered without the user\'s SID; a refused registr
   await assert.rejects(autostartOn(windows(s)), (error: Error) => error.message.endsWith('(schtasks 종료 코드 1)'));
 });
 
+test('on: a switched-on task an elevated window registered, which a normal window cannot replace, is used as it is', async () => {
+  const made = scheduler(); await autostartOn({ ...windows(made), start: false });
+  const elevated = (): ReturnType<typeof scheduler> => {
+    const s = scheduler({ create: { code: 1, out: '', err: 'ERROR: Access is denied.' } });
+    for (const [name, xml] of made.tasks) s.tasks.set(name, xml);
+    return s;
+  };
+  const kept = `작업 스케줄러에 "${TASK_LABEL}" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)`;
+  // Nothing runs: the task is started as it is and the supervisor it started is named.
+  let s = elevated(); let looks = 0;
+  assert.deepEqual(await autostartOn(windows(s, { supervisorPid: async () => (++looks >= 3 ? 4242 : null) })), { ok: true, lines: [`${kept}. 지금 띄웠습니다 (teamai supervise pid 4242).`] });
+  assert.deepEqual(s.calls.at(-1)!.args, ['/Run', '/TN', TASK]);
+  assert.equal(s.tasks.get(TASK), made.tasks.get(TASK), 'the task is not changed');
+  // The task's own copy already runs: said so.
+  s = elevated();
+  assert.deepEqual(await autostartOn(windows(s, { supervisorPid: async () => 778, commandLine: () => '"C:\\nodejs\\node.exe" "C:\\team-ai\\dist\\src\\cli.js" supervise --keep-relay' })), { ok: true, lines: [`${kept}. teamai supervise(pid 778)가 이미 돌고 있습니다.`] });
+  // --no-start (setup): kept, not started.
+  s = elevated();
+  assert.deepEqual(await autostartOn({ ...windows(s), start: false }), { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] });
+  assert.equal(s.calls.some((c) => c.args[0] === '/Run'), false);
+  // Anything but the task `on` would write is neither used nor started: switched off, plain `supervise` (it would
+  // take over a running relay and cut its sessions), another node.exe or data folder, elevated, or a second action.
+  const xml = made.tasks.get(TASK)!;
+  const others: Array<[string, string]> = [
+    ['switched off', xml.replaceAll('<Enabled>true</Enabled>', '<Enabled>false</Enabled>')],
+    ['plain supervise', xml.replace(' supervise --keep-relay', ' supervise')],
+    ['another node.exe', xml.replace('C:\\Program Files\\nodejs\\node.exe', 'D:\\node\\node.exe')],
+    ['another data folder', xml.replace(' --keep-relay', ' --keep-relay --teamai-home &quot;D:\\other&quot;')],
+    ['elevated', xml.replace('<RunLevel>LeastPrivilege</RunLevel>', '<RunLevel>HighestAvailable</RunLevel>')],
+    ['a second action', xml.replace('</Exec>', '</Exec>\n    <Exec><Command>C:\\Windows\\System32\\cmd.exe</Command></Exec>')],
+    ['supervise --keep-relay in one quoted argument', xml.replace(' supervise --keep-relay', ' &quot;supervise --keep-relay&quot;')],
+    ['no sign-in trigger', xml.replace(/<LogonTrigger>[\s\S]*?<\/LogonTrigger>/, '')],
+    ['another user\'s sign-in', xml.replace(/(<LogonTrigger>[\s\S]*?<UserId>)[^<]*(<\/UserId>)/, '$1S-1-5-21-9-9-9-1002$2')],
+    ['a time limit', xml.replace('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>', '<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>')],
+    ['the time limit left to the 72-hour default', xml.replace(/\s*<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/, '')],
+    ['stops on battery', xml.replace('<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>', '<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>')],
+    ['no restart on failure', xml.replace(/<RestartOnFailure>[\s\S]*?<\/RestartOnFailure>/, '')],
+    ['a stored password', xml.replace('<LogonType>InteractiveToken</LogonType>', '<LogonType>Password</LogonType>')],
+    ['a time limit on the trigger', xml.replace(/(<LogonTrigger>)/, '$1<ExecutionTimeLimit>PT1M</ExecutionTimeLimit>')],
+    ['a delay on the trigger', xml.replace(/(<LogonTrigger>)/, '$1<Delay>PT1H</Delay>')],
+    ['a second trigger', xml.replace('</Triggers>', '<BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>')],
+    ['an empty second sign-in trigger (any user)', xml.replace('</Triggers>', '<LogonTrigger/></Triggers>')],
+    ['a setting on does not write', xml.replace('</Settings>', '<DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter></Settings>')],
+    ['a working folder', xml.replace('</Arguments>', '</Arguments><WorkingDirectory>D:\\</WorkingDirectory>')],
+    ['--KEEP-RELAY in capitals (the CLI reads only --keep-relay)', xml.replace('--keep-relay', '--KEEP-RELAY')],
+    ['two spaces inside the checkout path', xml.replace('team ai &amp; co', 'team  ai &amp; co')],
+  ];
+  // Printed without a setting that equals the scheduler's default (AllowHardTerminate, Enabled, ...): still the same task.
+  s = elevated(); s.tasks.set(TASK, xml.replace(/\s*<AllowHardTerminate>true<\/AllowHardTerminate>/, '').replace(/\s*<Hidden>false<\/Hidden>/, ''));
+  assert.notEqual(s.tasks.get(TASK), xml);
+  assert.deepEqual(await autostartOn({ ...windows(s), start: false }), { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] });
+  for (const [what, other] of others) {
+    assert.notEqual(other, xml, what);
+    s = elevated(); s.tasks.set(TASK, other);
+    await assert.rejects(autostartOn(windows(s)), /를 등록하지 못했습니다 \(schtasks 종료 코드 1: ERROR: Access is denied\.\)/, what);
+    assert.equal(s.calls.some((c) => c.args[0] === '/Run'), false, what);
+  }
+});
+
 test('off: deletes the task; absent, it succeeds and deletes nothing', async () => {
   const s = scheduler();
   assert.deepEqual(await autostartOff(windows(s)), { ok: true, lines: [`작업 스케줄러에 "${TASK_LABEL}" 가 없습니다. 지울 것이 없습니다.`] });
