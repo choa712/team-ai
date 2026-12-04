@@ -155,6 +155,21 @@ test('a hostile or broken ack body is answered, never thrown: the relay stays up
   assert.deepEqual(await post([JSON.stringify({ rows: [{ provider: 'claude', accountId: A, model: 'claude-x', hour: '2026-12-04T09:00:00.000Z' }] })]), { status: 200, body: { deleted: 1 } });
 });
 
+test('a closed row leaves the relay only after the watermark that closed it is on disk', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamai-usage-'));
+  const path = join(dir, 'model-usage.json');
+  const book = new ModelUsageBook();
+  book.record({ provider: 'claude', accountId: A, model: 'claude-x', completedAt: at('2026-12-04T10:10:00Z'), usage: null });
+  const get = (save: () => Promise<boolean>) => serveModelUsage(Object.assign(Readable.from([]), { method: 'GET' }) as unknown as IncomingMessage, new URL('http://localhost/model-usage'), book, save, at('2026-12-04T11:05:00Z'));
+  assert.deepEqual(await get(async () => false), { status: 503, body: { error: 'save_failed' } }, 'not saved: no closed row goes out');
+  const answer = await get(() => saveModelUsage(book, path)) as { status: number; body: { rows: Array<{ closed: boolean }> } };
+  assert.equal(answer.status, 200); assert.equal(answer.body.rows[0]!.closed, true);
+  // What a relay restarted right now would hold: the hour is closed, so a request on a clock moved back goes after it.
+  const restarted = new ModelUsageBook(await loadModelUsage(path));
+  restarted.record({ provider: 'claude', accountId: A, model: 'claude-x', completedAt: at('2026-12-04T10:20:00Z'), usage: null });
+  assert.deepEqual(restarted.collect(at('2026-12-04T11:06:00Z')).rows.map((r) => [r.hour, r.requests]), [['2026-12-04T10:00:00.000Z', 1]], 'the closed 10:00 hour did not grow; the late request waits in 11:00');
+});
+
 test('the model is read from Claude messages and Codex responses only', () => {
   const body = Buffer.from(JSON.stringify({ model: 'claude-sonnet-4-5', messages: [] }));
   assert.equal(meteredModel('claude', '/v1/messages?beta=true', body), 'claude-sonnet-4-5');

@@ -174,8 +174,14 @@ export const saveModelUsage = (book: ModelUsageBook, path = paths().modelUsage):
 // The relay's control channel (runtime.ts), behind its client token: GET
 // /model-usage gives the rows the next report carries, POST /model-usage/ack
 // takes back the keys the server confirmed in a signed answer.
-export async function serveModelUsage(req: import('node:http').IncomingMessage, url: URL, book: ModelUsageBook, now = Date.now()): Promise<{ status: number; body: unknown }> {
-  if (req.method === 'GET' && url.pathname === '/model-usage') return { status: 200, body: { rows: book.collect(now).rows } };
+// `save` writes the book: a closed row leaves only once the watermark that closed it
+// is on disk, so a relay that dies before its next save cannot count into that hour again.
+export async function serveModelUsage(req: import('node:http').IncomingMessage, url: URL, book: ModelUsageBook, save: () => Promise<boolean> = async () => true, now = Date.now()): Promise<{ status: number; body: unknown }> {
+  if (req.method === 'GET' && url.pathname === '/model-usage') {
+    const out = book.collect(now);
+    if (out.changed && !await save().catch(() => false)) return { status: 503, body: { error: 'save_failed' } };
+    return { status: 200, body: { rows: out.rows } };
+  }
   if (req.method === 'POST' && url.pathname === '/model-usage/ack') {
     // A body cut off, malformed or of the wrong shape is a 400; nothing here may throw past the answer.
     try {

@@ -79,8 +79,11 @@ export async function runServer(): Promise<void> {
   for (const pool of pools) pool.signals = signals;
   // Requests and tokens per account and model for TeamAI Cloud, in a file of their own (model-usage.ts):
   // saved a few seconds after a change, and once more on the way out.
-  let usageTimer: NodeJS.Timeout | null = null; let usageSaving: Promise<void> = Promise.resolve();
-  const saveUsageNow = (): Promise<void> => (usageSaving = usageSaving.then(() => saveModelUsage(usageBook).then(() => undefined, (error: Error) => console.log(`[TeamAI] model usage unwritable: ${error.message}`))));
+  let usageTimer: NodeJS.Timeout | null = null; let usageSaving: Promise<unknown> = Promise.resolve();
+  const saveUsageNow = (): Promise<boolean> => {
+    const run = usageSaving.then(() => saveModelUsage(usageBook).catch((error: Error) => { console.log(`[TeamAI] model usage unwritable: ${error.message}`); return false; }));
+    usageSaving = run; return run;
+  };
   const saveUsageSoon = (): void => { if (usageTimer) return; usageTimer = setTimeout(() => { usageTimer = null; void saveUsageNow(); }, 5_000); usageTimer.unref(); };
   const usageBook = new ModelUsageBook(await loadModelUsage(), () => saveUsageSoon());
   for (const pool of pools) pool.modelUsage = usageBook;
@@ -272,7 +275,7 @@ export async function runServer(): Promise<void> {
     if (req.method === 'GET' && url.pathname === '/events') { serveSignals(url, res, signals); return; }
     // Requests and tokens per account and model for the collector's report, and the keys it confirmed (model-usage.ts).
     if (url.pathname === '/model-usage' || url.pathname === '/model-usage/ack') {
-      const answer = await serveModelUsage(req, url, usageBook).catch(() => ({ status: 500, body: { error: 'failed' } }));
+      const answer = await serveModelUsage(req, url, usageBook, saveUsageNow).catch(() => ({ status: 500, body: { error: 'failed' } }));
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       return;
     }
