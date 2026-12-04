@@ -40,6 +40,19 @@ test('stepping by index through display order visits adjacent drawn rows', () =>
   assert.notDeepEqual(walk, config.map((a) => a.label));
 });
 
+test('name order puts shared accounts in natural order and private ones last, whatever is pinned or spent', () => {
+  const personal = (label: string, priority: number | null = null): StoredAccount => ({ ...account('claude', label, priority), ownership: 'personal' });
+  const config = [personal('lucy4@example.com', 1), account('claude', 't10@example.com'), account('claude', 'T8@example.com'), personal('lucy2@example.com'), account('claude', 'm78@example.com'), account('codex', 'a@example.com'), account('claude', 't7@example.com')];
+  const state = usage({ 't10@example.com': 0.1, 'T8@example.com': 0.9, 'm78@example.com': 0.5, 't7@example.com': null });
+  const ordered = displayOrder(config, state, true, undefined, true);
+  assert.deepEqual(ordered.map((a) => a.label), ['m78@example.com', 't7@example.com', 'T8@example.com', 't10@example.com', 'lucy2@example.com', 'lucy4@example.com', 'a@example.com']);
+  const footer = (sortByName: boolean) => plain(buildFrame({ ...defaultConfig(), accounts: config }, state, { width: 200, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true, sortByName }).at(-1)!);
+  assert.match(footer(true), /c name-sort/);
+  assert.match(footer(false), /c quota-sort/);
+  const rows = buildFrame({ ...defaultConfig(), accounts: config }, state, { width: 200, selectedId: null, mode: 'normal', message: '', sortByHeadroom: true, sortByName: true }).map(plain);
+  assert.ok(rows.findIndex((l) => l.includes('t10@example.com')) < rows.findIndex((l) => l.includes('lucy2@example.com')));
+});
+
 test('display order leaves the input array untouched', () => {
   const config = [account('claude', 'b@example.com'), account('claude', 'a@example.com')];
   const before = config.map((a) => a.label);

@@ -216,7 +216,7 @@ function windowLabel(minutes: number | null | undefined, fallback: string): stri
 // configured order. Everything that walks rows — rendering, ↑↓ movement, the
 // initial cursor — goes through this one function, so the cursor always lands
 // on the adjacent visible row rather than the adjacent entry in config.json.
-export function displayOrder(accounts: StoredAccount[], state: PersistedState, byHeadroom: boolean, providers: readonly ProviderId[] = PROVIDER_IDS): StoredAccount[] {
+export function displayOrder(accounts: StoredAccount[], state: PersistedState, byHeadroom: boolean, providers: readonly ProviderId[] = PROVIDER_IDS, byName: boolean | readonly string[] = false): StoredAccount[] {
   // Mirrors AccountPool.byHeadroom: least-spent first on the binding window
   // (Claude's Fable bucket, Codex's main one), then — once they all tie at
   // spent — whichever frees up soonest, unmeasured last, pinned priority first.
@@ -230,7 +230,17 @@ export function displayOrder(accounts: StoredAccount[], state: PersistedState, b
   const ordered: StoredAccount[] = [];
   for (const provider of providers) {
     const group = accounts.filter((account) => account.provider === provider);
-    if (byHeadroom) {
+    // By name is for finding an account, not for seeing where the next request
+    // goes: shared accounts in natural order (…7, 8, 10), private ones after.
+    // A list is a name order already decided, as credentialIds: a capture sorts
+    // on the real labels and draws masked ones, which would sort differently.
+    if (typeof byName === 'object') {
+      const at = (account: StoredAccount) => { const index = byName.indexOf(account.credentialId); return index < 0 ? byName.length : index; };
+      group.sort((a, b) => at(a) - at(b));
+    } else if (byName) {
+      const personal = (account: StoredAccount) => account.ownership === 'personal' ? 1 : 0;
+      group.sort((a, b) => personal(a) - personal(b) || a.label.localeCompare(b.label, 'en', { numeric: true, sensitivity: 'base' }));
+    } else if (byHeadroom) {
       group.sort((a, b) => {
         if (a.priority !== null || b.priority !== null) return (a.priority ?? Number.MAX_SAFE_INTEGER) - (b.priority ?? Number.MAX_SAFE_INTEGER);
         const ra = rank(a); const rb = rank(b);
@@ -256,6 +266,8 @@ export interface FrameView {
   mode: FrameMode;
   message: string;
   sortByHeadroom: boolean;
+  // Overrides sortByHeadroom: rows by account name, private accounts last.
+  sortByName?: boolean | readonly string[];
   // Row of DISPLAY_ITEMS under the cursor while the `v` menu is open.
   viewCursor?: number;
   // Set while `R` runs and for a moment after, so each row shows its progress.
@@ -272,17 +284,17 @@ export interface FrameView {
 // likely to need reminding of give way first, so quit and the launch keys stay.
 // `m private` goes first: it is set once per account, and the add screen names it anyway.
 const DROP_ORDER = ['m private', '↑↓ move', 'd del', 'o order', 's pin', 'a add', 'e enable', 'R Reload', 'v view', 'p/P capture'];
-function normalHints(width: number, sortByHeadroom: boolean): string {
-  let hints = ['1 Claude', '2 Codex', '3 Grok', '↑↓ move', 's pin', 'e enable', 'm private', 'o order', 'd del', 'a add', 'p/P capture', 'R Reload', 'v view', `c ${sortByHeadroom ? 'quota' : 'config'}-sort`, 'q quit'];
+function normalHints(width: number, sortByHeadroom: boolean, sortByName: boolean | readonly string[] = false): string {
+  let hints = ['1 Claude', '2 Codex', '3 Grok', '↑↓ move', 's pin', 'e enable', 'm private', 'o order', 'd del', 'a add', 'p/P capture', 'R Reload', 'v view', `c ${sortByName ? 'name' : sortByHeadroom ? 'quota' : 'config'}-sort`, 'q quit'];
   for (const drop of DROP_ORDER) { if (` ${hints.join('  ')}`.length <= width) break; hints = hints.filter((hint) => hint !== drop); }
   return ` ${hints.join('  ')}`;
 }
 
 export function buildFrame(config: TeamAIConfig, state: PersistedState, view: FrameView): string[] {
-  const { width, height, selectedId, mode, message, sortByHeadroom } = view;
+  const { width, height, selectedId, mode, message, sortByHeadroom, sortByName } = view;
   const on = (key: DisplayItem): boolean => shown(config, key);
   const providers = visibleProviders(config);
-  const accounts = config.accounts; const ordered = displayOrder(accounts, state, sortByHeadroom, providers);
+  const accounts = config.accounts; const ordered = displayOrder(accounts, state, sortByHeadroom, providers, sortByName);
   const barWidth = width >= 120 ? 18 : 12; const lines: string[] = [];
   const counts = PROVIDER_IDS.map((id) => `${PROVIDER_LABELS[id]} ${accounts.filter((account) => account.provider === id).length}`).join('  ');
   // With no logged-in account the relay is not running (it exits with "No
@@ -381,7 +393,7 @@ export function buildFrame(config: TeamAIConfig, state: PersistedState, view: Fr
   }
   if (height !== undefined) while (lines.length < height - 2) lines.push('');
   lines.push('─'.repeat(width));
-  const footer = mode === 'normal' ? normalHints(width, sortByHeadroom)
+  const footer = mode === 'normal' ? normalHints(width, sortByHeadroom, sortByName)
     : mode === 'order' ? ' ORDER: ↑↓ rank   a/c auto   Enter/Esc done'
       : mode === 'delete' ? ' DELETE selected account? y/Enter confirm   Esc cancel'
         : mode === 'view' ? ' VIEW: ↑↓ select   Space/Enter show/hide   Esc done'

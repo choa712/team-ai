@@ -30,11 +30,12 @@ export async function runTui(): Promise<void> {
   // account has room left", and that ordering answers it at a glance. 'c' puts
   // it back in configured order for anyone reading it as a roster.
   let sortByHeadroom = true;
+  let sortByName = false;
   // Cursor row in the `v` show/hide menu.
   let viewCursor = 0;
   // Set while `R` runs and for a few seconds after; the frame draws per-row progress from it.
   let remeasureView: RemeasureView | null = null;
-  const ordering = (config: TeamAIConfig, state: PersistedState): StoredAccount[] => displayOrder(config.accounts, state, sortByHeadroom, visibleProviders(config));
+  const ordering = (config: TeamAIConfig, state: PersistedState): StoredAccount[] => displayOrder(config.accounts, state, sortByHeadroom, visibleProviders(config), sortByName);
   const rows = async (): Promise<StoredAccount[]> => ordering(await loadConfig(), await loadState());
   const selected = (accounts: StoredAccount[]): StoredAccount | null => accounts.find((account) => account.credentialId === selectedId) || accounts[0] || null;
 
@@ -44,7 +45,7 @@ export async function runTui(): Promise<void> {
     // An unreadable login file (bad JSON, no permission) must not end the
     // dashboard from inside the redraw timer: fall back to the frame's own test.
     const loggedIn = await loadCredentials().then((credentials) => hasServableAccount(config.accounts, credentials)).catch(() => undefined);
-    const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, viewCursor, remeasure: remeasureView ?? undefined, addPrivate, loggedIn });
+    const lines = buildFrame(config, state, { width, height, selectedId, mode, message, sortByHeadroom, sortByName, viewCursor, remeasure: remeasureView ?? undefined, addPrivate, loggedIn });
     process.stdout.write(`${ESC}H${lines.join('\n')}`);
   };
 
@@ -122,7 +123,7 @@ export async function runTui(): Promise<void> {
   const capture = async (level: RedactLevel): Promise<void> => {
     busy = true;
     try {
-      const result = await captureDashboard({ level, width: Math.max(80, process.stdout.columns || 120), selectedId, mode, sortByHeadroom });
+      const result = await captureDashboard({ level, width: Math.max(80, process.stdout.columns || 120), selectedId, mode, sortByHeadroom, sortByName });
       const [copied, revealed] = await Promise.all([copyImageToClipboard(result.png), revealInFolder(result.png)]);
       const extras = [level === 'full' ? 'accounts numbered' : '', copied ? 'copied to clipboard' : 'clipboard unavailable', revealed ? 'opened folder' : ''].filter(Boolean).join(', ');
       message = `Captured ${result.png.slice(result.png.lastIndexOf('/') + 1)} — ${extras}`;
@@ -162,7 +163,7 @@ export async function runTui(): Promise<void> {
       else if (key === 's') await mutate((account, accounts) => { for (const other of accounts.filter((x) => x.provider === account.provider && x.priority === 0)) other.priority = null; account.priority = 0; });
       else if (key === '1' || key === 'C') await launch('claude'); else if (key === '2' || key === 'X') await launch('codex'); else if (key === '3' || key === 'G') await launch('grok');
       else if (key === 'o') mode = 'order'; else if (key === 'v') mode = 'view'; else if (key === 'd') mode = 'delete'; else if (key === 'a') { mode = 'add'; addPrivate = false; } else if (key === 'R') { await remeasure(); } else if (key === 'p') { await capture('partial'); } else if (key === 'P') { await capture('full'); }
-      else if (key === 'c') { sortByHeadroom = !sortByHeadroom; message = sortByHeadroom ? 'Sorted by remaining quota' : 'Sorted by configured order'; }
+      else if (key === 'c') { if (sortByName) { sortByName = false; sortByHeadroom = true; } else if (sortByHeadroom) sortByHeadroom = false; else sortByName = true; message = sortByName ? 'Sorted by name, private last' : sortByHeadroom ? 'Sorted by remaining quota' : 'Sorted by configured order'; }
     }
     await render();
   }));
