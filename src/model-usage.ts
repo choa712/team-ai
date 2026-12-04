@@ -68,11 +68,14 @@ export class ModelUsageBook {
   // The last hour a report marked closed (plan 13 rule 1). Kept on disk: a clock
   // moved back must never put a request into an hour already sent as final.
   private watermark: number | null;
+  // The watermark known to be on disk: a closed row leaves only once the one that closed it is.
+  private savedWatermark: number | null;
 
   constructor(file?: UsageFile | null, private readonly onChange: () => void = () => {}) {
     // A damaged file never stops the relay: a value that is not an hour a Date can hold is left out.
     const anHour = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) % HOUR_MS === 0 && Math.abs(value as number) <= 8.64e15;
     this.watermark = file && anHour(file.watermark) ? file.watermark : null;
+    this.savedWatermark = this.watermark;
     for (const row of Array.isArray(file?.rows) ? file!.rows : []) {
       if (!row || typeof row !== 'object' || !meteredProvider(row.provider) || typeof row.accountId !== 'string' || !UUID.test(row.accountId) || typeof row.model !== 'string' || !MODEL.test(row.model)) continue;
       if (!anHour(row.hour)) continue;
@@ -120,7 +123,11 @@ export class ModelUsageBook {
   // before now is closed and moves the watermark; a row the clock has not reached
   // (moved back) is held, neither sent nor dropped; a row past 72 hours or out of
   // range is dropped here.
-  collect(now: number, limit = MAX_ROWS_PER_REPORT): { rows: WireUsageRow[]; changed: boolean } {
+  // Whether the watermark a collect() used is on disk (saveModelUsage marks it after a write).
+  watermarkSaved(watermark: number | null): boolean { return watermark === null || (this.savedWatermark !== null && this.savedWatermark >= watermark); }
+  markSaved(watermark: number | null): void { if (watermark !== null && (this.savedWatermark === null || watermark > this.savedWatermark)) this.savedWatermark = watermark; }
+
+  collect(now: number, limit = MAX_ROWS_PER_REPORT): { rows: WireUsageRow[]; changed: boolean; watermark: number | null } {
     let changed = false;
     const current = hourOf(now); const ended = current - HOUR_MS;
     if (this.watermark === null || ended > this.watermark) { this.watermark = ended; changed = true; }
@@ -138,7 +145,7 @@ export class ModelUsageBook {
     }
     sendable.sort((a, b) => a.hour.localeCompare(b.hour) || a.provider.localeCompare(b.provider) || a.accountId.localeCompare(b.accountId) || a.model.localeCompare(b.model));
     if (changed) this.onChange();
-    return { rows: sendable.slice(0, Math.max(0, limit)), changed };
+    return { rows: sendable.slice(0, Math.max(0, limit)), changed, watermark: this.watermark };
   }
 
   // The keys the server confirmed (`modelUsageAck`). Only closed rows go: an hour
@@ -169,17 +176,24 @@ export async function loadModelUsage(path = paths().modelUsage): Promise<UsageFi
   } catch { return null; }
 }
 
-export const saveModelUsage = (book: ModelUsageBook, path = paths().modelUsage): Promise<boolean> => atomicWrite(path, book.export());
+export async function saveModelUsage(book: ModelUsageBook, path = paths().modelUsage): Promise<boolean> {
+  const file = book.export();
+  const written = await atomicWrite(path, file);
+  if (written) book.markSaved(file.watermark);
+  return written;
+}
 
 // The relay's control channel (runtime.ts), behind its client token: GET
 // /model-usage gives the rows the next report carries, POST /model-usage/ack
 // takes back the keys the server confirmed in a signed answer.
 // `save` writes the book: a closed row leaves only once the watermark that closed it
 // is on disk, so a relay that dies before its next save cannot count into that hour again.
-export async function serveModelUsage(req: import('node:http').IncomingMessage, url: URL, book: ModelUsageBook, save: () => Promise<boolean> = async () => true, now = Date.now()): Promise<{ status: number; body: unknown }> {
+export async function serveModelUsage(req: import('node:http').IncomingMessage, url: URL, book: ModelUsageBook, save: () => Promise<boolean>, now = Date.now()): Promise<{ status: number; body: unknown }> {
   if (req.method === 'GET' && url.pathname === '/model-usage') {
     const out = book.collect(now);
-    if (out.changed && !await save().catch(() => false)) return { status: 503, body: { error: 'save_failed' } };
+    // Every answer waits for the watermark its rows used to be on disk: a failed save is
+    // tried again on the next ask, and an ask that came in while a save ran waits for it.
+    if (!book.watermarkSaved(out.watermark) && (!await save().catch(() => false) || !book.watermarkSaved(out.watermark))) return { status: 503, body: { error: 'save_failed' } };
     return { status: 200, body: { rows: out.rows } };
   }
   if (req.method === 'POST' && url.pathname === '/model-usage/ack') {

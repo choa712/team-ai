@@ -144,7 +144,7 @@ test('a hostile or broken ack body is answered, never thrown: the relay stays up
   const post = (chunks: Array<string | Error>) => {
     const req = Readable.from((async function* () { for (const c of chunks) { if (c instanceof Error) throw c; yield Buffer.from(c); } })()) as unknown as IncomingMessage;
     Object.assign(req, { method: 'POST' });
-    return serveModelUsage(req, new URL('http://localhost/model-usage/ack'), book);
+    return serveModelUsage(req, new URL('http://localhost/model-usage/ack'), book, async () => true);
   };
   const hostile = JSON.stringify({ rows: [{ provider: { toString: 0 }, accountId: A, model: 'claude-x', hour: '2026-12-04T09:00:00.000Z' }, 7, null, 'x'] });
   assert.deepEqual(await post([hostile]), { status: 200, body: { deleted: 0 } });
@@ -161,13 +161,19 @@ test('a closed row leaves the relay only after the watermark that closed it is o
   const book = new ModelUsageBook();
   book.record({ provider: 'claude', accountId: A, model: 'claude-x', completedAt: at('2026-12-04T10:10:00Z'), usage: null });
   const get = (save: () => Promise<boolean>) => serveModelUsage(Object.assign(Readable.from([]), { method: 'GET' }) as unknown as IncomingMessage, new URL('http://localhost/model-usage'), book, save, at('2026-12-04T11:05:00Z'));
-  assert.deepEqual(await get(async () => false), { status: 503, body: { error: 'save_failed' } }, 'not saved: no closed row goes out');
+  let tries = 0;
+  assert.deepEqual(await get(async () => { tries++; return false; }), { status: 503, body: { error: 'save_failed' } }, 'not saved: no closed row goes out');
+  // The next ask finds the watermark unchanged in memory but still not on disk: it saves again rather than answering.
+  assert.deepEqual(await get(async () => { tries++; return false; }), { status: 503, body: { error: 'save_failed' } });
+  assert.equal(tries, 2);
+  // A save that claims success without writing this watermark does not count either.
+  assert.deepEqual(await get(async () => true), { status: 503, body: { error: 'save_failed' } });
   const answer = await get(() => saveModelUsage(book, path)) as { status: number; body: { rows: Array<{ closed: boolean }> } };
   assert.equal(answer.status, 200); assert.equal(answer.body.rows[0]!.closed, true);
   // What a relay restarted right now would hold: the hour is closed, so a request on a clock moved back goes after it.
   const restarted = new ModelUsageBook(await loadModelUsage(path));
   restarted.record({ provider: 'claude', accountId: A, model: 'claude-x', completedAt: at('2026-12-04T10:20:00Z'), usage: null });
-  assert.deepEqual(restarted.collect(at('2026-12-04T11:06:00Z')).rows.map((r) => [r.hour, r.requests]), [['2026-12-04T10:00:00.000Z', 1]], 'the closed 10:00 hour did not grow; the late request waits in 11:00');
+  assert.deepEqual(restarted.collect(at('2026-12-04T11:06:00Z')).rows.map((r) => [r.hour, r.requests, r.closed]), [['2026-12-04T10:00:00.000Z', 1, true], ['2026-12-04T11:00:00.000Z', 1, false]], 'the closed 10:00 hour did not grow; the late request is in the open 11:00 row');
 });
 
 test('the model is read from Claude messages and Codex responses only', () => {
