@@ -35,7 +35,9 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
   const { config, state } = redactSnapshot(rawConfig, rawState, options.level);
   const sortByHeadroom = options.sortByHeadroom ?? true;
   const width = Math.max(80, options.width ?? 120);
-  const selectedId = options.selectedId ?? displayOrder(config.accounts, state, sortByHeadroom, visibleProviders(config), options.sortByName)[0]?.credentialId ?? null;
+  // Name order is taken from the real labels, before they are masked.
+  const sortByName = options.sortByName && displayOrder(rawConfig.accounts, rawState, sortByHeadroom, visibleProviders(rawConfig), true).map((account) => account.credentialId);
+  const selectedId = options.selectedId ?? displayOrder(config.accounts, state, sortByHeadroom, visibleProviders(config), sortByName)[0]?.credentialId ?? null;
   // The footer message may name an account ("Added …"), so it goes through
   // the same mask as everything else.
   const message = redactor(rawConfig.accounts, options.level)(options.message ?? '');
@@ -43,7 +45,7 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
   // says "not logged in" says so too. Only the yes/no leaves this line, and an
   // unreadable login file falls back to the frame's own test.
   const loggedIn = await loadCredentials().then((credentials) => hasServableAccount(rawConfig.accounts, credentials)).catch(() => undefined);
-  const lines = buildFrame(config, state, { width, selectedId, mode: options.mode ?? 'normal', message, sortByHeadroom, sortByName: options.sortByName, loggedIn });
+  const lines = buildFrame(config, state, { width, selectedId, mode: options.mode ?? 'normal', message, sortByHeadroom, sortByName, loggedIn });
   const dir = options.outDir ?? join(dataDir(), 'captures');
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const name = `teamai-${stamp(new Date())}`; const body = `${lines.join('\n')}\n`; const image = renderFrame(lines);
