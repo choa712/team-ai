@@ -74,6 +74,22 @@ test('the watermark survives a restart, so a reopened hour is still not counted 
   assert.deepEqual(rows.map((r) => [r.hour, r.requests, r.unmeasuredRequests]), [['2026-12-04T09:00:00.000Z', 2, 1], ['2026-12-04T10:00:00.000Z', 1, 0]]);
 });
 
+test('a damaged file never stops the relay: rows that are not real hours are left out', () => {
+  const good = { provider: 'claude' as const, accountId: A, model: 'claude-x', hour: at('2026-12-04T09:00:00Z'), requests: 1, unmeasured: 0, tokens: { input: 1, output: 1, cacheRead: null, cacheWrite: null } };
+  const book = new ModelUsageBook({ version: 1, watermark: 8_640_000_003_600_000, rows: [good, { ...good, model: 'claude-y', hour: 8_640_000_003_600_000 }, null as never, { ...good, model: 'claude-z', tokens: { input: -1, output: 1, cacheRead: null, cacheWrite: null } }] });
+  assert.equal(book.size, 1);
+  assert.equal(book.export().watermark, null);
+});
+
+test('a full book makes room from rows past 72 hours, even when no report has run', () => {
+  const book = new ModelUsageBook();
+  const old = at('2026-12-01T00:10:00Z');
+  for (let i = 0; i < 20_000; i++) book.record({ provider: 'claude', accountId: A, model: `m${i}`, completedAt: old, usage: null });
+  assert.equal(book.record({ provider: 'claude', accountId: A, model: 'fresh', completedAt: old + 60_000, usage: null }), false, 'full, and nothing old enough yet');
+  assert.equal(book.record({ provider: 'claude', accountId: A, model: 'fresh', completedAt: old + 73 * HOUR_MS, usage: null }), true);
+  assert.equal(book.size, 1);
+});
+
 test('rows older than 72 hours go without an ack, and are never sent', () => {
   const book = new ModelUsageBook();
   book.record({ provider: 'claude', accountId: A, model: 'claude-sonnet-4-5', completedAt: at('2026-12-01T08:10:00Z'), usage: usage(1, 1) });

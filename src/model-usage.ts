@@ -70,10 +70,12 @@ export class ModelUsageBook {
   private watermark: number | null;
 
   constructor(file?: UsageFile | null, private readonly onChange: () => void = () => {}) {
-    this.watermark = file && Number.isSafeInteger(file.watermark) && (file.watermark as number) % HOUR_MS === 0 ? file.watermark : null;
-    for (const row of file?.rows ?? []) {
-      if (!meteredProvider(row?.provider) || typeof row.accountId !== 'string' || !UUID.test(row.accountId) || typeof row.model !== 'string' || !MODEL.test(row.model)) continue;
-      if (!Number.isSafeInteger(row.hour) || row.hour % HOUR_MS !== 0) continue;
+    // A damaged file never stops the relay: a value that is not an hour a Date can hold is left out.
+    const anHour = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) % HOUR_MS === 0 && Math.abs(value as number) <= 8.64e15;
+    this.watermark = file && anHour(file.watermark) ? file.watermark : null;
+    for (const row of Array.isArray(file?.rows) ? file!.rows : []) {
+      if (!row || typeof row !== 'object' || !meteredProvider(row.provider) || typeof row.accountId !== 'string' || !UUID.test(row.accountId) || typeof row.model !== 'string' || !MODEL.test(row.model)) continue;
+      if (!anHour(row.hour)) continue;
       if (!Number.isInteger(row.requests) || row.requests < 1 || !Number.isInteger(row.unmeasured) || row.unmeasured < 0 || row.unmeasured > row.requests) continue;
       const t = row.tokens ?? {};
       if (![t.input, t.output, t.cacheRead, t.cacheWrite].every(tokenField)) continue;
@@ -93,6 +95,8 @@ export class ModelUsageBook {
     const key = keyOf(entry.provider, entry.accountId, entry.model, hour);
     let row = this.rows.get(key);
     if (!row) {
+      // Full: rows past 72 hours make room first, also when no report has run to drop them.
+      if (this.rows.size >= MAX_ROWS_HELD) for (const [old, held] of this.rows) if (held.hour < entry.completedAt - KEEP_MS) this.rows.delete(old);
       if (this.rows.size >= MAX_ROWS_HELD) return false;
       row = { provider: entry.provider, accountId: entry.accountId, model: entry.model, hour, requests: 0, unmeasured: 0, tokens: { input: null, output: null, cacheRead: null, cacheWrite: null } };
       this.rows.set(key, row);
