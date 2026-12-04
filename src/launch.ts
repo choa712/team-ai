@@ -35,3 +35,13 @@ export function launchCommand(name: string, args: string[], platform: NodeJS.Pla
   const line = [found.replace(META, '^$1'), ...args.map((arg) => escapeArgument(arg, true))].join(' ');
   return { file: env.ComSpec ?? env.COMSPEC ?? 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
 }
+
+// Claude Code names its billing by how it was signed in. Behind the relay it holds the relay's own
+// token, so its header reads "API Usage Billing" whichever subscription account answers, and a person
+// seeing that for the first time takes it for a charge. One line says so before the screen opens.
+// Only to a person: a piped or -p run gets nothing but the client's own output, and TEAMAI_QUIET=1
+// turns the line off.
+export function billingNotice(args: string[], tty: boolean, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (!tty || env.TEAMAI_QUIET === '1' || args.some((arg) => arg === '-p' || arg === '--print')) return null;
+  return 'TeamAI 를 거쳐 Claude Code 를 엽니다. 화면의 "API Usage Billing" 은 정상 표시이고, 사용량은 TeamAI 가 고른 구독 계정에서 나갑니다.';
+}
