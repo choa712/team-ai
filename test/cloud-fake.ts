@@ -212,7 +212,10 @@ export async function fakeCloud(): Promise<FakeCloud> {
   });
   const defaultAnswer = (report: ReceivedReport): Answer => {
     const commands = fake.commands; fake.commands = [];
-    return { status: 200, body: { seqAccepted: true, eventsAckedTo: report.body.events.reduce((max, e) => Math.max(max, e.seq), 0), eventsRenumber: [], commandResultsAcked: report.body.commandResults.map((r) => r.id), commands } };
+    // As the server does (B-356): the keys of the closed rows only, and only when the report carried the field.
+    const usage = Array.isArray(report.body.modelUsage) ? report.body.modelUsage as Array<Record<string, unknown>> : null;
+    const usageAck = usage ? { modelUsageAck: usage.filter((row) => row.closed === true).map(({ provider, accountId, model, hour }) => ({ provider, accountId, model, hour })) } : {};
+    return { status: 200, body: { seqAccepted: true, eventsAckedTo: report.body.events.reduce((max, e) => Math.max(max, e.seq), 0), eventsRenumber: [], commandResultsAcked: report.body.commandResults.map((r) => r.id), commands, ...usageAck } };
   };
   const port = await listen(server);
   origin = `http://127.0.0.1:${port}`;
@@ -252,9 +255,10 @@ export const inSeconds = (seconds: number): string => new Date(Date.now() + seco
 // 'reset' drops the connection, as a relay that is there but does not answer.
 // `onSync` runs when /sync arrives, before it answers: what is on disk while a command is being carried out.
 // `managed` set answers POST /managed with that status instead of the relay's own handler.
-export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 'old' | 404; managed?: number; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
+// modelUsage: what GET /model-usage answers (null: a relay older than it, 404); acks: the bodies POST /model-usage/ack got.
+export interface FakeRelay { port: number; token: string; usage: unknown; events: { next: number; events: unknown[] } | null; sync: 'ok' | 'stale' | 'reset' | 'old' | 404; managed?: number; modelUsage: unknown[] | null; acks: unknown[]; calls: string[]; onSync?: () => Promise<void>; close(): Promise<void> }
 export async function fakeRelay(home: string, token: string): Promise<FakeRelay> {
-  const relay = { token, usage: null, events: null, sync: 'ok', calls: [] } as unknown as FakeRelay;
+  const relay = { token, usage: null, events: null, sync: 'ok', modelUsage: null, acks: [], calls: [] } as unknown as FakeRelay;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
@@ -265,9 +269,11 @@ export async function fakeRelay(home: string, token: string): Promise<FakeRelay>
       const answer = await serveManaged(req).catch(() => ({ status: 500, body: { error: 'failed' } }));
       return json(answer.status, answer.body);
     }
-    await body(req);
+    const raw = await body(req);
     relay.calls.push(`${req.method} ${req.url}`);
     if (req.headers.authorization !== `Bearer ${token}`) { res.writeHead(401).end('{}'); return; }
+    if (url.pathname === '/model-usage' && req.method === 'GET') return relay.modelUsage === null ? json(404, {}) : json(200, { rows: relay.modelUsage });
+    if (url.pathname === '/model-usage/ack' && req.method === 'POST') { const value = JSON.parse(String(raw)) as { rows: unknown[] }; relay.acks.push(value); return json(200, { deleted: value.rows.length }); }
     if (url.pathname === '/health') return json(200, { status: 'ok', pid: process.pid });
     if (url.pathname === '/usage') return relay.usage === null ? json(404, {}) : json(200, relay.usage);
     if (url.pathname === '/events') { if (!relay.events) return json(404, {}); const after = Number(url.searchParams.get('after')); return json(200, { next: relay.events.next, events: relay.events.events.filter((e) => (e as { id: number }).id > after) }); }

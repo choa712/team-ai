@@ -345,7 +345,9 @@ curl -s -m 1 -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" "http://127.0.0.1:
 
 ## TeamAI Cloud (`teamai cloud`)
 
-TeamAI Cloud 서버는 등록된 TeamAI 설치마다 상태를 모아 팀 대시보드에 보여 줍니다. 장비마다 어떤 계정이 있는지, 사용량 창, 오류, 토큰 만료 시각, 그리고 종류가 붙은 사건을 모읍니다. 사건은 갱신 거절과 복구, 403, 창별 한도 429, 구독 상태 변경입니다. 상태를 올려 보내고, 차단과 해제 명령을 받고, 서버가 갱신하는 회사 계정의 접속 토큰을 PC 마다 받습니다(아래 "회사 계정"). **보고에는 토큰, 리프레시 토큰, API 키가 들어가지 않습니다.** 수집기는 릴레이의 제어 포트(`GET /usage`, `GET /events`, `POST /sync`, 회사 계정의 접속 토큰을 넘기는 `POST /managed`)만 씁니다. 보고 형식에도 토큰이 들어갈 칸이 없습니다. 리프레시 토큰이 PC 밖으로 나가는 경우는 서버에 넘길 때뿐입니다. 서버가 요청한 회사 계정(아래 "스스로 넘기기")이거나, 관리자가 `teamai cloud upload` 로 넘기는 계정입니다. `credentials.json` 에서는 그 밖의 것을 읽지 않습니다.
+TeamAI Cloud 서버는 등록된 TeamAI 설치마다 상태를 모아 팀 대시보드에 보여 줍니다. 장비마다 어떤 계정이 있는지, 사용량 창, 오류, 토큰 만료 시각, 그리고 종류가 붙은 사건을 모읍니다. 사건은 갱신 거절과 복구, 403, 창별 한도 429, 구독 상태 변경입니다. 상태를 올려 보내고, 차단과 해제 명령을 받고, 서버가 갱신하는 회사 계정의 접속 토큰을 PC 마다 받습니다(아래 "회사 계정"). **보고에는 토큰, 리프레시 토큰, API 키가 들어가지 않습니다.** 수집기는 릴레이의 제어 포트(`GET /usage`, `GET /events`, `GET /model-usage`, `POST /sync`, 회사 계정의 접속 토큰을 넘기는 `POST /managed`)만 씁니다. 보고 형식에도 토큰이 들어갈 칸이 없습니다. 리프레시 토큰이 PC 밖으로 나가는 경우는 서버에 넘길 때뿐입니다. 서버가 요청한 회사 계정(아래 "스스로 넘기기")이거나, 관리자가 `teamai cloud upload` 로 넘기는 계정입니다. `credentials.json` 에서는 그 밖의 것을 읽지 않습니다.
+
+보고에는 계정과 모델마다 한 시간씩 합친 요청 수와 토큰 수(`modelUsage`)도 실립니다. 릴레이는 Claude `/v1/messages` 와 Codex `responses` 요청 가운데 2xx 로 끝나 끝까지 전달된 것을 끝난 시각의 시간에 셉니다. 토큰은 제공사 답에 실린 입력, 출력, 캐시 값이고, Codex 입력은 캐시 입력을 뺀 값입니다. 프롬프트, 답, 도구 이름, 경로, 주소는 남기지 않습니다. 줄은 설정 옆 `model-usage.json` 에 있다가, 서명된 답이 끝난 시간을 확인하면(`POST /model-usage/ack`) 지웁니다. 끝난 시간으로 보낸 시간에는 시계가 뒤로 가도 다시 세지 않고, 72시간이 지난 줄은 버립니다. 서버는 자기가 아는 소유 형태로 회사 계정의 줄만 저장합니다.
 
 ```bash
 teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
@@ -390,7 +392,7 @@ teamai cloud upload <계정>   # 관리자: 이 PC 에 로그인한 계정을 �
 | `proxy.claudePort` | `3456` | Claude 릴레이 포트. |
 | `proxy.codexPort` | `3457` | Codex 릴레이 포트. |
 | `proxy.grokPort` | `3458` | Grok 릴레이 포트. 선택 사항이며, 이 키가 없는 이전 설정은 기본값을 씁니다. |
-| `proxy.controlPort` | `3556` | TUI, `teamai usage`, TeamAI Cloud 수집기가 통신하는 제어 채널(`/probe`, `GET /usage`, `GET /events`, `POST /sync`). |
+| `proxy.controlPort` | `3556` | TUI, `teamai usage`, TeamAI Cloud 수집기가 통신하는 제어 채널(`/probe`, `GET /usage`, `GET /events`, `GET /model-usage`, `POST /sync`). |
 | `proxy.clientToken` | 자동 생성 | 릴레이되는 모든 클라이언트가 보내야 하는 로컬 토큰. |
 | `switchThreshold` | `0.98` | 이 사용률을 넘으면 해당 계정을 더 이상 선택하지 않음. |
 | `warmupIntervalMs` | `300000` | 백그라운드 재측정 주기. `0`이면 비활성화. |
