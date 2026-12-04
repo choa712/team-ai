@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launchCommand } from '../src/launch.js';
+import { billingNotice, launchCommand } from '../src/launch.js';
 
 function binDir(...files: string[]): string {
   const dir = mkdtempSync(join(tmpdir(), 'teamai-launch-'));
@@ -38,4 +38,16 @@ test('Windows runs an npm .cmd shim through cmd.exe with escaped arguments', (t)
 
 test('Windows falls back to the bare name when nothing is on PATH', () => {
   assert.deepEqual(launchCommand('codex', ['login'], 'win32', { PATH: '' }), { file: 'codex', args: ['login'] });
+});
+
+test('the billing line goes to a person at a terminal and names the header text', () => {
+  assert.match(billingNotice([], true, {}) ?? '', /API Usage Billing/);
+  assert.match(billingNotice(['--resume'], true, {}) ?? '', /구독 계정/);
+});
+
+test('the billing line stays out of piped, printed and quieted runs', () => {
+  assert.equal(billingNotice([], false, {}), null);
+  assert.equal(billingNotice(['-p', 'hi'], true, {}), null);
+  assert.equal(billingNotice(['--print', 'hi'], true, {}), null);
+  assert.equal(billingNotice([], true, { TEAMAI_QUIET: '1' }), null);
 });

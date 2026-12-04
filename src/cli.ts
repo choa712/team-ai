@@ -12,7 +12,7 @@ import { captureDashboard } from './capture.js';
 import { bindCodexApp, codexAppStatus, unbindCodexApp } from './codex-app.js';
 import { refreshErrorKind, resetTicketsNote } from './frame.js';
 import { relayedCodexConfig } from './codex-config.js';
-import { launchCommand } from './launch.js';
+import { billingNotice, launchCommand } from './launch.js';
 import { isRedactLevel } from './redact.js';
 import { autostartOff, autostartOn, autostartStatus, setupAutostart } from './autostart.js';
 import { buildUsageReport, formatUsageTable, type UsageReport } from './usage.js';
@@ -321,6 +321,7 @@ async function assertListening(proxy: TeamAIConfig['proxy'], id: ProviderId): Pr
 async function runClient(id: ProviderId, clientArgs: string[]): Promise<void> {
   const config = await loadConfig(); if (!config.accounts.some((a) => a.provider === id && a.enabled)) throw new Error(`No enabled ${id} accounts`); await ensureServer(); await assertListening(config.proxy, id);
   if (id === 'claude') {
+    const notice = billingNotice(clientArgs, Boolean(process.stdout.isTTY && process.stderr.isTTY)); if (notice) console.error(notice);
     const launch = launchCommand('claude', clientArgs); const result = spawnSync(launch.file, launch.args, { stdio: 'inherit', windowsVerbatimArguments: launch.windowsVerbatimArguments, env: { ...process.env, ANTHROPIC_BASE_URL: `http://${config.proxy.host}:${config.proxy.claudePort}`, ANTHROPIC_AUTH_TOKEN: config.proxy.clientToken } });
     if (result.error) throw result.error; process.exitCode = result.status ?? 1; return;
   }
