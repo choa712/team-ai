@@ -2,7 +2,7 @@
 // screen would show. The interactive loop in tui.ts and the file capture in
 // capture.ts both draw through here, so a capture is exactly what a person at
 // the terminal would have seen — same ordering, same gauges, same colors.
-import { PROVIDER_IDS, subscriptionHealthy, type AccountRuntimeState, type DisplayItem, type PersistedState, type ProviderId, type RefreshErrorKind, type StoredAccount, type ResetCredits, type SubscriptionProfile, type TeamAIConfig } from './types.js';
+import { PROVIDER_IDS, subscriptionHealthy, type AccountRuntimeState, type DisplayItem, type PersistedState, type ProviderId, type RefreshErrorKind, type StoredAccount, type ResetCredits, type SortView, type SubscriptionProfile, type TeamAIConfig } from './types.js';
 import { providerPort } from './storage.js';
 
 // Everything the `v` menu can show or hide, in menu order. The menu, the
@@ -36,6 +36,9 @@ export function toggleShown(config: TeamAIConfig, key: DisplayItem): boolean {
   return !hidden.has(key);
 }
 // Providers whose section is on screen; the cursor only ever walks these.
+// The order `c` last left the roster in. Anything else in the file — a hand
+// edit, a value from a later build — reads as the default.
+export function savedSort(config: Pick<TeamAIConfig, 'display'>): SortView { const sort = config.display?.sort; return sort === 'config' || sort === 'name' ? sort : 'quota'; }
 export function visibleProviders(config: Pick<TeamAIConfig, 'display'>): ProviderId[] { return PROVIDER_IDS.filter((id) => shown(config, `section:${id}`)); }
 
 export const ESC = '\x1b['; const RESET = `${ESC}0m`; const ANSI = new RegExp(`${ESC.replace('[', '\\[')}[0-9;]*m`, 'g');

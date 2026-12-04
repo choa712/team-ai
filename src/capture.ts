@@ -4,7 +4,7 @@
 // frame builder — so a script can take a capture as easily as a keypress can.
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { buildFrame, displayOrder, visibleProviders, type FrameMode } from './frame.js';
+import { buildFrame, displayOrder, savedSort, visibleProviders, type FrameMode } from './frame.js';
 import { renderFrame } from './png.js';
 import { redactSnapshot, redactor, type RedactLevel } from './redact.js';
 import { hasServableAccount } from './runtime.js';
@@ -33,10 +33,13 @@ function stamp(date: Date): string {
 export async function captureDashboard(options: CaptureOptions): Promise<CaptureResult> {
   const rawConfig = await loadConfig(); const rawState = await loadState();
   const { config, state } = redactSnapshot(rawConfig, rawState, options.level);
-  const sortByHeadroom = options.sortByHeadroom ?? true;
+  // Without a live view to follow, a capture draws the order the roster was left in.
+  const saved = savedSort(rawConfig);
+  const sortByHeadroom = options.sortByHeadroom ?? saved !== 'config';
+  const byName = options.sortByName ?? saved === 'name';
   const width = Math.max(80, options.width ?? 120);
   // Name order is taken from the real labels, before they are masked.
-  const sortByName = options.sortByName && displayOrder(rawConfig.accounts, rawState, sortByHeadroom, visibleProviders(rawConfig), true).map((account) => account.credentialId);
+  const sortByName = byName && displayOrder(rawConfig.accounts, rawState, sortByHeadroom, visibleProviders(rawConfig), true).map((account) => account.credentialId);
   const selectedId = options.selectedId ?? displayOrder(config.accounts, state, sortByHeadroom, visibleProviders(config), sortByName)[0]?.credentialId ?? null;
   // The footer message may name an account ("Added …"), so it goes through
   // the same mask as everything else.

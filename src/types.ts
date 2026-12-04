@@ -2,6 +2,8 @@
 export const PROVIDER_IDS = ['claude', 'codex', 'grok'] as const;
 export type ProviderId = typeof PROVIDER_IDS[number];
 
+// The roster orders `c` cycles through.
+export type SortView = 'quota' | 'config' | 'name';
 // A part of the dashboard the user can hide from the `v` menu. Only hidden
 // items are stored, so anything added later shows up by default.
 export type DisplayItem =
@@ -88,7 +90,8 @@ export interface TeamAIConfig {
   // 1 disables the split and restores plain least-spent routing.
   fableReserveThreshold?: number;
   // Dashboard parts the user switched off; display only, routing ignores it.
-  display?: { hidden?: DisplayItem[] };
+  // `sort` is the roster order last chosen with `c`; absent means by quota.
+  display?: { hidden?: DisplayItem[]; sort?: SortView };
   accounts: StoredAccount[];
 }
 
