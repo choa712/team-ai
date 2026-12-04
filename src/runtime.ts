@@ -272,7 +272,7 @@ export async function runServer(): Promise<void> {
     if (req.method === 'GET' && url.pathname === '/events') { serveSignals(url, res, signals); return; }
     // Requests and tokens per account and model for the collector's report, and the keys it confirmed (model-usage.ts).
     if (url.pathname === '/model-usage' || url.pathname === '/model-usage/ack') {
-      const answer = await serveModelUsage(req, url, usageBook);
+      const answer = await serveModelUsage(req, url, usageBook).catch(() => ({ status: 500, body: { error: 'failed' } }));
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
       return;
     }

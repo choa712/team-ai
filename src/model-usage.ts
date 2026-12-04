@@ -142,8 +142,9 @@ export class ModelUsageBook {
   ack(keys: readonly UsageKey[]): number {
     let deleted = 0;
     for (const key of keys) {
-      if (!key || typeof key.hour !== 'string') continue;
-      const id = keyOf(String(key.provider), String(key.accountId), String(key.model), key.hour);
+      // Strings only: anything else (an object with its own toString, a number) names no row.
+      if (!key || typeof key !== 'object' || typeof key.provider !== 'string' || typeof key.accountId !== 'string' || typeof key.model !== 'string' || typeof key.hour !== 'string') continue;
+      const id = keyOf(key.provider, key.accountId, key.model, key.hour);
       const row = this.rows.get(id);
       if (!row || this.watermark === null || row.hour > this.watermark) continue;
       this.rows.delete(id); deleted++;
@@ -172,13 +173,15 @@ export const saveModelUsage = (book: ModelUsageBook, path = paths().modelUsage):
 export async function serveModelUsage(req: import('node:http').IncomingMessage, url: URL, book: ModelUsageBook, now = Date.now()): Promise<{ status: number; body: unknown }> {
   if (req.method === 'GET' && url.pathname === '/model-usage') return { status: 200, body: { rows: book.collect(now).rows } };
   if (req.method === 'POST' && url.pathname === '/model-usage/ack') {
-    const parts: Buffer[] = []; let size = 0;
-    for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 512 * 1024) return { status: 413, body: { error: 'too_large' } }; parts.push(Buffer.from(chunk as Buffer)); }
-    let value: unknown;
-    try { value = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { return { status: 400, body: { error: 'bad_request' } }; }
-    const rows = (value as { rows?: unknown } | null)?.rows;
-    if (!Array.isArray(rows)) return { status: 400, body: { error: 'bad_request' } };
-    return { status: 200, body: { deleted: book.ack(rows.filter((row): row is UsageKey => !!row && typeof row === 'object')) } };
+    // A body cut off, malformed or of the wrong shape is a 400; nothing here may throw past the answer.
+    try {
+      const parts: Buffer[] = []; let size = 0;
+      for await (const chunk of req) { size += (chunk as Buffer).length; if (size > 512 * 1024) return { status: 413, body: { error: 'too_large' } }; parts.push(Buffer.from(chunk as Buffer)); }
+      const value: unknown = JSON.parse(Buffer.concat(parts).toString('utf8'));
+      const rows = value && typeof value === 'object' ? (value as { rows?: unknown }).rows : undefined;
+      if (!Array.isArray(rows)) return { status: 400, body: { error: 'bad_request' } };
+      return { status: 200, body: { deleted: book.ack(rows as UsageKey[]) } };
+    } catch { return { status: 400, body: { error: 'bad_request' } }; }
   }
   return { status: 404, body: {} };
 }

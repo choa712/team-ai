@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
+import { Readable } from 'node:stream';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,7 @@ import test from 'node:test';
 import { AccountPool } from '../src/account-pool.js';
 import { createProxy } from '../src/proxy.js';
 import { cloudAccountId } from '../src/cloud-protocol.js';
-import { HOUR_MS, loadModelUsage, meteredModel, ModelUsageBook, saveModelUsage, UsageMeter, usageAccountId, validWireRow, type TokenUsage } from '../src/model-usage.js';
+import { HOUR_MS, loadModelUsage, meteredModel, ModelUsageBook, saveModelUsage, serveModelUsage, UsageMeter, usageAccountId, validWireRow, type TokenUsage } from '../src/model-usage.js';
 import type { PersistedState, Provider, StoredAccount } from '../src/types.js';
 
 const A = cloudAccountId('claude', 'acct-a:org-a');
@@ -118,6 +119,24 @@ test('the wire check holds the server ranges: unknown fields, bad hours and coun
   assert.equal(validWireRow(good), true);
   for (const bad of [{ ...good, prompt: 'x' }, { ...good, hour: '2026-12-04T10:30:00.000Z' }, { ...good, requests: 0 }, { ...good, unmeasuredRequests: 3 }, { ...good, inputTokens: -1 }, { ...good, inputTokens: 1.5 }, { ...good, provider: 'grok' }, { ...good, model: 'x'.repeat(65) }])
     assert.equal(validWireRow(bad), false, JSON.stringify(bad).slice(0, 80));
+});
+
+test('a hostile or broken ack body is answered, never thrown: the relay stays up', async () => {
+  const book = new ModelUsageBook();
+  book.record({ provider: 'claude', accountId: A, model: 'claude-x', completedAt: at('2026-12-04T09:10:00Z'), usage: null });
+  book.collect(at('2026-12-04T11:00:00Z'));
+  const post = (chunks: Array<string | Error>) => {
+    const req = Readable.from((async function* () { for (const c of chunks) { if (c instanceof Error) throw c; yield Buffer.from(c); } })()) as unknown as IncomingMessage;
+    Object.assign(req, { method: 'POST' });
+    return serveModelUsage(req, new URL('http://localhost/model-usage/ack'), book);
+  };
+  const hostile = JSON.stringify({ rows: [{ provider: { toString: 0 }, accountId: A, model: 'claude-x', hour: '2026-12-04T09:00:00.000Z' }, 7, null, 'x'] });
+  assert.deepEqual(await post([hostile]), { status: 200, body: { deleted: 0 } });
+  assert.deepEqual(await post(['{"rows":']), { status: 400, body: { error: 'bad_request' } });
+  assert.deepEqual(await post(['{"rows":[]}'.slice(0, 5), new Error('socket hang up')]), { status: 400, body: { error: 'bad_request' } });
+  assert.deepEqual(await post(['[1,2]']), { status: 400, body: { error: 'bad_request' } });
+  assert.equal(book.size, 1);
+  assert.deepEqual(await post([JSON.stringify({ rows: [{ provider: 'claude', accountId: A, model: 'claude-x', hour: '2026-12-04T09:00:00.000Z' }] })]), { status: 200, body: { deleted: 1 } });
 });
 
 test('the model is read from Claude messages and Codex responses only', () => {
