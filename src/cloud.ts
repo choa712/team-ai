@@ -34,6 +34,7 @@ import type { ProviderId, Signal, StoredAccount, TeamAIConfig } from './types.js
 import { packageVersion } from './version.js';
 import { cloudIdOf, dropManaged, pollLogins, relayRoutes } from './managed-logins.js';
 import { forgetDroppedCredentials, rekeyLegacyAccounts } from './rekey.js';
+import { MAX_ROWS_PER_REPORT, validWireRow, type UsageKey, type WireUsageRow } from './model-usage.js';
 
 export interface CommandResult { id: string; result: 'done' | 'rejected' | 'failed'; reason: CommandReason | null }
 // A command as `teamai cloud status` shows it: what came, to which account, and what the device did.
@@ -604,6 +605,8 @@ interface RelayView {
   live: boolean;
   // Typed events after the cursor; null when the relay cannot give them (not running, or older than /events).
   signals: { next: number; events: Signal[] } | null;
+  // Requests and tokens per account and model (model-usage.ts); empty when the relay is not running or older than /model-usage.
+  modelUsage: WireUsageRow[];
 }
 
 const controlBase = (config: TeamAIConfig): string => `http://${config.proxy.host}:${config.proxy.controlPort ?? config.proxy.claudePort + 100}`;
@@ -637,8 +640,11 @@ async function readRelay(config: TeamAIConfig, cursor: number, signal?: AbortSig
   const health = await relayCall(config, '/health', { timeoutMs: 2_000, signal });
   const running = answered(health) && (health.status === 200 || health.status === 503) && health.json?.status !== undefined;
   const healthy = running && answered(health) && health.status === 200;
-  let report: UsageReport | null = null; let signals: RelayView['signals'] = null;
+  let report: UsageReport | null = null; let signals: RelayView['signals'] = null; let modelUsage: WireUsageRow[] = [];
   if (running) {
+    // A row out of range is left out here as well; the relay drops it on its side.
+    const usageRows = await relayCall(config, '/model-usage', { signal });
+    if (answered(usageRows) && usageRows.status === 200 && Array.isArray(usageRows.json?.rows)) modelUsage = (usageRows.json!.rows as unknown[]).filter(validWireRow).slice(0, MAX_ROWS_PER_REPORT);
     // Unmasked: the cloud dashboard is for administrators only and names each company account by its address.
     // A personal account is masked here, in buildReport, before anything of it enters the report.
     const usage = await relayCall(config, '/usage?redact=none', { signal });
@@ -649,7 +655,7 @@ async function readRelay(config: TeamAIConfig, cursor: number, signal?: AbortSig
   // An older relay (404) or none at all: the same report from the files, as `teamai usage` does.
   const live = report !== null;
   report ??= buildUsageReport(config, await loadState(), { source: 'state', level: 'none' });
-  return { running, healthy, report, live, signals };
+  return { running, healthy, report, live, signals, modelUsage };
 }
 
 // ---------------------------------------------------------------------------
@@ -725,9 +731,9 @@ function reportTickets(raw: unknown): Fields | null | undefined {
   return { general, fable, nextExpiry: isoOrNull(field(raw, 'nextExpiry')), readAt: isoOrNull(field(raw, 'readAt')), stale };
 }
 
-interface BuiltReport { text: string; seq: number; carried: CloudEvent[]; accounts: number }
+interface BuiltReport { text: string; seq: number; carried: CloudEvent[]; accounts: number; usage: WireUsageRow[] }
 
-function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, version: string, now: number, maxEvents = MAX_EVENTS_PER_REPORT): BuiltReport {
+function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, version: string, now: number, maxEvents = MAX_EVENTS_PER_REPORT, maxUsage = MAX_ROWS_PER_REPORT): BuiltReport {
   // A number saved while the clock ran ahead would keep every report "too far
   // ahead" (400) until real time caught up; one more than a minute ahead of now
   // is taken as now. The server ignores a number it has seen (rule 2), so this
@@ -800,13 +806,39 @@ function buildReport(store: CloudStore, view: RelayView, config: TeamAIConfig, v
     accounts += entries.length;
   }
   const carried = store.events.slice(0, maxEvents);
-  const body = { schema: 2, seq, sentAt: iso(now), relay: { version, healthy: view.healthy }, usage: { source: view.live ? 'live' : 'state', providers }, tokens, events: carried, commandResults: store.results.slice(0, MAX_RESULTS_PER_REPORT) };
+  // Requests and tokens per account and model (plan 13 "모델별 사용 묶음"): counts only, oldest first.
+  // Left out when there are none, so a server older than the field never sees it. A model name the
+  // key check would refuse stays on the relay rather than costing the whole report.
+  const usageRows = view.modelUsage.filter((row) => !keyShapedStrings({ model: row.model }).length).slice(0, maxUsage);
+  const body = { schema: 2, seq, sentAt: iso(now), relay: { version, healthy: view.healthy }, usage: { source: view.live ? 'live' : 'state', providers }, tokens, events: carried, commandResults: store.results.slice(0, MAX_RESULTS_PER_REPORT), ...(usageRows.length ? { modelUsage: usageRows } : {}) };
   // Every free string was checked above; this is the server's own check, run
   // on the whole body, so a slip here shows as a refusal to send rather than a 422.
   if (keyShapedStrings({ usage: body.usage, tokens, relay: body.relay }).length) throw new Error('a status field looked like a key; the report was not sent');
   const text = JSON.stringify(body);
-  if (Buffer.byteLength(text) > MAX_BODY_BYTES && maxEvents > 1) return buildReport(store, view, config, version, now, Math.floor(maxEvents / 2));
-  return { text, seq, carried, accounts };
+  // Too big: the usage rows wait first (they keep until confirmed), then the events.
+  if (Buffer.byteLength(text) > MAX_BODY_BYTES && usageRows.length > 1) return buildReport(store, view, config, version, now, maxEvents, Math.floor(usageRows.length / 2));
+  if (Buffer.byteLength(text) > MAX_BODY_BYTES && maxEvents > 1) return buildReport(store, view, config, version, now, Math.floor(maxEvents / 2), maxUsage);
+  return { text, seq, carried, accounts, usage: usageRows };
+}
+
+// The keys a signed answer confirmed (`modelUsageAck`), handed back to the relay,
+// which deletes those rows. Only keys of closed rows this report carried go: the
+// server names closed rows only, and an open hour still counts (plan 13 rule 4).
+// A relay that does not take them keeps the rows, and the server confirms them again.
+async function settleModelUsage(config: TeamAIConfig, sent: WireUsageRow[], ack: unknown, signal?: AbortSignal): Promise<number> {
+  if (!Array.isArray(ack) || !sent.length) return 0;
+  const closed = new Map(sent.filter((row) => row.closed).map((row) => [`${row.provider}\n${row.accountId}\n${row.model}\n${row.hour}`, row]));
+  const keys: UsageKey[] = [];
+  for (const entry of ack) {
+    const key = entry && typeof entry === 'object' ? entry as Record<string, unknown> : null;
+    const row = key ? closed.get(`${String(key.provider)}\n${String(key.accountId)}\n${String(key.model)}\n${String(key.hour)}`) : undefined;
+    if (row) keys.push({ provider: row.provider, accountId: row.accountId, model: row.model, hour: row.hour });
+  }
+  if (!keys.length) return 0;
+  try {
+    const answer = await relayPost(config, '/model-usage/ack', { rows: keys }, signal);
+    return answered(answer) && answer.status === 200 && Number.isInteger(answer.json?.deleted) ? answer.json!.deleted as number : 0;
+  } catch { return 0; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,6 +1142,7 @@ export async function reportCloud(options: { signal?: AbortSignal } = {}): Promi
     const acked = new Set(Array.isArray(answer.commandResultsAcked) ? answer.commandResultsAcked.filter((id): id is string => typeof id === 'string') : []);
     store.results = store.results.filter((r) => !acked.has(r.id));
     settleEvents(store, built.carried, ackedTo, renumber, now);
+    await settleModelUsage(config, built.usage, answer.modelUsageAck, options.signal);
     if (answer.seqAccepted === false) { store.staleSeqs = (store.staleSeqs ?? 0) + 1; return finish('stale-seq', 200); }
     const commands = await runCommands(store, Array.isArray(answer.commands) ? answer.commands : [], now, options.signal);
     summary.executed = commands.executed;
