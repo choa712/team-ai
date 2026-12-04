@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { login } from './auth.js';
 import { captureDashboard } from './capture.js';
 import { copyImageToClipboard, revealInFolder } from './desktop.js';
-import { buildFrame, color, DISPLAY_ITEMS, displayOrder, ESC, remeasured, SPINNER, toggleShown, visibleProviders, type FrameMode, type RemeasureView } from './frame.js';
+import { buildFrame, color, DISPLAY_ITEMS, displayOrder, ESC, remeasured, savedSort, SPINNER, toggleShown, visibleProviders, type FrameMode, type RemeasureView } from './frame.js';
 import type { RedactLevel } from './redact.js';
 import { hasServableAccount, ownsServerPid, recordedServerPid, releaseServerFile, runningPid } from './runtime.js';
 import { loadConfig, loadCredentials, loadState, paths, removeAccount, saveConfig, upsertAccount, withConfigLock } from './storage.js';
@@ -29,8 +29,10 @@ export async function runTui(): Promise<void> {
   // Least-spent first by default: the dashboard is mostly read to answer "which
   // account has room left", and that ordering answers it at a glance. 'c' puts
   // it back in configured order for anyone reading it as a roster.
-  let sortByHeadroom = true;
-  let sortByName = false;
+  // The choice is kept in config.json, so the roster opens the way it was left.
+  const opened = savedSort(await loadConfig().catch(() => ({})));
+  let sortByHeadroom = opened !== 'config';
+  let sortByName = opened === 'name';
   // Cursor row in the `v` show/hide menu.
   let viewCursor = 0;
   // Set while `R` runs and for a few seconds after; the frame draws per-row progress from it.
@@ -163,7 +165,9 @@ export async function runTui(): Promise<void> {
       else if (key === 's') await mutate((account, accounts) => { for (const other of accounts.filter((x) => x.provider === account.provider && x.priority === 0)) other.priority = null; account.priority = 0; });
       else if (key === '1' || key === 'C') await launch('claude'); else if (key === '2' || key === 'X') await launch('codex'); else if (key === '3' || key === 'G') await launch('grok');
       else if (key === 'o') mode = 'order'; else if (key === 'v') mode = 'view'; else if (key === 'd') mode = 'delete'; else if (key === 'a') { mode = 'add'; addPrivate = false; } else if (key === 'R') { await remeasure(); } else if (key === 'p') { await capture('partial'); } else if (key === 'P') { await capture('full'); }
-      else if (key === 'c') { if (sortByName) { sortByName = false; sortByHeadroom = true; } else if (sortByHeadroom) sortByHeadroom = false; else sortByName = true; message = sortByName ? 'Sorted by name, private last' : sortByHeadroom ? 'Sorted by remaining quota' : 'Sorted by configured order'; }
+      else if (key === 'c') { if (sortByName) { sortByName = false; sortByHeadroom = true; } else if (sortByHeadroom) sortByHeadroom = false; else sortByName = true; const sort = sortByName ? 'name' : sortByHeadroom ? 'quota' : 'config'; // The screen changes either way; a config.json that cannot be written only costs the memory of it.
+        const kept = await withConfigLock(async () => { const config = await loadConfig(); config.display = { ...config.display, sort }; await saveConfig(config); }).then(() => true, () => false);
+        message = `${sortByName ? 'Sorted by name, private last' : sortByHeadroom ? 'Sorted by remaining quota' : 'Sorted by configured order'}${kept ? '' : ' (not saved)'}`; }
     }
     await render();
   }));

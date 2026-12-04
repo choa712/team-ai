@@ -100,14 +100,18 @@ test('capture survives an unreadable login file', async () => {
 test('a name-sorted capture keeps the order of the real labels under redaction', async () => {
   const root = await mkdtemp(join(tmpdir(), 'teamai-capture-'));
   const account = (label: string) => ({ id: label, provider: 'claude', label, enabled: true, priority: null, credentialId: `cred-${label}`, createdAt: '2026-01-01T00:00:00Z' });
-  await writeFile(join(root, 'config.json'), JSON.stringify({ version: 1, proxy: { host: '127.0.0.1', claudePort: 3456, codexPort: 3457, clientToken: 'tai-token' }, switchThreshold: 0.98, maxConcurrentPerAccount: 3, accounts: [account('zed@example.com'), account('amy@example.com')] }));
+  await writeFile(join(root, 'config.json'), JSON.stringify({ version: 1, proxy: { host: '127.0.0.1', claudePort: 3456, codexPort: 3457, clientToken: 'tai-token' }, switchThreshold: 0.98, maxConcurrentPerAccount: 3, accounts: [account('zed@example.com'), account('amy@example.com')], display: { sort: 'name' } }));
   await writeFile(join(root, 'state.json'), JSON.stringify({ version: 1, accounts: {} }));
   process.env.TEAMAI_HOME = root;
   try {
     const text = await readFile((await captureDashboard({ level: 'full', width: 120, sortByName: true })).text, 'utf8');
     assert.ok(text.indexOf('account #2') > 0 && text.indexOf('account #2') < text.indexOf('account #1'), text);
     assert.match(text, /c name-sort/);
-    const config = await readFile((await captureDashboard({ level: 'full', width: 120, sortByHeadroom: false })).text, 'utf8');
+    // `teamai capture` has no live view to follow: it draws the order the roster was left in.
+    const left = await readFile((await captureDashboard({ level: 'full', width: 120 })).text, 'utf8');
+    assert.ok(left.indexOf('account #2') > 0 && left.indexOf('account #2') < left.indexOf('account #1'), left);
+    assert.match(left, /c name-sort/);
+    const config = await readFile((await captureDashboard({ level: 'full', width: 120, sortByHeadroom: false, sortByName: false })).text, 'utf8');
     assert.ok(config.indexOf('account #1') < config.indexOf('account #2'));
   } finally { delete process.env.TEAMAI_HOME; }
 });

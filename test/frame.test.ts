@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
-import { buildFrame, claudeTier, grokPlan, refreshErrorKind, DISPLAY_ITEMS, displayOrder, resetTicketsNote, toggleShown, visibleProviders } from '../src/frame.js';
+import { buildFrame, claudeTier, grokPlan, refreshErrorKind, DISPLAY_ITEMS, displayOrder, resetTicketsNote, savedSort, toggleShown, visibleProviders } from '../src/frame.js';
 import { defaultConfig } from '../src/storage.js';
 import type { PersistedState, StoredAccount, SubscriptionProfile, TeamAIConfig } from '../src/types.js';
 
@@ -342,4 +342,15 @@ test('accounts without a credential: the header says not logged in and the body 
   assert.ok(out.some((line) => line.includes('No account is logged in. Press a and log in to one again.')));
   assert.ok(draw(true)[0]!.includes('● running'));
   assert.ok(draw(undefined)[0]!.includes('● running'));
+});
+
+test('the saved roster order reads as quota unless it names one of the other two, and survives a show/hide toggle', () => {
+  assert.equal(savedSort({}), 'quota');
+  assert.equal(savedSort({ display: { hidden: [] } }), 'quota');
+  assert.equal(savedSort({ display: { sort: 'config' } }), 'config');
+  assert.equal(savedSort({ display: { sort: 'name' } }), 'name');
+  assert.equal(savedSort({ display: { sort: 'alphabet' as never } }), 'quota');
+  const config = { ...defaultConfig(), display: { sort: 'name' as const } };
+  toggleShown(config, DISPLAY_ITEMS[0]!.key);
+  assert.equal(savedSort(config), 'name');
 });
