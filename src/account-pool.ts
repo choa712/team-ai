@@ -1,4 +1,5 @@
 import { codexAccountId, isOrganizationId } from './auth.js';
+import type { ModelUsageBook } from './model-usage.js';
 import { rejectedWindow, type SignalLog } from './signals.js';
 import { subscriptionHealthy, type AccountTokenTimes, type LiveAccountStatus, type OAuthCredential, type PersistedState, type ProbeTemplate, type Provider, type QuotaSnapshot, type RefreshErrorKind, type RefreshSweep, type RuntimeAccount, type Shortfall, type StoredAccount } from './types.js';
 
@@ -40,6 +41,8 @@ export class AccountPool {
   // Typed events for TeamAI Cloud (signals.ts); the runtime sets it. Absent in
   // tests and tools that build a pool without a relay around it.
   signals?: SignalLog;
+  // Requests and tokens per account and model for TeamAI Cloud (model-usage.ts); the runtime sets it.
+  modelUsage?: ModelUsageBook;
 
   // Accounts still holding Fable budget are kept for Fable. An account measured
   // below this line reserves its remainder; at or above it, it is the preferred

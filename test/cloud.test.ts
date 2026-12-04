@@ -206,6 +206,35 @@ test('with a relay older than /usage the report comes from state.json, token tim
   } finally { await done(w); }
 });
 
+test('model usage rows ride the report; only the closed keys the signed answer confirms go back to the relay', async () => {
+  const w = await world();
+  try {
+    const alice = cloudAccountId('claude', ALICE.id); const carol = cloudAccountId('codex', CAROL.id);
+    const row = (accountId: string, provider: string, model: string, hour: string, closed: boolean) => ({ provider, accountId, model, hour, closed, requests: 3, unmeasuredRequests: 1, inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: provider === 'codex' ? null : 0 });
+    const closed = row(alice, 'claude', 'claude-sonnet-4-5', '2026-12-04T09:00:00.000Z', true);
+    const open = row(carol, 'codex', 'gpt-5-codex', '2026-12-04T10:00:00.000Z', false);
+    // One row out of range never leaves: requests 0.
+    w.relay.modelUsage = [closed, open, { ...closed, model: 'claude-opus-4-1', requests: 0 }];
+    await reportCloud();
+    const sent = w.cloud.reports[0]!.body.modelUsage as Array<Record<string, unknown>>;
+    assert.deepEqual(sent, [closed, open]);
+    for (const secret of w.secrets) assert.equal(w.cloud.reports[0]!.text.includes(secret), false);
+    assert.deepEqual(w.relay.acks, [{ rows: [{ provider: 'claude', accountId: alice, model: 'claude-sonnet-4-5', hour: '2026-12-04T09:00:00.000Z' }] }], 'the open row is not handed back');
+    // An answer naming a key this report did not carry, or an open row, hands nothing back.
+    w.cloud.answers.push(() => ({ status: 200, body: { seqAccepted: true, eventsAckedTo: 0, eventsRenumber: [], commandResultsAcked: [], commands: [], modelUsageAck: [{ provider: 'codex', accountId: carol, model: 'gpt-5-codex', hour: open.hour }, { provider: 'claude', accountId: alice, model: 'nope', hour: closed.hour }] } }));
+    await reportCloud();
+    assert.equal(w.relay.acks.length, 1);
+    // An unsigned answer is not believed: nothing goes back.
+    w.cloud.answers.push((report) => ({ status: 200, signature: 'none', body: { seqAccepted: true, eventsAckedTo: 0, eventsRenumber: [], commandResultsAcked: [], commands: [], modelUsageAck: (report.body.modelUsage as Array<Record<string, unknown>>).map(({ provider, accountId, model, hour }) => ({ provider, accountId, model, hour })) } }));
+    assert.equal((await reportCloud()).outcome, 'unverified');
+    assert.equal(w.relay.acks.length, 1);
+    // A relay older than /model-usage: the report carries no field at all.
+    w.relay.modelUsage = null;
+    await reportCloud();
+    assert.equal('modelUsage' in w.cloud.reports.at(-1)!.body, false);
+  } finally { await done(w); }
+});
+
 test('with no relay running the report still goes, marked unhealthy', async () => {
   const w = await world({ relay: false });
   try {

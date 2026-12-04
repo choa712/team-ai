@@ -10,6 +10,7 @@ import { appendLog, defaultConfig, dropManagedAccount, duplicateOfKept, finishUp
 import { PROVIDER_IDS, type OAuthCredential, type PersistedState, type ProviderId, type RefreshSweep, type TeamAIConfig } from './types.js';
 import { buildUsageReport, requestUrl, serveUsage } from './usage.js';
 import { serveSignals, SignalLog } from './signals.js';
+import { loadModelUsage, ModelUsageBook, saveModelUsage, serveModelUsage } from './model-usage.js';
 import { packageVersion, SERVER_VERSION } from './version.js';
 import { moveOrganizationKeyed, sameAsManagedNow } from './rekey.js';
 
@@ -76,6 +77,16 @@ export async function runServer(): Promise<void> {
   // schedules a save (persist is declared below and only called once requests flow).
   const signals = new SignalLog(state.signals, () => persist());
   for (const pool of pools) pool.signals = signals;
+  // Requests and tokens per account and model for TeamAI Cloud, in a file of their own (model-usage.ts):
+  // saved a few seconds after a change, and once more on the way out.
+  let usageTimer: NodeJS.Timeout | null = null; let usageSaving: Promise<unknown> = Promise.resolve();
+  const saveUsageNow = (): Promise<boolean> => {
+    const run = usageSaving.then(() => saveModelUsage(usageBook).catch((error: Error) => { console.log(`[TeamAI] model usage unwritable: ${error.message}`); return false; }));
+    usageSaving = run; return run;
+  };
+  const saveUsageSoon = (): void => { if (usageTimer) return; usageTimer = setTimeout(() => { usageTimer = null; void saveUsageNow(); }, 5_000); usageTimer.unref(); };
+  const usageBook = new ModelUsageBook(await loadModelUsage(), () => saveUsageSoon());
+  for (const pool of pools) pool.modelUsage = usageBook;
   // Every save first adopts any credential the TUI wrote since (a re-login),
   // then writes memory back — so a fresh token is picked up within a save
   // interval instead of being overwritten by the stale one it replaced.
@@ -262,6 +273,12 @@ export async function runServer(): Promise<void> {
     }
     // Typed account events for the TeamAI Cloud collector, after its cursor (signals.ts).
     if (req.method === 'GET' && url.pathname === '/events') { serveSignals(url, res, signals); return; }
+    // Requests and tokens per account and model for the collector's report, and the keys it confirmed (model-usage.ts).
+    if (url.pathname === '/model-usage' || url.pathname === '/model-usage/ack') {
+      const answer = await serveModelUsage(req, url, usageBook, saveUsageNow).catch(() => ({ status: 500, body: { error: 'failed' } }));
+      res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(answer.body));
+      return;
+    }
     // Re-read the fleet from config.json without measuring anything: the cloud
     // collector flips `enabled` the way `teamai disable` does and asks the pools
     // to take it now, then checks the answer to see that they did. /probe would
@@ -339,7 +356,8 @@ export async function runServer(): Promise<void> {
     // rather than the deferred retry a running server would make.
     await drained; await bounded(saving, SHUTDOWN_SAVE_MS);
     const finalSave = async (): Promise<void> => { for (let attempt = 0; attempt < 3 && !await persistNow(); attempt++); };
-    await bounded(finalSave(), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(code);
+    if (usageTimer) { clearTimeout(usageTimer); usageTimer = null; }
+    await bounded(Promise.all([finalSave(), saveUsageNow()]), SHUTDOWN_SAVE_MS); await releaseServerFile(serverPath); process.exit(code);
   };
   // Run once, whoever asks first: a signal, or /stop-if-idle followed by the supervisor's own SIGTERM.
   let stopped: Promise<void> | null = null;

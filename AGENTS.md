@@ -222,7 +222,13 @@ needs no new task, since it moves the checkout in place.
 on the TeamAI Cloud dashboard; an agent cannot make one. `teamai cloud unlink`
 deletes the device key and cannot be undone (re-enrolling needs a new code):
 run it only when the user asks. `teamai supervise` also reports when the device
-is linked. The collector reads `credentials.json` for one thing only: the
+is linked. The report carries `modelUsage` (plan 0.9.42): requests and tokens
+per account and model, an hour at a time, that the relay counts and keeps in
+`model-usage.json` until a signed answer's `modelUsageAck` confirms a finished
+hour. A row holds counts only: never a prompt, answer, tool name, path or
+address; keep it that way. Only finished hours are deleted on an ack, an hour
+sent as finished is never counted into again, and a row past 72 hours goes.
+The collector reads `credentials.json` for one thing only: the
 refresh token and current access token of a company account the server's
 signed access answer offers (`offer`) and this PC is signed in to itself,
 which it hands over with `"auto": true` (choa 2026-12-03). The access token
@@ -376,6 +382,7 @@ before speculating; a port conflict is the common cause.
 | `src/version.ts` | The build's version: package version + commit from `dist/build-info.json`, read once per process |
 | `scripts/stamp-build.mjs` | Run by `npm run build`: writes `dist/build-info.json` (commit, dirty), cleared first so a failed build has none |
 | `src/signals.ts` | Typed account events the relay records for TeamAI Cloud (`GET /events`) |
+| `src/model-usage.ts` | Requests and tokens per account and model, an hour at a time, for TeamAI Cloud (`GET /model-usage`, `POST /model-usage/ack`, `model-usage.json`) |
 | `test/` | `node --test` suites |
 
 ## Before you commit

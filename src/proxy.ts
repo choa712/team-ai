@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { AccountPool } from './account-pool.js';
+import { startMeter, usageAccountId } from './model-usage.js';
 import type { Provider, RuntimeAccount } from './types.js';
 
 // Upper bound on waiting for upstream response headers only. Never applies to the body.
@@ -292,15 +293,22 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, body: Buffer,
     for (const item of forbidden) { pool.cooldown(item.account, item.ms, 'forbidden'); pool.signalForbidden(item.account); onChange(`${pool.provider.label} ${item.account.label} benched: 403 while ${account.label} served the same request`); }
     pool.commitProbe(path, incomingHeaders(req), body, response.headers);
     copyHeaders(response, res); res.writeHead(response.status);
+    // Counted for TeamAI Cloud once the answer has gone out whole (model-usage.ts):
+    // a 2xx model run, in the hour it ended. The meter only reads what passes.
+    const metered = pool.modelUsage && response.status >= 200 && response.status < 300 ? startMeter(pool.provider.id, path, body, response.headers.get('content-type')) : null;
     // A stream that breaks after the 200 was written used to be logged as a
     // plain 200, indistinguishable from success; the client saw a destroyed
     // socket ("error decoding response body") and the relay showed nothing.
-    let cut: string | null = null;
+    let cut: string | null = null; let whole = false;
     try {
-      if (!response.body) res.end();
-      else await pipeStream(response.body, res);
+      if (!response.body) { res.end(); whole = true; }
+      else whole = await pipeStream(response.body, res, metered ? (chunk) => metered.meter.feed(chunk) : undefined);
     } catch (error) { cut = (error as Error).message; throw error; }
-    finally { pool.release(account); onChange(`${pool.provider.label} ${req.method} ${path} → ${account.label} ${response.status}${cut ? ` stream cut mid-body: ${cut}` : ''}`); }
+    finally {
+      pool.release(account);
+      if (metered && whole && !cut) pool.modelUsage?.record({ provider: pool.provider.id, accountId: usageAccountId(account), model: metered.model, completedAt: Date.now(), usage: metered.meter.finish() });
+      onChange(`${pool.provider.label} ${req.method} ${path} → ${account.label} ${response.status}${cut ? ` stream cut mid-body: ${cut}` : ''}`);
+    }
     return;
   }
 }
@@ -321,17 +329,22 @@ async function waitForRetry(ms: number, res: ServerResponse): Promise<void> {
 // hung here forever and the account's inflight slot leaked until restart. On
 // close the upstream read is cancelled too, so the model stops generating into
 // the void instead of spending the account's quota on a response nobody reads.
-async function pipeStream(body: ReadableStream<Uint8Array>, res: ServerResponse): Promise<void> {
+// True when the whole upstream body was read and handed on; `observe` sees each
+// chunk as it passes and can neither hold it back nor fail it.
+async function pipeStream(body: ReadableStream<Uint8Array>, res: ServerResponse, observe?: (chunk: Uint8Array) => void): Promise<boolean> {
   const reader = body.getReader();
   const closed = new Promise<void>((resolve) => { if (res.destroyed) resolve(); else res.once('close', () => resolve()); });
   const onClose = () => { void reader.cancel().catch(() => {}); };
   res.once('close', onClose);
+  let done = false;
   try {
     while (!res.destroyed) {
-      const part = await reader.read(); if (part.done) break;
+      const part = await reader.read(); if (part.done) { done = true; break; }
+      if (observe) { try { observe(part.value); } catch { /* counting never stops the stream */ } }
       if (!res.write(Buffer.from(part.value)) && !res.destroyed) await Promise.race([new Promise<void>((resolve) => res.once('drain', resolve)), closed]);
     }
     if (!res.destroyed) res.end();
+    return done && !res.destroyed;
   } finally { res.removeListener('close', onClose); await reader.cancel().catch(() => {}); }
 }
 

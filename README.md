@@ -590,8 +590,19 @@ takes block and unblock commands down, and hands each PC the access tokens of
 the company accounts the server renews for it (see "Company accounts" below).
 **The report never carries a token, refresh token or API key**: the collector
 reads the relay only through its control port (`GET /usage`, `GET /events`,
-`POST /sync`, and `POST /managed` to hand a company access token over), and
-the report format has no field a token could go in. A refresh token leaves a
+`GET /model-usage`, `POST /sync`, and `POST /managed` to hand a company access
+token over), and the report format has no field a token could go in.
+
+The report also carries requests and tokens per account and model, summed an
+hour at a time (`modelUsage`): the relay counts each Claude `/v1/messages` and
+Codex `responses` request that came back 2xx and went out whole, in the hour it
+ended, with the input, output and cache token counts the provider's answer
+gave (a Codex input count without its cached part). No prompt, answer, tool
+name, path or address is kept. The rows wait in `model-usage.json` beside the
+config until a signed answer confirms a finished hour (`POST /model-usage/ack`);
+an hour already sent as finished is never counted into again, even after the
+clock moves back, and a row older than 72 hours is dropped. The server keeps
+company accounts' rows only, by its own idea of who owns the account. A refresh token leaves a
 PC only when it is handed over to the server: a company account the server
 offers (see "Handing an account over" below), or one an administrator hands
 over with `teamai cloud upload`. Nothing else is read from `credentials.json`.
@@ -937,7 +948,7 @@ Configuration and credentials live in `$TEAMAI_HOME`, falling back to
 | `proxy.claudePort` | `3456` | Claude relay port. |
 | `proxy.codexPort` | `3457` | Codex relay port. |
 | `proxy.grokPort` | `3458` | Grok relay port. Optional; an older config without it uses the default. |
-| `proxy.controlPort` | `3556` | Control channel the TUI, `teamai usage` and the TeamAI Cloud collector talk to (`/probe`, `GET /usage`, `GET /events`, `POST /sync`). |
+| `proxy.controlPort` | `3556` | Control channel the TUI, `teamai usage` and the TeamAI Cloud collector talk to (`/probe`, `GET /usage`, `GET /events`, `GET /model-usage`, `POST /sync`). |
 | `proxy.clientToken` | generated | Local token every relayed client must send. |
 | `switchThreshold` | `0.98` | Usage ratio above which an account stops being selected. |
 | `warmupIntervalMs` | `300000` | Background re-measure interval. `0` disables it. |

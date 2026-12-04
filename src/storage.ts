@@ -25,6 +25,8 @@ export const paths = () => ({
   cloud: join(dataDir(), 'teamai-cloud.json'),
   // One <pid>.json per `teamai cloud run` while it reports (supervise has supervisor.json).
   cloudRuns: join(dataDir(), 'cloud-run'),
+  // Requests and tokens per account and model, an hour at a time, until TeamAI Cloud confirms them (model-usage.ts).
+  modelUsage: join(dataDir(), 'model-usage.json'),
 });
 
 export function defaultConfig(): TeamAIConfig {
