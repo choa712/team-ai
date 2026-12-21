@@ -907,7 +907,8 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   run`) is a problem, with the command that reports; on Windows, so is a
   linked PC without the sign-in task or with it switched off in Task Scheduler
   (`teamai autostart on`), which doctor only asks about (`schtasks /Query`); on
-  macOS, so is a linked Mac without `~/Library/LaunchAgents/com.teamai.proxy.plist`. A waiting PC asks the server at once and gets one of
+  macOS, so is a linked Mac without a loadable `~/Library/LaunchAgents/com.teamai.proxy.plist`
+  (none, unreadable, or cut short), or with it switched off by `launchctl disable`. A waiting PC asks the server at once and gets one of
   the plan's results: waiting, rejected, full, source limit, busy, refused,
   unlinked. For a refusal (401) it first compares the server's `Date` header with
   this computer's clock. A linked PC announces its identification values, and

@@ -397,9 +397,12 @@ async function agentDisabled(options: AutostartOptions, run: Runner): Promise<bo
   } catch { return null; }
 }
 const ENABLE = (uid: number | string): string => `launchctl enable gui/${uid}/${LABEL}`;
-// For doctor: 'on' (a plist that loads, not switched off), 'off' (switched off), 'absent' (no loadable plist), null (cannot tell).
+// For doctor: 'on' (a plist that loads, not switched off), 'off' (switched off), 'absent' (no loadable plist: none,
+// one that cannot be read, or one cut short or not naming the label, which launchd would not start), null (cannot tell).
+// `--fix` then runs on, which replaces a broken plist (keeping it aside first) and names one it cannot read.
 async function agentState(options: AutostartOptions, run: Runner): Promise<TaskState | null> {
-  if (!existsSync(agentPath(options))) return 'absent';
+  const text = await readFile(agentPath(options), 'utf8').catch(() => null);
+  if (text === null || !text.includes(`<string>${LABEL}</string>`) || !/<\/plist>\s*$/.test(text)) return 'absent';
   const disabled = await agentDisabled(options, run);
   return disabled === null ? null : disabled ? 'off' : 'on';
 }
@@ -499,8 +502,11 @@ async function macOn(options: AutostartOptions & { start?: boolean }, run: Runne
   const there = agent.file || linked;
   if (agent.loaded && there) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 이미 불러와져 있습니다. 바꿀 것이 없습니다 (지금 도는 것을 끊지 않으려고 그대로 둡니다).`] };
   if (agent.loaded === null && there) return { ok: false, lines: [`launchd 에 로그인 항목 ${LABEL} 를 불러왔는지 묻지 못해, 있던 plist(${agent.plist})를 바꾸지 않았습니다. 잠시 뒤 teamai autostart on 을 다시 실행합니다.`] };
-  // Switched off with launchctl disable: a plist written now would load nothing at sign-in. That is the person's choice; it is named, not undone.
-  if (await agentDisabled({ ...options, uid }, run) === true) return { ok: false, lines: [`launchd 에서 꺼 둔(launchctl disable) 로그인 항목 ${LABEL} 라 등록하지 않았습니다. 다시 쓰려면 ${ENABLE(uid)} 를 실행한 뒤 teamai autostart on 을 다시 실행합니다.`] };
+  // Switched off with launchctl disable: a plist written now would load nothing at sign-in. That is the person's choice; it
+  // is named, not undone. When that cannot be asked, a plist that is there is left as it is, as when print cannot be asked.
+  const disabled = await agentDisabled({ ...options, uid }, run);
+  if (disabled === null && there) return { ok: false, lines: [`launchd 에 로그인 항목 ${LABEL} 를 꺼 두었는지 묻지 못해, 있던 plist(${agent.plist})를 바꾸지 않았습니다. 잠시 뒤 teamai autostart on 을 다시 실행합니다.`] };
+  if (disabled === true) return { ok: false, lines: [`launchd 에서 꺼 둔(launchctl disable) 로그인 항목 ${LABEL} 라 등록하지 않았습니다. 다시 쓰려면 ${ENABLE(uid)} 를 실행한 뒤 teamai autostart on 을 다시 실행합니다.`] };
   const target = await macTarget(options, options.env ?? process.env);
   const text = agentPlist(target);
   let before: string | null = null;

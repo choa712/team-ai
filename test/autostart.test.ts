@@ -362,7 +362,8 @@ const MAC_NODE = '/opt/homebrew/Cellar/node/24.1.0/bin/node';
 // `unanswered`: print fails to run, as a launchctl that cannot be asked (loaded or not is then unknown).
 // `state.disabled`: switched off with launchctl disable, as print-disabled lists it.
 // `printCode`: print runs but answers with this error code (112: a domain it cannot reach), also unknown.
-function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean; printCode?: number } = {}) {
+// `disabledCode`: print-disabled answers with this error code, so whether the item is switched off is unknown.
+function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean; printCode?: number; disabledCode?: number } = {}) {
   const calls: string[][] = []; const state = { loaded: false, disabled: false };
   const run: Runner = async (file, args) => {
     calls.push([file, ...args]);
@@ -375,6 +376,7 @@ function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean; printCode?
     }
     if (args[0] === 'print-disabled') {
       assert.deepEqual(args, ['print-disabled', 'gui/501']);
+      if (fail.disabledCode !== undefined) return { code: fail.disabledCode, out: '', err: 'Could not print disabled services.\n' };
       return { code: 0, out: `\tdisabled services = {\n\t\t"com.docker.helper" => enabled\n\t\t"com.teamai.proxy" => ${state.disabled ? 'disabled' : 'enabled'}\n\t}\n`, err: '' };
     }
     if (args[0] === 'bootstrap') { if (fail.bootstrap) return fail.bootstrap; state.loaded = true; return { code: 0, out: '', err: '' }; }
@@ -541,6 +543,39 @@ test('macOS: an item switched off with launchctl disable is reported, never swit
   l.state.disabled = false; await writeFile(plist, expectedPlist(logs));
   assert.equal(await autostartTaskState(mac(home, l)), 'on');
   assert.equal(await autostartPresent(mac(home, l)), true);
+});
+
+test('macOS: whether the item is switched off cannot be asked: a plist that is there is left; doctor counts a broken or unreadable plist as missing', async () => {
+  const there = await macHome(); const t = launchd({ disabledCode: 5 });
+  await mkdir(dirname(there.plist), { recursive: true }); await writeFile(there.plist, '<plist>maybe switched off</plist>');
+  const kept = await autostartOn(mac(there.home, t));
+  assert.equal(kept.ok, false);
+  assert.match(kept.lines[0]!, /꺼 두었는지 묻지 못해, 있던 plist\(.+\)를 바꾸지 않았습니다/);
+  assert.equal(await readFile(there.plist, 'utf8'), '<plist>maybe switched off</plist>');
+  assert.equal(t.calls.some((c) => c[1] === 'bootstrap'), false);
+  // With no plist there is nothing to keep: it is written and loaded.
+  const none = await macHome(); const n = launchd({ disabledCode: 5 }); let looks = 0;
+  assert.equal((await autostartOn(mac(none.home, n, { supervisorPid: async () => (++looks >= 2 ? 777 : null) }))).ok, true);
+  assert.equal(await readFile(none.plist, 'utf8'), expectedPlist(none.logs));
+  // Doctor: a plist cut short, one not naming the label, or one that cannot be read starts nothing at sign-in.
+  const broken = await macHome(); const b = launchd();
+  await mkdir(dirname(broken.plist), { recursive: true });
+  for (const text of [expectedPlist(broken.logs).slice(0, 200), '<plist version="1.0"><dict></dict></plist>\n']) {
+    await writeFile(broken.plist, text);
+    assert.equal(await autostartTaskState(mac(broken.home, b)), 'absent', text.slice(0, 40));
+    assert.equal(await autostartPresent(mac(broken.home, b)), false);
+  }
+  await writeFile(broken.plist, expectedPlist(broken.logs)); await chmod(broken.plist, 0o000);
+  const unreadable = await autostartTaskState(mac(broken.home, b));
+  await chmod(broken.plist, 0o644);
+  assert.equal(unreadable, 'absent');
+  assert.equal(await autostartTaskState(mac(broken.home, b)), 'on');
+  // --fix's on replaces the broken one, keeping it aside first.
+  await writeFile(broken.plist, '<plist version="1.0"><dict>');
+  const fixed = await autostartOn({ ...mac(broken.home, b), start: false });
+  assert.equal(fixed.ok, true);
+  assert.match(fixed.lines[1] ?? '', /있던 plist 는 내용이 달라 .+ 에 옮겨 두고 새로 썼습니다/);
+  assert.equal(await readFile(broken.plist, 'utf8'), expectedPlist(broken.logs));
 });
 
 test('macOS off: a plist that is a link goes as a link, also one to a file that is gone; what it points to stays', async () => {
