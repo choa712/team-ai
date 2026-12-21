@@ -20,13 +20,20 @@
 // % (the scheduler expands it) or ". Every schtasks run is a program and an
 // argument list, never a shell line.
 //
-// macOS and Linux get nothing new: status says what exists (the LaunchAgent
-// com.teamai.proxy the README describes), on and off print the README's steps.
+// macOS (choa, 2026-12-21): a Mac that ran `teamai setup` reported only while
+// a terminal kept `teamai supervise` open. `on` now writes the LaunchAgent
+// com.teamai.proxy (the label the README, the shell's taistart/taistop and
+// restart.ts already use) running the same `supervise --keep-relay` as the
+// Windows task, by absolute paths, and loads it (launchctl bootstrap, which
+// starts it: RunAtLoad), so `teamai setup` does it on a Mac too. A login item
+// already loaded is never touched: replacing it would stop its supervise and
+// the relay under it. `off` deletes the plist and, as on Windows, leaves what
+// runs now. Linux gets nothing new.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, win32 } from 'node:path';
+import { dirname, join, posix, win32 } from 'node:path';
 import { ownsServerPid, recordedServerPid } from './runtime.js';
 import { processCommandLine } from './process-identity.js';
 import { recordedSupervisorPid, standingByPid } from './supervisor.js';
@@ -201,17 +208,22 @@ async function taskState(run: Runner, env: NodeJS.ProcessEnv, name: string): Pro
   throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 가 있는지 묻지 못했습니다 (schtasks 종료 코드 ${listed.code}${detail(listed)})`);
 }
 
-// For doctor --fix: whether this user's task is there and on, switched off (the person's choice), or missing; null off
-// Windows, or when it cannot be told.
+// For doctor --fix: whether this user's task is there and on, switched off (the person's choice), or missing; on
+// macOS whether the login item's plist is there ('on') or not ('absent'); null on other systems, or when it cannot be told.
 export async function autostartTaskState(options: AutostartOptions = {}): Promise<TaskState | null> {
-  if ((options.platform ?? process.platform) !== 'win32') return null;
+  const platform = options.platform ?? process.platform;
+  if (platform === 'darwin') return existsSync(agentPath(options)) ? 'on' : 'absent';
+  if (platform !== 'win32') return null;
   const env = options.env ?? process.env; const run = options.run ?? runProgram;
   try { return await taskState(run, env, taskName(await userSid(run, env))); } catch { return null; }
 }
 
-// For doctor: whether this user's task will start TeamAI at sign-in (false when it is missing or switched off); null off Windows, or when it cannot be told.
+// For doctor: whether this user's task, or on macOS the login item's plist, will start TeamAI at sign-in (false when
+// it is missing or switched off); null on other systems, or when it cannot be told.
 export async function autostartPresent(options: AutostartOptions = {}): Promise<boolean | null> {
-  if ((options.platform ?? process.platform) !== 'win32') return null;
+  const platform = options.platform ?? process.platform;
+  if (platform === 'darwin') return existsSync(agentPath(options));
+  if (platform !== 'win32') return null;
   const env = options.env ?? process.env; const run = options.run ?? runProgram;
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
 }
@@ -315,17 +327,22 @@ const runningLine = (pid: number | null): string => (pid ? `teamai supervise 가
 // What shows the task's copy is up: it holds the supervisor record, or, behind a
 // supervisor started otherwise, it stands by and names itself (standingByPid).
 export const KEEP_RELAY = /(?:^|\s)supervise\s+--keep-relay(?:\s|$)/;
-async function startNow(registered: string, options: AutostartOptions, run: Runner, schtasks: string, name: string): Promise<AutostartResult> {
+// How one OS starts what it registered: the call (null once setup was stopped), its name for a failure line, and
+// what the copy it starts is called ("작업의" on Windows, "로그인 항목의" on macOS).
+interface Starter { start: () => Promise<RunResult> | null; command: string; owner: string }
+const taskStarter = (options: AutostartOptions, run: Runner, schtasks: string, name: string): Starter =>
+  ({ start: () => changing(options, run, schtasks, ['/Run', '/TN', name]), command: 'schtasks /Run', owner: '작업의' });
+async function startNow(registered: string, options: AutostartOptions, starter: Starter): Promise<AutostartResult> {
   const done = (ok: boolean, line: string): AutostartResult => ({ ok, lines: [`${registered}. ${line}`] });
   const supervisor = options.supervisorPid ?? recordedSupervisorPid;
   const running = await supervisor();
   const relay = running ? null : await (options.relayPid ?? runningRelay)();
   const kept = relay ? ` 이미 도는 중계(pid ${relay})는 끊지 않고 그대로 둡니다. 그것이 멈추면 supervise 가 이어서 맡습니다.` : '';
-  const starting = changing(options, run, schtasks, ['/Run', '/TN', name]);
+  const starting = starter.start();
   if (!starting) return done(true, `${STOPPED} 지금 띄우지는 않았습니다. 다음 로그인 때 뜹니다.`);
   const started = await starting;
   // Registered but not started: `on` fails (exit 1); setup, which only prints the line, does not.
-  if (started.code !== 0) return done(false, `지금 띄우지는 못했습니다 (schtasks /Run 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`);
+  if (started.code !== 0) return done(false, `지금 띄우지는 못했습니다 (${starter.command} 종료 코드 ${started.code}${detail(started)}). 다음 로그인 때 뜹니다.`);
   // Already a `supervise --keep-relay`: the task's own copy (the scheduler ignored the start), or one that waits out others as the task's would.
   if (running && KEEP_RELAY.test((options.commandLine ?? processCommandLine)(running) ?? '')) return done(true, `teamai supervise(pid ${running})가 이미 돌고 있습니다.`);
   // Behind another supervisor the task's copy stands by and names itself, or has already taken the record if that one just ended.
@@ -341,24 +358,146 @@ async function startNow(registered: string, options: AutostartOptions, run: Runn
   const deadline = Date.now() + waitMs; const seconds = Math.round(waitMs / 1000);
   for (let waited = 0; ; waited += 500) {
     const seen = await look();
-    if (seen) return done(true, seen.waiting ? `다른 teamai supervise(pid ${running})가 돌고 있어, 작업의 supervise(pid ${seen.pid})가 기다리다가 그것이 끝나면 이어서 맡습니다.` : `지금 띄웠습니다 (teamai supervise pid ${seen.pid}).${kept}`);
+    if (seen) return done(true, seen.waiting ? `다른 teamai supervise(pid ${running})가 돌고 있어, ${starter.owner} supervise(pid ${seen.pid})가 기다리다가 그것이 끝나면 이어서 맡습니다.` : `지금 띄웠습니다 (teamai supervise pid ${seen.pid}).${kept}`);
     if (waited >= waitMs || Date.now() >= deadline || options.signal?.aborted) {
-      return done(false, running ? `다른 teamai supervise(pid ${running})가 돌고 있는데, 그것이 끝나면 이어 맡을 작업의 supervise 가 ${seconds}초 안에 보이지 않았습니다. teamai autostart status 와 teamai doctor 로 확인합니다.` : `지금 띄우라고 했지만 ${seconds}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`);
+      return done(false, running ? `다른 teamai supervise(pid ${running})가 돌고 있는데, 그것이 끝나면 이어 맡을 ${starter.owner} supervise 가 ${seconds}초 안에 보이지 않았습니다. teamai autostart status 와 teamai doctor 로 확인합니다.` : `지금 띄우라고 했지만 ${seconds}초 안에 teamai supervise 가 뜬 것을 확인하지 못했습니다. teamai doctor 로 확인합니다.`);
     }
     await pause(500);
   }
 }
 
-// launchd's view on macOS: the README's plist and whether it is loaded (null: not asked or not answered). Read only.
+// launchd's view on macOS: the plist and whether it is loaded (null: not asked or not answered). Read only.
+const agentPath = (options: AutostartOptions): string => join(options.home ?? homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
 async function launchAgent(options: AutostartOptions, run: Runner): Promise<{ plist: string; file: boolean; loaded: boolean | null }> {
-  const plist = join(options.home ?? homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
+  const plist = agentPath(options);
   const uid = options.uid ?? process.getuid?.();
   let loaded: boolean | null = null;
   if (uid !== undefined) { try { loaded = (await run('/bin/launchctl', ['print', `gui/${uid}/${LABEL}`])).code === 0; } catch { /* not answered */ } }
   return { plist, file: existsSync(plist), loaded };
 }
-const README_STEP = (plist: string): string => `README 의 "Running the relay as a login item" 대로 "${plist}" 를 만든 뒤 launchctl bootstrap gui/$(id -u) "${plist}" 를 실행합니다`;
 const OTHER_OS = '이 OS 에서는 teamai 가 로그인 항목을 만들지 않습니다. 로그인할 때 teamai supervise 를 띄우려면 데스크톱 환경의 자동 시작에 직접 넣습니다';
+
+// The LaunchAgent `on` writes on macOS: this node and this checkout's cli.js by absolute paths (a LaunchAgent gets
+// no shell PATH, and supervise and its relay start nothing by name that launchd's own PATH lacks), `supervise
+// --keep-relay` as on Windows, the data folder this window chose (--teamai-home), started at load and kept alive
+// (launchd starts it again when it ends, which is how `teamai update` moves it to a new build, restart.ts). Its
+// output goes to supervisor.log and supervisor.err.log in the data folder. The values are XML-escaped; a path
+// with a control character, which a plist cannot hold, is refused.
+export interface AgentTarget { node: string; cli: string; home?: string; logDir: string }
+export const agentArguments = (target: AgentTarget): string[] => [target.node, target.cli, 'supervise', '--keep-relay', ...(target.home ? ['--teamai-home', target.home] : [])];
+function plistPath(value: string): string {
+  if (!value || [...value].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f)) throw new Error(`경로에 제어 문자가 있어 로그인 항목에 넣지 않았습니다 (${JSON.stringify(value)}). 그런 글자가 없는 폴더에 설치한 뒤 다시 실행합니다`);
+  return `<string>${xml(value)}</string>`;
+}
+export function agentPlist(target: AgentTarget): string {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>Label</key>',
+    `  <string>${LABEL}</string>`,
+    '  <key>ProgramArguments</key>',
+    '  <array>',
+    ...agentArguments(target).map((value) => `    ${plistPath(value)}`),
+    '  </array>',
+    '  <key>RunAtLoad</key>',
+    '  <true/>',
+    '  <key>KeepAlive</key>',
+    '  <true/>',
+    '  <key>StandardOutPath</key>',
+    `  ${plistPath(posix.join(target.logDir, 'supervisor.log'))}`,
+    '  <key>StandardErrorPath</key>',
+    `  ${plistPath(posix.join(target.logDir, 'supervisor.err.log'))}`,
+    '</dict>',
+    '</plist>',
+    '',
+  ].join('\n');
+}
+
+// The node the login item runs. process.execPath is the binary itself, which under Homebrew is a versioned path
+// (/opt/homebrew/Cellar/node/<version>/bin/node) that `brew upgrade` removes, leaving a login item that no longer
+// starts. A `node` on this window's PATH that resolves to the same binary (/opt/homebrew/bin/node) stays put across
+// upgrades, so the first such one is written instead; with none, the binary itself. Only a package manager's fixed
+// bin folder counts: a PATH entry made for one shell or one run (fnm's multishell links, node_modules/.bin) also
+// resolves to the binary but goes away, and the item would then start nothing at every sign-in.
+export const stableNodeDir = (dir: string): boolean =>
+  /^\/(?:opt\/homebrew|usr\/local|opt\/local)\/bin$/.test(dir) || /^\/(?:opt\/homebrew|usr\/local)\/opt\/[^/]+\/bin$/.test(dir);
+export function stableNode(execPath: string, env: NodeJS.ProcessEnv, stable: (dir: string) => boolean = stableNodeDir): string {
+  let real: string;
+  try { real = realpathSync(execPath); } catch { return execPath; }
+  for (const dir of (env.PATH ?? '').split(':')) {
+    if (!dir.startsWith('/') || !stable(dir.replace(/\/+$/, ''))) continue;
+    const candidate = posix.join(dir, 'node');
+    try { if (realpathSync(candidate) === real) return candidate; } catch { /* not there */ }
+  }
+  return execPath;
+}
+
+async function macTarget(options: AutostartOptions, env: NodeJS.ProcessEnv): Promise<AgentTarget> {
+  const root = options.root === undefined ? await installRoot() : options.root;
+  if (!root) throw new Error('이 teamai 는 설치 폴더의 빌드(dist/src)에서 실행되지 않아 로그인 항목에 넣을 경로가 없습니다. scripts/install.sh 로 설치한 teamai 로 실행합니다');
+  // The data folder as storage.ts dataDir() finds it: named in the plist only when this window chose it.
+  const home = env.TEAMAI_HOME ? posix.resolve(env.TEAMAI_HOME) : env.XDG_CONFIG_HOME ? posix.resolve(env.XDG_CONFIG_HOME, 'teamai') : undefined;
+  const target: AgentTarget = { node: stableNode(options.execPath ?? process.execPath, env), cli: posix.join(root, 'dist', 'src', 'cli.js'), logDir: home ?? posix.join(options.home ?? homedir(), '.config', 'teamai'), ...(home ? { home } : {}) };
+  // Refused before anything is written.
+  agentPlist(target);
+  return target;
+}
+
+// `on` on macOS. A loaded login item keeps running as it is, whatever it runs: it may be supervising the relay
+// sessions go through now. Its plist is left too, unless it is gone (after `off`, say): then the plist is written
+// back for the next sign-in, which stops nothing (launchd does not reread a loaded item's file). When launchd
+// cannot be asked, a plist that is there is left as it is: it may belong to a loaded item. Otherwise the plist
+// is written (one that was there and differs is kept beside the logs first) and loaded, which starts it;
+// --no-start writes it only, for the next sign-in. Starting cuts nothing, as on Windows: supervise --keep-relay
+// stands by behind a supervise started by hand and never stops a relay it did not start.
+//
+// The plist goes in whole or not at all: written to a hidden file beside it, then renamed over it. A stop
+// (Ctrl-C in setup) is looked at right before the rename with nothing awaited in between, so nothing lands
+// after it; one during the rename itself is not undone, and the item is not loaded. A plist that is a link
+// (a dotfiles manager's) or cannot be read is not replaced. Root is refused: the file would be root's, in the
+// user's folder, and the user's own `on` could no longer replace it.
+async function macOn(options: AutostartOptions & { start?: boolean }, run: Runner): Promise<AutostartResult> {
+  const uid = options.uid ?? process.getuid?.();
+  if (uid === undefined) throw new Error('이 사용자의 uid 를 읽지 못해 로그인 항목을 불러오지 못합니다');
+  if (uid === 0) throw new Error('root(sudo)로 실행해 로그인 항목을 만들지 않았습니다. 그 사용자의 터미널에서 sudo 없이 실행합니다');
+  const agent = await launchAgent({ ...options, uid }, run);
+  const linked = await lstat(agent.plist).then((s) => s.isSymbolicLink(), () => false);
+  const there = agent.file || linked;
+  if (agent.loaded && there) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 이미 불러와져 있습니다. 바꿀 것이 없습니다 (지금 도는 것을 끊지 않으려고 그대로 둡니다).`] };
+  if (agent.loaded === null && there) return { ok: false, lines: [`launchd 에 로그인 항목 ${LABEL} 를 불러왔는지 묻지 못해, 있던 plist(${agent.plist})를 바꾸지 않았습니다. 잠시 뒤 teamai autostart on 을 다시 실행합니다.`] };
+  const target = await macTarget(options, options.env ?? process.env);
+  const text = agentPlist(target);
+  let before: string | null = null;
+  if (there) {
+    try { before = await readFile(agent.plist, 'utf8'); } catch { return { ok: false, lines: [`있던 plist(${agent.plist})를 읽지 못해 바꾸지 않았습니다. 그 파일을 확인한 뒤 teamai autostart on 을 다시 실행합니다.`] }; }
+    if (linked && before !== text) return { ok: false, lines: [`plist(${agent.plist})가 다른 파일을 가리키는 링크라 바꾸지 않았습니다. 그 파일을 직접 고치거나 링크를 지운 뒤 teamai autostart on 을 다시 실행합니다.`] };
+  }
+  if (options.signal?.aborted) throw new Error(`${STOPPED} 등록하지 않았습니다`);
+  await mkdir(target.logDir, { recursive: true, mode: 0o700 });
+  let aside = '';
+  if (before !== text) {
+    await mkdir(dirname(agent.plist), { recursive: true });
+    const temp = join(dirname(agent.plist), `.${LABEL}.plist.${process.pid}.tmp`);
+    try {
+      await writeFile(temp, text, { mode: 0o644 });
+      if (before !== null) {
+        const file = join(target.logDir, `${LABEL}.plist.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+        await writeFile(file, before, { mode: 0o600 });
+        aside = `있던 plist 는 내용이 달라 ${file} 에 옮겨 두고 새로 썼습니다.`;
+      }
+      if (options.signal?.aborted) throw new Error(`${STOPPED} 등록하지 않았습니다`);
+      await rename(temp, agent.plist);
+    } finally { await rm(temp, { force: true }); }
+  }
+  // Loaded already, with its plist gone: the file is back for the next sign-in; what runs is not touched.
+  if (agent.loaded) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 는 불러와져 있지만 plist 가 없어, 다음 로그인 때도 뜨도록 plist 를 다시 썼습니다. 지금 도는 것은 그대로 둡니다.`] };
+  const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 launchd 로그인 항목 ${LABEL} 를 등록했습니다`;
+  const result = options.start === false ? { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] }
+    : await startNow(registered, options, { start: () => (options.signal?.aborted ? null : run('/bin/launchctl', ['bootstrap', `gui/${uid}`, agent.plist])), command: 'launchctl bootstrap', owner: '로그인 항목의' });
+  return aside ? { ok: result.ok, lines: [...result.lines, aside] } : result;
+}
 
 export async function autostartStatus(options: AutostartOptions = {}): Promise<AutostartResult> {
   const platform = options.platform ?? process.platform; const run = options.run ?? runProgram;
@@ -373,18 +512,15 @@ export async function autostartStatus(options: AutostartOptions = {}): Promise<A
   if (platform === 'darwin') {
     const agent = await launchAgent(options, run);
     const loaded = agent.loaded === null ? '불러왔는지 알 수 없음' : agent.loaded ? '불러옴' : '불러오지 않음';
-    return { ok: true, lines: [`launchd 로그인 항목 ${LABEL}: plist ${agent.file ? '있음' : '없음'} (${agent.plist}), ${loaded}.`, runningLine(supervisor)] };
+    const fix = agent.file ? '' : ` 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: ${FIX}`;
+    return { ok: true, lines: [`launchd 로그인 항목 ${LABEL}: plist ${agent.file ? '있음' : '없음'} (${agent.plist}), ${loaded}.${fix}`, runningLine(supervisor)] };
   }
   return { ok: true, lines: [`${OTHER_OS}.`, runningLine(supervisor)] };
 }
 
 export async function autostartOn(options: AutostartOptions & { start?: boolean } = {}): Promise<AutostartResult> {
   const platform = options.platform ?? process.platform; const run = options.run ?? runProgram;
-  if (platform === 'darwin') {
-    const agent = await launchAgent(options, run);
-    if (agent.loaded) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 이미 불러와져 있습니다. 바꿀 것이 없습니다.`] };
-    return { ok: false, lines: [`teamai autostart 는 Windows 에서만 로그인 작업을 만듭니다. macOS 에서는 ${agent.file ? `plist 가 있으니 launchctl bootstrap gui/$(id -u) "${agent.plist}" 를 실행합니다` : README_STEP(agent.plist)}.`] };
-  }
+  if (platform === 'darwin') return macOn(options, run);
   if (platform !== 'win32') return { ok: false, lines: [`${OTHER_OS}.`] };
   const env = options.env ?? process.env; const schtasks = system32(env, 'schtasks.exe');
   const target = await windowsTarget(options, env, run); const name = taskName(target.sid);
@@ -399,13 +535,13 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
       // Started the same way as a task just registered (startNow), so a supervise started by hand still gets the task's copy behind it.
       const kept = `작업 스케줄러에 "${TASK_LABEL}" 가 이미 있습니다 (다른 권한으로 만든 작업이라 다시 쓰지 못해 그대로 씁니다)`;
       if (options.start === false) return { ok: true, lines: [`${kept}. 다음 로그인 때 뜹니다.`] };
-      return startNow(kept, options, run, schtasks, name);
+      return startNow(kept, options, taskStarter(options, run, schtasks, name));
     }
     throw new Error(`작업 스케줄러에 "${TASK_LABEL}" 를 등록하지 못했습니다 (schtasks 종료 코드 ${created.code}${detail(created)})`);
   }
   const registered = `로그인할 때 TeamAI 가 저절로 뜨도록 작업 스케줄러에 "${TASK_LABEL}" 를 등록했습니다`;
   if (options.start === false) return { ok: true, lines: [`${registered}. 다음 로그인 때 뜹니다.`] };
-  return startNow(registered, options, run, schtasks, name);
+  return startNow(registered, options, taskStarter(options, run, schtasks, name));
 }
 
 // Starts this user's existing task now, without registering it again (restart.ts after an update): the task as it
@@ -413,7 +549,7 @@ export async function autostartOn(options: AutostartOptions & { start?: boolean 
 export async function autostartRun(options: AutostartOptions = {}): Promise<AutostartResult> {
   if ((options.platform ?? process.platform) !== 'win32') return { ok: false, lines: ['teamai autostart 의 로그인 작업은 Windows 에만 있습니다.'] };
   const env = options.env ?? process.env; const run = options.run ?? runProgram;
-  return startNow(`작업 스케줄러의 "${TASK_LABEL}" 를 다시 띄웁니다`, options, run, system32(env, 'schtasks.exe'), taskName(await userSid(run, env)));
+  return startNow(`작업 스케줄러의 "${TASK_LABEL}" 를 다시 띄웁니다`, options, taskStarter(options, run, system32(env, 'schtasks.exe'), taskName(await userSid(run, env))));
 }
 
 export async function autostartOff(options: AutostartOptions = {}): Promise<AutostartResult> {
@@ -421,7 +557,12 @@ export async function autostartOff(options: AutostartOptions = {}): Promise<Auto
   if (platform === 'darwin') {
     const agent = await launchAgent(options, run);
     if (!agent.file && !agent.loaded) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 없습니다. 지울 것이 없습니다.`] };
-    return { ok: false, lines: [`teamai autostart 는 Windows 에서만 로그인 작업을 지웁니다. macOS 에서는 launchctl bootout gui/$(id -u)/${LABEL} 뒤에 "${agent.plist}" 를 지웁니다.`] };
+    // As on Windows, only what starts at sign-in goes: a loaded item keeps running until sign-out (bootout would stop
+    // its supervise and the relay sessions go through), and the line says how to stop it now.
+    if (agent.file) await rm(agent.plist, { force: true });
+    const lines = [agent.file ? `launchd 로그인 항목 ${LABEL} 를 지웠습니다 (${agent.plist}). 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.` : `launchd 로그인 항목 ${LABEL} 의 plist 는 이미 없습니다.`];
+    if (agent.loaded) lines.push(`지금 도는 것은 로그아웃할 때까지 그대로 둡니다. 지금 멈추려면 launchctl bootout gui/$(id -u)/${LABEL} 를 실행합니다. 그 중계로 열린 세션은 끊깁니다.`);
+    return { ok: true, lines };
   }
   if (platform !== 'win32') return { ok: true, lines: ['teamai 가 만든 로그인 항목이 없습니다. 지울 것이 없습니다.'] };
   const env = options.env ?? process.env; const name = taskName(await userSid(run, env));
@@ -432,10 +573,10 @@ export async function autostartOff(options: AutostartOptions = {}): Promise<Auto
   return { ok: true, lines: [`작업 스케줄러에서 "${TASK_LABEL}" 를 지웠습니다. 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.`] };
 }
 
-// What `teamai setup` runs on Windows once the PC is linked (--no-autostart
+// What `teamai setup` runs on Windows and macOS once the PC is linked (--no-autostart
 // skips it): one line, and a failure never fails setup; it names the command to run.
 export function setupAutostart(platform: NodeJS.Platform, skip: boolean, options: AutostartOptions = {}): ((signal?: AbortSignal) => Promise<string>) | undefined {
-  if (platform !== 'win32' || skip) return undefined;
+  if ((platform !== 'win32' && platform !== 'darwin') || skip) return undefined;
   return async (signal) => {
     try { return (await autostartOn({ ...options, platform, start: true, ...(signal ? { signal } : {}) })).lines.join(' '); }
     catch (error) { return `로그인할 때 TeamAI 가 저절로 뜨게 하지 못했습니다 (${(error as Error).message}). 고칠 명령: ${FIX}`; }

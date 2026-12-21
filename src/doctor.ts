@@ -203,7 +203,7 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
   }
   // Linked, and the one report setup sent may be the last: nothing goes on reporting.
   if (!looping && !goneTold) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: `연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (${sentAt ? `서버가 받아들인 마지막 보고 ${minutesSince(sentAt)}분 전` : '서버가 받아들인 보고 없음'})`, fix: REPORT_LOOP_FIX });
-  // Windows: without the sign-in task nothing reports once the terminal is closed (autostart.ts). Only asked, never changed.
+  // Windows and macOS: without the sign-in task or login item nothing reports once the terminal is closed (autostart.ts). Only asked, never changed.
   if (!goneTold && await (options.autostart ?? autostartPresent)() === false) lines.push({ level: 'problem', area: 'TeamAI Cloud', text: NO_AUTOSTART, fix: 'teamai autostart on' });
   if (!lines.some((l) => l.level === 'problem' || l.level === 'wait')) lines.unshift({ level: 'ok', area: 'TeamAI Cloud', text: `연결됨. 장비 이름 ${name}, 서버 ${store.origin}, 장비 키 지문 ${fingerprint}${sentAt ? `, 서버가 받아들인 마지막 보고 ${sentAt}` : ''}` });
   lines.push({ level: 'info', area: 'TeamAI Cloud', text: `알린 식별값: ${describeHost(host)}` });
@@ -212,7 +212,7 @@ async function checkCloud(options: DoctorOptions): Promise<DoctorLine[]> {
 
 // installRoot: the checkout to look at for a newer commit; by default the one this teamai was built in (none for a source run).
 // reportingPid: what sends reports (supervisor.ts), for tests.
-// autostart: whether Windows' sign-in task exists, null off Windows or when it cannot be asked (autostart.ts), for tests.
+// autostart: whether Windows' sign-in task or macOS' login item exists, null elsewhere or when it cannot be asked (autostart.ts), for tests.
 // installedVersion, runningBuilds: the build on disk and what the running relay and supervise name (restart.ts), for tests.
 export interface DoctorOptions { signal?: AbortSignal; readHost?: HostReader; random?: () => number; installRoot?: string | null; reportingPid?: () => Promise<number | null>; autostart?: () => Promise<boolean | null>; installedVersion?: string; runningBuilds?: () => Promise<Running> }
 
@@ -239,7 +239,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorLine
 //   nothing supervises is left running and named, since sessions open on it would find no relay before the next prompt.
 // - Windows, a linked PC (doctor printed that line) whose sign-in task is missing: `teamai autostart on`; a task an
 //   elevated window made is used as it is only when it runs exactly what `on` would write. A task the person
-//   switched off stays off: that is their choice, and the line says how to switch it on.
+//   switched off stays off: that is their choice, and the line says how to switch it on. macOS, a linked Mac with
+//   no login item plist: `teamai autostart on` too (a loaded item is never touched, autostart.ts).
 // - A link the server released: doctor has no announce value (it is deleted once approved), so it says to run the
 //   administrator's setup line again; setup then sets the old link aside and announces in the same run.
 // Nothing else is changed. Plain `teamai doctor` stays read-only.
@@ -255,7 +256,7 @@ export async function fixDoctor(found: DoctorLine[], options: FixOptions = {}): 
   const installed = options.installed ?? await installedVersion(await installRoot());
   for (const line of await (options.restart ?? ((v: string) => restartStale({ installed: v, changed: false })))(installed)) out.push(`[중계] ${line}`);
   const platform = options.platform ?? process.platform;
-  const state = platform === 'win32' && found.some((line) => line.area === 'TeamAI Cloud' && line.text === NO_AUTOSTART) ? await (options.autostartState ?? autostartTaskState)() : null;
+  const state = (platform === 'win32' || platform === 'darwin') && found.some((line) => line.area === 'TeamAI Cloud' && line.text === NO_AUTOSTART) ? await (options.autostartState ?? autostartTaskState)() : null;
   if (state === 'off') out.push('[그대로] 로그인 작업: 작업 스케줄러에서 꺼 둔 작업은 켜지 않았습니다. 다시 쓰려면 teamai autostart on 을 실행합니다');
   if (state === 'absent') {
     try {

@@ -146,9 +146,9 @@ teamai fable-only claude <account> on|off   # Fable first; no other model while 
 teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt + .png; no TTY needed
 teamai ownership <claude|codex> <account> personal|company   # what TeamAI Cloud is told; not a routing input
 teamai setup --url <https origin> --server-key <20 hex> --announce <XXXX-XXXX-XXXX-XXXX> [--no-autostart]   # announce this PC, wait up to 10 min for approval
-teamai autostart on [--no-start]|off|status   # Windows: Task Scheduler task "TeamAI Supervise-<SID>" runs supervise at sign-in; macOS/Linux: status only, on/off print steps
+teamai autostart on [--no-start]|off|status   # Windows: Task Scheduler task "TeamAI Supervise-<SID>"; macOS: LaunchAgent com.teamai.proxy; both run supervise --keep-relay at sign-in; Linux: status only
 teamai doctor                             # install, updates, relay, logins, TeamAI Cloud; Korean, one line per problem; exit 1 on a problem
-teamai doctor --fix                       # then fix what needs no person (old-build relay with no request in flight, missing sign-in task) and look again
+teamai doctor --fix                       # then fix what needs no person (old-build relay with no request in flight, missing sign-in task or login item) and look again
 teamai update [--check]                   # see "Update"
 teamai --version                          # <package version>+<commit>[.dirty]
 teamai cloud link <enrollment string> --url <https origin>   # enroll with TeamAI Cloud (http only for loopback)
@@ -209,6 +209,31 @@ asks (`schtasks /Query`). A `setup` stopped with Ctrl-C calls no schtasks
 keeps that task (`teamai autostart off` removes it) and starts nothing. `teamai cloud
 unlink` leaves the task, since supervise also runs the relay; `teamai update`
 needs no new task, since it moves the checkout in place.
+
+On macOS, `setup` does the same through the LaunchAgent `com.teamai.proxy`
+(the label the README, the shell's `taistart`/`taistop` and `restart.ts` use):
+`teamai autostart on` writes `~/Library/LaunchAgents/com.teamai.proxy.plist`
+(`<node> <checkout>/dist/src/cli.js supervise --keep-relay`, plus `--teamai-home
+<dir>` as on Windows; RunAtLoad, KeepAlive; output to `supervisor.log` and
+`supervisor.err.log` in the data folder) and loads it with `launchctl bootstrap
+gui/<uid>`, which starts it. `<node>` is a `node` on the window's PATH that
+resolves to the running binary (Homebrew's `/opt/homebrew/bin/node`), else the
+binary itself, so `brew upgrade` does not leave the item pointing nowhere. A
+login item that is already loaded is never replaced or unloaded, whatever it
+runs: that would stop its supervise and the relay sessions go through. Do not
+run `launchctl bootout` for the user; hand it to them. A loaded item whose plist
+is gone gets the plist back for the next sign-in, and nothing is loaded again.
+When `launchctl print` cannot be asked, an existing plist is left as it is. An
+unloaded plist that differs is moved to `com.teamai.proxy.plist.replaced-<time>`
+in the data folder before it is replaced; the new one goes to
+`.com.teamai.proxy.plist.<pid>.tmp` beside it and is renamed over it. A plist
+that is a symlink or cannot be read is not replaced, and root (`sudo`) is
+refused. `off` deletes the plist only and leaves what runs until sign-out.
+`teamai doctor` reports a linked Mac without the plist as a problem (`teamai
+autostart on`), and `--fix` writes and loads it. A `setup` stopped with Ctrl-C
+is looked at right before the rename, with nothing awaited in between: no plist
+lands after the stop, the temporary file is removed, and nothing is loaded; a
+stop during the rename itself is not undone, and that plist is not loaded.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
@@ -376,7 +401,7 @@ before speculating; a port conflict is the common cause.
 | `src/cloud-protocol.ts` | TeamAI Cloud signed texts, keys, derived account ids, the server's refusal rules, the announce answer rules and ask intervals |
 | `src/host-identity.ts` | The identification values a PC announces: host name, OS, burned-in MAC addresses per OS (execFile, no shell) |
 | `src/doctor.ts` | `teamai doctor`: install, update, relay, login and TeamAI Cloud checks, one Korean line each |
-| `src/autostart.ts` | `teamai autostart`: Windows' sign-in task for `teamai supervise` (schtasks with a UTF-16 XML file, argument arrays), the launchd item read on macOS, setup's hook and doctor's question |
+| `src/autostart.ts` | `teamai autostart`: Windows' sign-in task for `teamai supervise` (schtasks with a UTF-16 XML file, argument arrays), macOS' LaunchAgent `com.teamai.proxy` (plist written, `launchctl bootstrap`; a loaded one never touched), setup's hook and doctor's question |
 | `src/restart.ts` | What still runs the old build after an update: the builds a relay (`/health`) and a supervisor (`supervisor.json`) name, doctor's lines, and the restart `teamai update` does when the relay says it is idle (`POST /stop-if-idle`) |
 | `src/update.ts` | `teamai update`: the install's checkout, the `choa712/team-ai` remote, fast-forward, the install script; doctor's update line (`git ls-remote`) |
 | `src/version.ts` | The build's version: package version + commit from `dist/build-info.json`, read once per process |

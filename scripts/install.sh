@@ -41,7 +41,13 @@ while [ $# -gt 0 ]; do
     --dry-run)    DRY_RUN=true ;;
     --remove-teamclaude) REMOVE_TEAMCLAUDE=true ;;
     -h|--help)    usage; exit 0 ;;
-    *)            echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    -*)           echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    # A command pasted onto the same line (`install.sh --with-shell teamai supervise`) is not an option: say so,
+    # since the install would otherwise end here without having done anything.
+    *)            echo "unknown option: $1" >&2
+                  echo "\"$1\" is not an option of install.sh. Nothing was installed. Run install.sh on its own line," >&2
+                  echo "then run that command in a new terminal window once the install has finished." >&2
+                  usage >&2; exit 2 ;;
   esac
   shift
 done
@@ -181,6 +187,8 @@ cat <<DONE
 
 TeamAI is installed. Next:
 
+  teamai setup ... TeamAI Cloud: in a new terminal window, paste the install
+                   line your administrator shares (it starts at sign-in too)
   teamai login     add a Claude or Codex account (repeat per account)
   taic             Claude Code through the account pool
   tax              Codex through the account pool
