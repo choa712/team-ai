@@ -257,7 +257,9 @@ export async function fixDoctor(found: DoctorLine[], options: FixOptions = {}): 
   for (const line of await (options.restart ?? ((v: string) => restartStale({ installed: v, changed: false })))(installed)) out.push(`[중계] ${line}`);
   const platform = options.platform ?? process.platform;
   const state = (platform === 'win32' || platform === 'darwin') && found.some((line) => line.area === 'TeamAI Cloud' && line.text === NO_AUTOSTART) ? await (options.autostartState ?? autostartTaskState)() : null;
-  if (state === 'off') out.push('[그대로] 로그인 작업: 작업 스케줄러에서 꺼 둔 작업은 켜지 않았습니다. 다시 쓰려면 teamai autostart on 을 실행합니다');
+  if (state === 'off') out.push(platform === 'darwin'
+    ? '[그대로] 로그인 작업: launchctl disable 로 꺼 둔 로그인 항목은 켜지 않았습니다. 다시 쓰려면 launchctl enable gui/$(id -u)/com.teamai.proxy 뒤에 teamai autostart on 을 실행합니다'
+    : '[그대로] 로그인 작업: 작업 스케줄러에서 꺼 둔 작업은 켜지 않았습니다. 다시 쓰려면 teamai autostart on 을 실행합니다');
   if (state === 'absent') {
     try {
       const result = await (options.autostartOn ?? (() => autostartOn({ start: true })))();

@@ -360,8 +360,9 @@ test('setup\'s hook: Windows and macOS, --no-autostart skips it, and a failure i
 const MAC_ROOT = '/Users/홍 길동/team ai & co';
 const MAC_NODE = '/opt/homebrew/Cellar/node/24.1.0/bin/node';
 // `unanswered`: print fails to run, as a launchctl that cannot be asked (loaded or not is then unknown).
+// `state.disabled`: switched off with launchctl disable, as print-disabled lists it.
 function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean } = {}) {
-  const calls: string[][] = []; const state = { loaded: false };
+  const calls: string[][] = []; const state = { loaded: false, disabled: false };
   const run: Runner = async (file, args) => {
     calls.push([file, ...args]);
     assert.equal(file, '/bin/launchctl');
@@ -369,6 +370,10 @@ function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean } = {}) {
       assert.deepEqual(args, ['print', 'gui/501/com.teamai.proxy']);
       if (fail.unanswered) throw new Error('spawn /bin/launchctl EAGAIN');
       return { code: state.loaded ? 0 : 113, out: '', err: '' };
+    }
+    if (args[0] === 'print-disabled') {
+      assert.deepEqual(args, ['print-disabled', 'gui/501']);
+      return { code: 0, out: `\tdisabled services = {\n\t\t"com.docker.helper" => enabled\n\t\t"com.teamai.proxy" => ${state.disabled ? 'disabled' : 'enabled'}\n\t}\n`, err: '' };
     }
     if (args[0] === 'bootstrap') { if (fail.bootstrap) return fail.bootstrap; state.loaded = true; return { code: 0, out: '', err: '' }; }
     throw new Error(`unexpected launchctl ${args.join(' ')}`);
@@ -509,6 +514,39 @@ test('macOS off, status and doctor\'s question: the plist is what starts at sign
   assert.equal(existsSync(plist), false);
   assert.ok(l.calls.every((c) => c[1] === 'print'), 'off never boots out what runs');
   assert.equal(await autostartPresent(mac(home, l)), false);
+});
+
+test('macOS: an item switched off with launchctl disable is reported, never switched back on; on writes nothing for it', async () => {
+  const { home, plist, logs } = await macHome(); const l = launchd();
+  await autostartOn({ ...mac(home, l), start: false });
+  l.state.disabled = true; l.calls.length = 0;
+  // Doctor: the plist is there but loads nothing at sign-in.
+  assert.equal(await autostartPresent(mac(home, l)), false);
+  assert.equal(await autostartTaskState(mac(home, l)), 'off');
+  assert.equal((await autostartStatus(mac(home, l))).lines[0], `launchd 로그인 항목 com.teamai.proxy: plist 있음 (${plist}), 불러오지 않음. launchctl disable 로 꺼 둔 항목이라 로그인할 때 뜨지 않습니다. 다시 쓰려면 launchctl enable gui/$(id -u)/com.teamai.proxy 를 실행합니다.`);
+  // on (and setup through it): named, nothing written or loaded, nothing switched on.
+  await writeFile(plist, '<plist>kept</plist>');
+  assert.deepEqual(await autostartOn(mac(home, l)), { ok: false, lines: ['launchd 에서 꺼 둔(launchctl disable) 로그인 항목 com.teamai.proxy 라 등록하지 않았습니다. 다시 쓰려면 launchctl enable gui/501/com.teamai.proxy 를 실행한 뒤 teamai autostart on 을 다시 실행합니다.'] });
+  assert.equal(await readFile(plist, 'utf8'), '<plist>kept</plist>');
+  assert.ok(l.calls.every((c) => c[1] === 'print' || c[1] === 'print-disabled'), JSON.stringify(l.calls));
+  // Switched on again by the person: on (here with the plist it wrote) goes ahead, and doctor's answer is on.
+  l.state.disabled = false; await writeFile(plist, expectedPlist(logs));
+  assert.equal(await autostartTaskState(mac(home, l)), 'on');
+  assert.equal(await autostartPresent(mac(home, l)), true);
+});
+
+test('macOS off: a plist that is a link goes as a link, also one to a file that is gone; what it points to stays', async () => {
+  const dangling = await macHome(); const d = launchd();
+  await mkdir(dirname(dangling.plist), { recursive: true }); await symlink(join(dangling.home, 'gone.plist'), dangling.plist);
+  assert.equal((await autostartStatus(mac(dangling.home, d))).lines[0], `launchd 로그인 항목 com.teamai.proxy: plist 없음(링크가 가리키는 파일이 없음) (${dangling.plist}), 불러오지 않음. 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: teamai autostart on`);
+  assert.deepEqual((await autostartOff(mac(dangling.home, d))).lines, [`launchd 로그인 항목 com.teamai.proxy 를 지웠습니다 (${dangling.plist}). 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.`]);
+  await assert.rejects(lstat(dangling.plist), /ENOENT/);
+  const linked = await macHome(); const k = launchd(); const target = join(linked.home, 'dotfiles', 'teamai.plist');
+  await mkdir(dirname(target), { recursive: true }); await mkdir(dirname(linked.plist), { recursive: true });
+  await writeFile(target, '<plist>mine</plist>'); await symlink(target, linked.plist);
+  assert.equal((await autostartOff(mac(linked.home, k))).ok, true);
+  await assert.rejects(lstat(linked.plist), /ENOENT/);
+  assert.equal(await readFile(target, 'utf8'), '<plist>mine</plist>');
 });
 
 test('Linux: status says nothing is made; on and off make and delete nothing', async () => {

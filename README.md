@@ -363,7 +363,10 @@ under it: to change it, unload it yourself (`launchctl bootout
 gui/$(id -u)/com.teamai.proxy`, which ends the sessions on that relay) and run
 `on` again. A loaded item whose plist is gone (after `off`) gets the plist back
 for the next sign-in and keeps running as it is. When `launchctl` cannot be
-asked, a plist that is there is left as it is. A plist that is there but not
+asked, a plist that is there is left as it is. An item you switched off with
+`launchctl disable` stays off, as a task switched off in Task Scheduler does:
+`on` writes nothing for it and names `launchctl enable
+gui/$(id -u)/com.teamai.proxy`, doctor reports it, and `--fix` leaves it. A plist that is there but not
 loaded and differs is first moved to `com.teamai.proxy.plist.replaced-<time>`
 in the data folder; the new one is written to a hidden file beside it and
 renamed over it, so it is never half written. A plist that is a link (a
@@ -371,7 +374,8 @@ dotfiles manager's) or cannot be read is not replaced. Run `on` as yourself,
 not with `sudo`: root is refused. Run `on` again after moving the checkout or
 Node. A path with a control character is refused. A `setup` stopped with
 Ctrl-C writes no plist after the stop and loads nothing. `off` deletes the
-plist only; what runs now keeps running until you sign out.
+plist only (a link goes as a link, also one to a file that is gone); what runs
+now keeps running until you sign out.
 
 On Linux `autostart` creates nothing: `status` says so, `on` fails, and `off`
 deletes nothing.

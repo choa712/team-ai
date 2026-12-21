@@ -224,11 +224,15 @@ runs: that would stop its supervise and the relay sessions go through. Do not
 run `launchctl bootout` for the user; hand it to them. A loaded item whose plist
 is gone gets the plist back for the next sign-in, and nothing is loaded again.
 When `launchctl print` cannot be asked, an existing plist is left as it is. An
+item switched off with `launchctl disable` (`launchctl print-disabled`) stays
+off: `on` writes nothing and names `launchctl enable`, doctor reports it, and
+`--fix` leaves it; do not run `launchctl enable` for the user. An
 unloaded plist that differs is moved to `com.teamai.proxy.plist.replaced-<time>`
 in the data folder before it is replaced; the new one goes to
 `.com.teamai.proxy.plist.<pid>.tmp` beside it and is renamed over it. A plist
 that is a symlink or cannot be read is not replaced, and root (`sudo`) is
-refused. `off` deletes the plist only and leaves what runs until sign-out.
+refused. `off` deletes the plist only (a symlink goes as a link, also a dangling
+one) and leaves what runs until sign-out.
 `teamai doctor` reports a linked Mac without the plist as a problem (`teamai
 autostart on`), and `--fix` writes and loads it. A `setup` stopped with Ctrl-C
 is looked at right before the rename, with nothing awaited in between: no plist

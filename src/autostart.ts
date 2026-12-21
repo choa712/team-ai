@@ -209,10 +209,11 @@ async function taskState(run: Runner, env: NodeJS.ProcessEnv, name: string): Pro
 }
 
 // For doctor --fix: whether this user's task is there and on, switched off (the person's choice), or missing; on
-// macOS whether the login item's plist is there ('on') or not ('absent'); null on other systems, or when it cannot be told.
+// macOS the same for the login item (its plist, and whether launchctl disable switched it off); null on other
+// systems, or when it cannot be told.
 export async function autostartTaskState(options: AutostartOptions = {}): Promise<TaskState | null> {
   const platform = options.platform ?? process.platform;
-  if (platform === 'darwin') return existsSync(agentPath(options)) ? 'on' : 'absent';
+  if (platform === 'darwin') return agentState(options, options.run ?? runProgram);
   if (platform !== 'win32') return null;
   const env = options.env ?? process.env; const run = options.run ?? runProgram;
   try { return await taskState(run, env, taskName(await userSid(run, env))); } catch { return null; }
@@ -222,7 +223,7 @@ export async function autostartTaskState(options: AutostartOptions = {}): Promis
 // it is missing or switched off); null on other systems, or when it cannot be told.
 export async function autostartPresent(options: AutostartOptions = {}): Promise<boolean | null> {
   const platform = options.platform ?? process.platform;
-  if (platform === 'darwin') return existsSync(agentPath(options));
+  if (platform === 'darwin') { const state = await agentState(options, options.run ?? runProgram); return state === null ? null : state === 'on'; }
   if (platform !== 'win32') return null;
   const env = options.env ?? process.env; const run = options.run ?? runProgram;
   try { return await taskState(run, env, taskName(await userSid(run, env))) === 'on'; } catch { return null; }
@@ -367,13 +368,37 @@ async function startNow(registered: string, options: AutostartOptions, starter: 
 }
 
 // launchd's view on macOS: the plist and whether it is loaded (null: not asked or not answered). Read only.
+// `file`: the plist can be loaded (a link to a file that is gone cannot); `entry`: something is in its place, such a link too.
 const agentPath = (options: AutostartOptions): string => join(options.home ?? homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
-async function launchAgent(options: AutostartOptions, run: Runner): Promise<{ plist: string; file: boolean; loaded: boolean | null }> {
+async function launchAgent(options: AutostartOptions, run: Runner): Promise<{ plist: string; file: boolean; entry: boolean; loaded: boolean | null }> {
   const plist = agentPath(options);
   const uid = options.uid ?? process.getuid?.();
   let loaded: boolean | null = null;
   if (uid !== undefined) { try { loaded = (await run('/bin/launchctl', ['print', `gui/${uid}/${LABEL}`])).code === 0; } catch { /* not answered */ } }
-  return { plist, file: existsSync(plist), loaded };
+  const entry = await lstat(plist).then(() => true, () => false);
+  return { plist, file: existsSync(plist), entry, loaded };
+}
+// Whether launchd has the label switched off (`launchctl disable`): its plist then loads nothing at sign-in. The
+// person's choice, as a task switched off in Task Scheduler is: reported, never switched back on here. `print-disabled`
+// lists overrides as "label" => disabled|enabled (true|false on older macOS); a label it does not list is not
+// switched off. Null when launchctl cannot be asked.
+const DISABLED_LINE = new RegExp(`^\\s*"${LABEL.replace(/\./g, '\\.')}"\\s*=>\\s*(\\w+)\\s*$`, 'm');
+async function agentDisabled(options: AutostartOptions, run: Runner): Promise<boolean | null> {
+  const uid = options.uid ?? process.getuid?.();
+  if (uid === undefined) return null;
+  try {
+    const listed = await run('/bin/launchctl', ['print-disabled', `gui/${uid}`]);
+    if (listed.code !== 0) return null;
+    const value = DISABLED_LINE.exec(listed.out)?.[1];
+    return value === 'disabled' || value === 'true';
+  } catch { return null; }
+}
+const ENABLE = (uid: number | string): string => `launchctl enable gui/${uid}/${LABEL}`;
+// For doctor: 'on' (a plist that loads, not switched off), 'off' (switched off), 'absent' (no loadable plist), null (cannot tell).
+async function agentState(options: AutostartOptions, run: Runner): Promise<TaskState | null> {
+  if (!existsSync(agentPath(options))) return 'absent';
+  const disabled = await agentDisabled(options, run);
+  return disabled === null ? null : disabled ? 'off' : 'on';
 }
 const OTHER_OS = '이 OS 에서는 teamai 가 로그인 항목을 만들지 않습니다. 로그인할 때 teamai supervise 를 띄우려면 데스크톱 환경의 자동 시작에 직접 넣습니다';
 
@@ -467,6 +492,8 @@ async function macOn(options: AutostartOptions & { start?: boolean }, run: Runne
   const there = agent.file || linked;
   if (agent.loaded && there) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 이미 불러와져 있습니다. 바꿀 것이 없습니다 (지금 도는 것을 끊지 않으려고 그대로 둡니다).`] };
   if (agent.loaded === null && there) return { ok: false, lines: [`launchd 에 로그인 항목 ${LABEL} 를 불러왔는지 묻지 못해, 있던 plist(${agent.plist})를 바꾸지 않았습니다. 잠시 뒤 teamai autostart on 을 다시 실행합니다.`] };
+  // Switched off with launchctl disable: a plist written now would load nothing at sign-in. That is the person's choice; it is named, not undone.
+  if (await agentDisabled({ ...options, uid }, run) === true) return { ok: false, lines: [`launchd 에서 꺼 둔(launchctl disable) 로그인 항목 ${LABEL} 라 등록하지 않았습니다. 다시 쓰려면 ${ENABLE(uid)} 를 실행한 뒤 teamai autostart on 을 다시 실행합니다.`] };
   const target = await macTarget(options, options.env ?? process.env);
   const text = agentPlist(target);
   let before: string | null = null;
@@ -512,8 +539,11 @@ export async function autostartStatus(options: AutostartOptions = {}): Promise<A
   if (platform === 'darwin') {
     const agent = await launchAgent(options, run);
     const loaded = agent.loaded === null ? '불러왔는지 알 수 없음' : agent.loaded ? '불러옴' : '불러오지 않음';
-    const fix = agent.file ? '' : ` 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: ${FIX}`;
-    return { ok: true, lines: [`launchd 로그인 항목 ${LABEL}: plist ${agent.file ? '있음' : '없음'} (${agent.plist}), ${loaded}.${fix}`, runningLine(supervisor)] };
+    const disabled = agent.file ? await agentDisabled(options, run) : false;
+    const plist = agent.file ? '있음' : agent.entry ? '없음(링크가 가리키는 파일이 없음)' : '없음';
+    const fix = !agent.file ? ` 로그인할 때 TeamAI 가 저절로 뜨지 않습니다. 고칠 명령: ${FIX}`
+      : disabled ? ` launchctl disable 로 꺼 둔 항목이라 로그인할 때 뜨지 않습니다. 다시 쓰려면 ${ENABLE('$(id -u)')} 를 실행합니다.` : '';
+    return { ok: true, lines: [`launchd 로그인 항목 ${LABEL}: plist ${plist} (${agent.plist}), ${loaded}.${fix}`, runningLine(supervisor)] };
   }
   return { ok: true, lines: [`${OTHER_OS}.`, runningLine(supervisor)] };
 }
@@ -556,11 +586,12 @@ export async function autostartOff(options: AutostartOptions = {}): Promise<Auto
   const platform = options.platform ?? process.platform; const run = options.run ?? runProgram;
   if (platform === 'darwin') {
     const agent = await launchAgent(options, run);
-    if (!agent.file && !agent.loaded) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 없습니다. 지울 것이 없습니다.`] };
+    if (!agent.entry && !agent.loaded) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 없습니다. 지울 것이 없습니다.`] };
     // As on Windows, only what starts at sign-in goes: a loaded item keeps running until sign-out (bootout would stop
-    // its supervise and the relay sessions go through), and the line says how to stop it now.
-    if (agent.file) await rm(agent.plist, { force: true });
-    const lines = [agent.file ? `launchd 로그인 항목 ${LABEL} 를 지웠습니다 (${agent.plist}). 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.` : `launchd 로그인 항목 ${LABEL} 의 plist 는 이미 없습니다.`];
+    // its supervise and the relay sessions go through), and the line says how to stop it now. A link goes as a link,
+    // also one to a file that is gone; what it points to is not touched.
+    if (agent.entry) await rm(agent.plist, { force: true });
+    const lines = [agent.entry ? `launchd 로그인 항목 ${LABEL} 를 지웠습니다 (${agent.plist}). 다음 로그인부터 TeamAI 가 저절로 뜨지 않습니다.` : `launchd 로그인 항목 ${LABEL} 의 plist 는 이미 없습니다.`];
     if (agent.loaded) lines.push(`지금 도는 것은 로그아웃할 때까지 그대로 둡니다. 지금 멈추려면 launchctl bootout gui/$(id -u)/${LABEL} 를 실행합니다. 그 중계로 열린 세션은 끊깁니다.`);
     return { ok: true, lines };
   }
