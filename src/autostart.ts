@@ -462,7 +462,11 @@ export function stableNode(execPath: string, env: NodeJS.ProcessEnv, stable: (di
 async function macTarget(options: AutostartOptions, env: NodeJS.ProcessEnv): Promise<AgentTarget> {
   const root = options.root === undefined ? await installRoot() : options.root;
   if (!root) throw new Error('이 teamai 는 설치 폴더의 빌드(dist/src)에서 실행되지 않아 로그인 항목에 넣을 경로가 없습니다. scripts/install.sh 로 설치한 teamai 로 실행합니다');
-  // The data folder as storage.ts dataDir() finds it: named in the plist only when this window chose it.
+  // The data folder as storage.ts dataDir() finds it: named in the plist only when this window chose it. A relative
+  // one is refused: dataDir() reads it against whatever folder each command runs in, so pinning the one this window
+  // resolves would quietly part the login item's data from the next command's.
+  const chosen = env.TEAMAI_HOME ? ['TEAMAI_HOME', env.TEAMAI_HOME] : env.XDG_CONFIG_HOME ? ['XDG_CONFIG_HOME', env.XDG_CONFIG_HOME] : null;
+  if (chosen && !chosen[1]!.startsWith('/')) throw new Error(`${chosen[0]} 가 상대 경로(${chosen[1]})라 로그인 항목에 넣지 않았습니다. 명령을 실행하는 폴더마다 데이터 폴더가 달라지기 때문입니다. 절대 경로로 정한 뒤 다시 실행합니다`);
   const home = env.TEAMAI_HOME ? posix.resolve(env.TEAMAI_HOME) : env.XDG_CONFIG_HOME ? posix.resolve(env.XDG_CONFIG_HOME, 'teamai') : undefined;
   const target: AgentTarget = { node: stableNode(options.execPath ?? process.execPath, env), cli: posix.join(root, 'dist', 'src', 'cli.js'), logDir: home ?? posix.join(options.home ?? homedir(), '.config', 'teamai'), ...(home ? { home } : {}) };
   // Refused before anything is written.

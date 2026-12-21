@@ -230,8 +230,8 @@ off: `on` writes nothing and names `launchctl enable`, doctor reports it, and
 unloaded plist that differs is moved to `com.teamai.proxy.plist.replaced-<time>`
 in the data folder before it is replaced; the new one goes to
 `.com.teamai.proxy.plist.<pid>.tmp` beside it and is renamed over it. A plist
-that is a symlink or cannot be read is not replaced, and root (`sudo`) is
-refused. `off` deletes the plist only (a symlink goes as a link, also a dangling
+that is a symlink or cannot be read is not replaced, and root (`sudo`) and a
+relative `TEAMAI_HOME` or `XDG_CONFIG_HOME` are refused. `off` deletes the plist only (a symlink goes as a link, also a dangling
 one) and leaves what runs until sign-out.
 `teamai doctor` reports a linked Mac without the plist as a problem (`teamai
 autostart on`), and `--fix` writes and loads it. A `setup` stopped with Ctrl-C

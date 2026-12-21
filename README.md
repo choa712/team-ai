@@ -372,7 +372,8 @@ in the data folder; the new one is written to a hidden file beside it and
 renamed over it, so it is never half written. A plist that is a link (a
 dotfiles manager's) or cannot be read is not replaced. Run `on` as yourself,
 not with `sudo`: root is refused. Run `on` again after moving the checkout or
-Node. A path with a control character is refused. A `setup` stopped with
+Node. A path with a control character, or a relative `TEAMAI_HOME` or
+`XDG_CONFIG_HOME`, is refused. A `setup` stopped with
 Ctrl-C writes no plist after the stop and loads nothing. `off` deletes the
 plist only (a link goes as a link, also one to a file that is gone); what runs
 now keeps running until you sign out.

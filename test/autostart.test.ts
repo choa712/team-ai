@@ -441,6 +441,12 @@ test('macOS on: --no-start writes it for the next sign-in only; a data folder ch
   const xdg = await macHome(); const x = launchd();
   await autostartOn({ ...mac(xdg.home, x, { env: { XDG_CONFIG_HOME: posix.join(xdg.home, 'xdg') } }), start: false });
   assert.equal(await readFile(xdg.plist, 'utf8'), expectedPlist(posix.join(xdg.home, 'xdg', 'teamai'), posix.join(xdg.home, 'xdg', 'teamai')));
+  // A relative data folder moves with the folder each command runs in: refused, nothing written.
+  for (const env of [{ TEAMAI_HOME: './state' }, { XDG_CONFIG_HOME: 'config' }, { TEAMAI_HOME: 'state', XDG_CONFIG_HOME: '/abs/xdg' }]) {
+    const rel = await macHome();
+    await assert.rejects(autostartOn({ ...mac(rel.home, launchd(), { env }), start: false }), /가 상대 경로\(.+\)라 로그인 항목에 넣지 않았습니다/, JSON.stringify(env));
+    assert.equal(existsSync(rel.plist), false);
+  }
 });
 
 test('macOS on: a loaded login item is never replaced; an unloaded one that differs is kept beside the logs, then replaced', async () => {
