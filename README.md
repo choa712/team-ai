@@ -27,7 +27,7 @@ This is a fork of [soulduse/team-ai](https://github.com/soulduse/team-ai). It tr
 - **No TeamClaude Cloud.** The fork used to share Claude accounts through TeamClaude Cloud; that service has ended and the feature is gone. Accounts are logged in on each machine.
 - **TeamAI Cloud reporting (phase 1).** `teamai cloud link|push|status|unlink|run` enrolls the install with a TeamAI Cloud server and reports its accounts' state and typed events, signed with a device key; no token ever leaves the machine. `teamai setup` lets a team PC announce itself and wait for an administrator's approval instead of entering a code, and `teamai doctor` says in one Korean line per problem what is wrong and what to run. See [TeamAI Cloud](#teamai-cloud-teamai-cloud).
 - **`teamai update`.** Moves the install's checkout forward to `choa712/team-ai` `main` (fast-forward only, from no other remote) and rebuilds it with the install script; `teamai doctor` says when a newer commit exists, and the version names the build's commit (`0.1.0+7b2d0f6`), which TeamAI Cloud receives. See [Updating](#updating).
-- **Start at sign-in on Windows.** `teamai autostart on|off|status` registers a per-user Task Scheduler task that starts `teamai supervise` when you sign in, so the relay and TeamAI Cloud reports keep going after the terminal is closed; `teamai setup` runs it once the PC is linked. See [Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart).
+- **Start at sign-in on Windows and macOS.** `teamai autostart on|off|status` registers a per-user Task Scheduler task on Windows, or writes and loads the LaunchAgent `com.teamai.proxy` on macOS, that starts `teamai supervise` when you sign in, so the relay and TeamAI Cloud reports keep going after the terminal is closed; `teamai setup` runs it once the PC is linked. See [Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart) and [Starting at sign-in on macOS](#starting-at-sign-in-on-macos-teamai-autostart).
 - **Activity log on disk.** Every relay event is appended to `~/.config/teamai/events.log` (rotated at 8 MB, one previous file kept as `.1`), in addition to the 200-entry ring the dashboard shows — which is only minutes deep under a busy fleet.
 
 ## Requirements
@@ -99,9 +99,10 @@ npm link
 On Windows `npm link` creates `teamai`/`tai`/`taic`/`tax`/`tag` commands for
 `cmd.exe` and PowerShell, and the launchers start an npm-installed
 `claude.cmd`/`codex.cmd` with every argument escaped for `cmd.exe`. The shell
-setup and login-item sections below are for macOS and Linux; on Windows,
+setup section below is for macOS and Linux. On Windows and macOS,
 `teamai autostart on` starts the relay at sign-in (see
-[Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart)).
+[Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart) and
+[Starting at sign-in on macOS](#starting-at-sign-in-on-macos-teamai-autostart)).
 
 Automating this from an AI agent? See [AGENTS.md](AGENTS.md), which states the
 same steps as deterministic commands with verification and failure branches.
@@ -241,8 +242,12 @@ already in use, an unreadable credential file) is reported instead of a bare
 
 ### Running the relay as a login item
 
-This is optional. The `taistart`/`tairestart`/`taistop` aliases installed above
-drive a LaunchAgent labeled `com.teamai.proxy`, so use exactly that label:
+On macOS, `teamai autostart on` writes and loads this LaunchAgent for you, and
+`teamai setup` runs it once the PC is linked (see
+[Starting at sign-in on macOS](#starting-at-sign-in-on-macos-teamai-autostart)). Write it by
+hand only to change it. The `taistart`/`tairestart`/`taistop` aliases installed
+above drive a LaunchAgent labeled `com.teamai.proxy`, so use exactly that label.
+This is what `on` writes:
 
 ```xml
 <!-- ~/Library/LaunchAgents/com.teamai.proxy.plist -->
@@ -256,10 +261,12 @@ drive a LaunchAgent labeled `com.teamai.proxy`, so use exactly that label:
     <string>/usr/local/bin/node</string>
     <string>/ABSOLUTE/PATH/TO/team-ai/dist/src/cli.js</string>
     <string>supervise</string>
+    <string>--keep-relay</string>
   </array>
   <key>RunAtLoad</key>      <true/>
   <key>KeepAlive</key>      <true/>
-  <key>StandardErrorPath</key> <string>/tmp/teamai.err.log</string>
+  <key>StandardOutPath</key> <string>/Users/YOU/.config/teamai/supervisor.log</string>
+  <key>StandardErrorPath</key> <string>/Users/YOU/.config/teamai/supervisor.err.log</string>
 </dict>
 </plist>
 ```
@@ -327,9 +334,52 @@ plain `supervise`, other paths) is neither used nor started, and `on` fails as
 before; delete it from an elevated window (`teamai autostart off` there) and run
 `on` again from a normal one.
 
-On macOS and Linux `autostart` creates nothing: `status` shows the
-`com.teamai.proxy` LaunchAgent above if there is one, and `on` and `off` print
-the steps.
+### Starting at sign-in on macOS (`teamai autostart`)
+
+```bash
+teamai autostart on           # write the login item and start teamai supervise now (--no-start: write only)
+teamai autostart status       # whether the plist exists and is loaded, and whether supervise runs
+teamai autostart off          # delete the plist (what runs now keeps running until you sign out)
+```
+
+`on` writes `~/Library/LaunchAgents/com.teamai.proxy.plist` (the login item
+above) and loads it with `launchctl bootstrap gui/<uid>`, which starts it. It
+runs the same `supervise --keep-relay` as the Windows task, by absolute paths:
+the `node` that ran `on` and `<checkout>/dist/src/cli.js`, plus `--teamai-home`
+when `TEAMAI_HOME` or `XDG_CONFIG_HOME` is set in that window. When a `node` on
+your PATH is the same binary (Homebrew's `/opt/homebrew/bin/node`), that path is
+written in place of the versioned one under `Cellar`, which `brew upgrade`
+removes. launchd keeps it alive (it starts it again when it ends, which is how
+`teamai update` moves it to a new build), and its output goes to
+`supervisor.log` and `supervisor.err.log` in the data folder. `teamai setup`
+runs `on` once the PC is linked (`--no-autostart` skips that); a failure there
+is one line, and `setup` still succeeds.
+
+Starting cuts nothing, as on Windows: behind a `teamai supervise` started by
+hand it stands by and takes over when that one ends, and a relay that `tai` or a
+launcher started is left running. A login item that is already loaded is never
+replaced, whatever it runs, since that would stop its supervise and the relay
+under it: to change it, unload it yourself (`launchctl bootout
+gui/$(id -u)/com.teamai.proxy`, which ends the sessions on that relay) and run
+`on` again. A loaded item whose plist is gone (after `off`) gets the plist back
+for the next sign-in and keeps running as it is. When `launchctl` cannot be
+asked, a plist that is there is left as it is. An item you switched off with
+`launchctl disable` stays off, as a task switched off in Task Scheduler does:
+`on` writes nothing for it and names `launchctl enable
+gui/$(id -u)/com.teamai.proxy`, doctor reports it, and `--fix` leaves it. A plist that is there but not
+loaded and differs is first moved to `com.teamai.proxy.plist.replaced-<time>`
+in the data folder; the new one is written to a hidden file beside it and
+renamed over it, so it is never half written. A plist that is a link (a
+dotfiles manager's) or cannot be read is not replaced. Run `on` as yourself,
+not with `sudo`: root is refused. Run `on` again after moving the checkout or
+Node. A path with a control character, or a relative `TEAMAI_HOME` or
+`XDG_CONFIG_HOME`, is refused. A `setup` stopped with
+Ctrl-C writes no plist after the stop and loads nothing. `off` deletes the
+plist only (a link goes as a link, also one to a file that is gone); what runs
+now keeps running until you sign out.
+
+On Linux `autostart` creates nothing: `status` says so, `on` fails, and `off`
+deletes nothing.
 
 ## Accounts
 
@@ -383,7 +433,7 @@ teamai capture [--redact partial|full|none] [--out DIR]   # dashboard → .txt +
 teamai usage [--json] [--redact partial|full|none]       # quota per account and window, as a table or JSON
 teamai ownership codex user@example.com personal          # or: company; what TeamAI Cloud is told
 teamai setup --url https://teamai.example.com --server-key <fingerprint> --announce <value>   # the install line; see "TeamAI Cloud"
-teamai autostart on|off|status                             # Windows: start teamai supervise at sign-in; see "Starting at sign-in on Windows"
+teamai autostart on|off|status                             # Windows and macOS: start teamai supervise at sign-in; see "Starting at sign-in on Windows" / "on macOS"
 teamai doctor [--fix]                                      # install, updates, relay, logins, TeamAI Cloud: one line per problem (--fix: fix what is safe, look again)
 teamai update [--check]                                    # move to choa712/team-ai main and rebuild; see "Updating"
 teamai --version                                           # this build: package version + commit
@@ -610,7 +660,7 @@ over with `teamai cloud upload`. Nothing else is read from `credentials.json`.
 ```bash
 teamai setup --url https://teamai.example.com --server-key 0123456789abcdef0123 --announce ABCD-EFGH-JKMN-PQRS
 teamai doctor           # install, relay, logins and TeamAI Cloud; one Korean line per problem with what to run
-teamai doctor --fix     # then fix what needs no person (an old-build relay with no request in flight, a missing sign-in task) and look again
+teamai doctor --fix     # then fix what needs no person (an old-build relay with no request in flight, a missing sign-in task or login item) and look again
 teamai cloud link <enrollment string> --url https://teamai.example.com
 teamai cloud push       # send one report now
 teamai cloud status     # link or approval state, last report, device and server key fingerprints, commands received
@@ -813,12 +863,13 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   cloud push` to send it again. Last, `setup` says whether anything goes on
   reporting: reports go every minute only while `teamai supervise` or `teamai
   cloud run` runs (`cloud run` names itself in `$TEAMAI_HOME/cloud-run/<pid>.json`
-  while it does); the relay `teamai start` runs sends none. On macOS and Linux,
-  when neither runs, it prints the command to run and starts nothing itself. On
-  Windows, once the PC is linked (also when it already was), `setup` first runs
-  `teamai autostart on`: it registers the sign-in task and starts supervise
-  (which leaves a running relay alone), and says so in one line
-  ([Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart));
+  while it does); the relay `teamai start` runs sends none. On Linux, when
+  neither runs, it prints the command to run and starts nothing itself. On
+  Windows and macOS, once the PC is linked (also when it already was), `setup`
+  first runs `teamai autostart on`: it registers the sign-in task, or writes and
+  loads the login item, and starts supervise (which leaves a running relay
+  alone), and says so in one line ([Starting at sign-in on Windows](#starting-at-sign-in-on-windows-teamai-autostart),
+  [Starting at sign-in on macOS](#starting-at-sign-in-on-macos-teamai-autostart));
   `--no-autostart` skips that.
 - **Identification values.** The host name (sent only if it fits the server's
   name rules, else empty), the OS family and version, and up to four burned-in
@@ -855,7 +906,9 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   linked PC with nothing reporting (no `teamai supervise` or `teamai cloud
   run`) is a problem, with the command that reports; on Windows, so is a
   linked PC without the sign-in task or with it switched off in Task Scheduler
-  (`teamai autostart on`), which doctor only asks about (`schtasks /Query`). A waiting PC asks the server at once and gets one of
+  (`teamai autostart on`), which doctor only asks about (`schtasks /Query`); on
+  macOS, so is a linked Mac without a loadable `~/Library/LaunchAgents/com.teamai.proxy.plist`
+  (none, unreadable, or cut short), or with it switched off by `launchctl disable`. A waiting PC asks the server at once and gets one of
   the plan's results: waiting, rejected, full, source limit, busy, refused,
   unlinked. For a refusal (401) it first compares the server's `Date` header with
   this computer's clock. A linked PC announces its identification values, and
@@ -870,9 +923,10 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   same restart as `teamai update` (only once the relay says it relays no request
   and renews no token, and only what the login item or sign-in task brings back;
   a relay nothing supervises is left running and named, since sessions open on
-  it would find no relay), and on a linked Windows PC a missing sign-in task is
-  registered and started (`teamai autostart on`); a task you switched off in Task
-  Scheduler stays off. Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
+  it would find no relay), and on a linked Windows PC a missing sign-in task, or
+  on a linked Mac a missing login item, is registered and started (`teamai
+  autostart on`; a loaded login item is never replaced); a task you switched off
+  in Task Scheduler stays off. Each line says `[고침]` (done), `[그대로]` (left, and why) or `[할 일]`
   (for you): a PC the server released gets `[할 일]` with the install line to run
   again, since the announce value is deleted once approved and doctor cannot
   announce without it. It exits with 1 when a problem is left.
@@ -927,8 +981,9 @@ teamai cloud upload <account>   # administrator: hand an account signed in here 
   it asks next. Events and results
   are deleted only when a signed answer acknowledges them, so nothing is lost
   while the server is down. `unlink` deletes the file; the dashboard keeps the
-  device until it is unlinked there. It leaves the Windows sign-in task: the
-  supervise it starts also runs the relay (`teamai autostart off` removes it).
+  device until it is unlinked there. It leaves the Windows sign-in task and the
+  macOS login item: the supervise they start also runs the relay (`teamai
+  autostart off` removes them).
 
 Not yet: policy sync beyond carrying out a block, unblock or `login.drop`, skipping disabled accounts
 in the refresh sweep, and keeping the device key in the macOS Keychain or

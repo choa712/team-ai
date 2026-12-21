@@ -258,6 +258,13 @@ test('doctor --fix: a relay on another build goes through restartStale; the sign
   assert.deepEqual(await win([], { autostartState: async () => { asked++; return 'absent'; }, autostartOn: on }), ['[안내] 저절로 고칠 것이 없습니다']);
   assert.equal(asked, 0);
   assert.equal(ons, 1);
+  // macOS, a linked Mac doctor found without the login item: written and loaded the same way; Linux has none to make.
+  const other = (platform: NodeJS.Platform): Promise<string[]> => fixDoctor(noTask, { installed: NEW, platform, restart: async () => [], autostartState: async () => 'absent', autostartOn: on });
+  assert.deepEqual(await other('darwin'), ['[고침] 로그인 작업: 로그인할 때 TeamAI 가 저절로 뜨도록 등록했습니다']);
+  // Switched off with launchctl disable: left off, and the line says the macOS way to switch it on.
+  assert.deepEqual(await fixDoctor(noTask, { installed: NEW, platform: 'darwin', restart: async () => [], autostartState: async () => 'off', autostartOn: on }), ['[그대로] 로그인 작업: launchctl disable 로 꺼 둔 로그인 항목은 켜지 않았습니다. 다시 쓰려면 launchctl enable gui/$(id -u)/com.teamai.proxy 뒤에 teamai autostart on 을 실행합니다']);
+  assert.deepEqual(await other('linux'), ['[안내] 저절로 고칠 것이 없습니다']);
+  assert.equal(ons, 2);
   assert.deepEqual(await win(noTask, { autostartState: async () => 'absent', autostartOn: async () => ({ ok: false, lines: ['등록했습니다. 지금 띄우지는 못했습니다'] }) }), ['[그대로] 로그인 작업: 등록했습니다. 지금 띄우지는 못했습니다']);
   assert.deepEqual(await win(noTask, { autostartState: async () => 'absent', autostartOn: async () => { throw new Error('작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다'); } }), ['[그대로] 로그인 작업: 작업 스케줄러에 "TeamAI Supervise" 를 등록하지 못했습니다. 관리자에게 이 줄을 전합니다']);
   // A link the server released: doctor cannot announce again (the value is gone once approved), so it names the setup line.

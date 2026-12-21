@@ -21,6 +21,10 @@ rekeyIdentity.claude = async () => null;
 
 const HOST: AnnounceHost = { name: 'test-pc', osFamily: 'macos', osVersion: '15.2', macs: ['10:20:30:40:50:01', '20:30:40:50:60:02'] };
 const readHost = (): Promise<AnnounceHost> => Promise.resolve(HOST);
+// Doctor's question about the sign-in task or login item, for the checks that are not about it: not answered, so the
+// machine the tests run on (a Mac with or without ~/Library/LaunchAgents/com.teamai.proxy.plist, a Windows PC with or
+// without the task) changes no line. The question itself is tested below with its own answers.
+const notAsked = async (): Promise<boolean | null> => null;
 const VALUE = 'ABCD-EFGH-JKMN-PQRS';
 const ACCOUNTS: StoredAccount[] = [
   { id: 'acct-1:org-1', provider: 'claude', label: 'alice@example.com', enabled: true, priority: null, credentialId: 'claude:alice', createdAt: '2026-11-01T00:00:00.000Z' },
@@ -349,7 +353,7 @@ test('a linked PC: setup says so and announces its values again; a changed insta
     w.cloud.announceAnswers.push(() => ({ status: 502, body: { error: 'bad_gateway' } }));
     assert.deepEqual(await setupWith(w).run(), { ok: true, outcome: 'already-linked' });
     // A cloud check that throws is one doctor line; the lines before it stay.
-    const out = (await runDoctor({ readHost: () => Promise.reject(new Error('no host')), random: () => 0 })).map(formatDoctorLine);
+    const out = (await runDoctor({ readHost: () => Promise.reject(new Error('no host')), random: () => 0, autostart: notAsked })).map(formatDoctorLine);
     assert.ok(out.some((l) => l.startsWith('[문제] TeamAI Cloud: 상태를 확인하지 못했습니다')) && out.some((l) => l.includes('중계:')) && out.some((l) => l.includes('로그인:')), out.join('\n'));
   } finally { await done(w); }
 });
@@ -403,7 +407,7 @@ test('two background loops: the second one in keeps the wait the first one saved
     assert.equal(w.cloud.announces.length, asked + 1);
     // Doctor read "waiting", then another process saved the approval while it read the host values.
     w.cloud.approve();
-    const out = (await runDoctor({ readHost: async () => { assert.ok((await pollAnnounce({ readHost }))?.linked); return HOST; }, random: () => 0 })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    const out = (await runDoctor({ readHost: async () => { assert.ok((await pollAnnounce({ readHost }))?.linked); return HOST; }, random: () => 0, autostart: notAsked })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
     assert.ok(!out.some((l) => l.includes('연결되어 있지 않습니다')), out.join('\n'));
     assert.ok(out.length > 0);
   } finally { await done(w); }
@@ -452,14 +456,14 @@ test('doctor: a missing or malformed config.json is said by the install check, a
       await writeFile(join(w.dir, 'config.json'), bad);
       const lines = await install();
       assert.equal(lines.length, 1, bad); assert.match(lines[0]!, /^fatal \[문제\] 설치: .*config\.json 을 읽지 못했거나 내용이 맞지 않습니다\. 고칠 명령: /);
-      const all = (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine);
+      const all = (await runDoctor({ readHost, random: () => 0, autostart: notAsked })).map(formatDoctorLine);
       assert.ok(all.some((l) => l.includes('TeamAI Cloud')), 'the checks after it still print');
       assert.ok(!all.some((l) => l.includes('로그인:')), 'the login check is skipped');
     }
     // A state file the login check cannot read becomes one line; the lines around it stay.
     await writeFile(join(w.dir, 'config.json'), JSON.stringify({ ...defaultConfig(), accounts: ACCOUNTS }));
     await writeFile(join(w.dir, 'state.json'), '{"version":1}');
-    const broken = (await runDoctor({ readHost, random: () => 0 })).map(formatDoctorLine);
+    const broken = (await runDoctor({ readHost, random: () => 0, autostart: notAsked })).map(formatDoctorLine);
     assert.ok(broken.some((l) => l.startsWith('[문제] 로그인: 계정 상태를 읽지 못했습니다')), broken.join('\n'));
     assert.ok(broken.some((l) => l.includes('중계:')) && broken.some((l) => l.includes('TeamAI Cloud')));
     await rm(join(w.dir, 'config.json'));
@@ -472,7 +476,7 @@ test('doctor: a report the server keeps refusing is a problem with its cause, ev
   try {
     await linkCloud(w.cloud.registration, w.cloud.url);
     // A report loop runs (supervise or cloud run): these are the server's answers, not a missing loop.
-    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, reportingPid: async () => process.pid })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    const doctor = async (): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, autostart: notAsked, reportingPid: async () => process.pid })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
     const ageLastSent = async (minutes: number): Promise<void> => { const store = (await loadCloud())! as unknown as Record<string, unknown>; store.lastSent = new Date(Date.now() - minutes * 60_000).toISOString(); await writeFile(paths().cloud, JSON.stringify(store)); };
     assert.equal((await reportCloud()).outcome, 'sent');
     let out = await doctor();
@@ -506,7 +510,7 @@ function answer(status: number, body: unknown, headers: Record<string, string> =
 test('doctor: each result of the plan\'s table, one Korean line with what to do, and nothing private printed', async () => {
   const w = await world();
   try {
-    const doctor = async (looping = false): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, ...(looping ? { reportingPid: async () => process.pid } : {}) })).map(formatDoctorLine);
+    const doctor = async (looping = false): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, autostart: notAsked, ...(looping ? { reportingPid: async () => process.pid } : {}) })).map(formatDoctorLine);
     let out = await doctor();
     assert.ok(out.includes('[안내] TeamAI Cloud: 연결되어 있지 않습니다. 할 일: 관리자가 알린 teamai setup 한 줄을 실행합니다. TeamAI Cloud 를 쓰지 않으면 할 일이 없습니다'), out.join('\n'));
     assert.ok(out.includes('[문제] 중계: 꺼져 있습니다. 고칠 명령: teamai start (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)'));
@@ -578,7 +582,7 @@ test('doctor: linked with nothing reporting is a problem, with the command that 
   try {
     await linkCloud(w.cloud.registration, w.cloud.url);
     assert.equal((await reportCloud()).outcome, 'sent');
-    const cloudLines = async (reporting?: () => Promise<number | null>): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, ...(reporting ? { reportingPid: reporting } : {}) })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
+    const cloudLines = async (reporting?: () => Promise<number | null>): Promise<string[]> => (await runDoctor({ readHost, random: () => 0, autostart: notAsked, ...(reporting ? { reportingPid: reporting } : {}) })).map(formatDoctorLine).filter((l) => l.includes('TeamAI Cloud'));
     let out = await cloudLines();
     assert.ok(out.includes('[문제] TeamAI Cloud: 연결됐지만 보고를 보내는 프로세스가 돌고 있지 않습니다 (서버가 받아들인 마지막 보고 0분 전). 고칠 명령: teamai cloud run (늘 켜 두려면 README 의 로그인 항목처럼 teamai supervise)'), out.join('\n'));
     assert.equal(out.some((l) => l.startsWith('[정상] TeamAI Cloud: 연결됨')), false);

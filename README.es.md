@@ -133,7 +133,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.teamai.proxy.plist
 Usa `command -v node` para obtener la ruta real de Node; un LaunchAgent no
 hereda el PATH de tu shell.
 
-> Translation update pending: see the canonical English README for starting `teamai supervise` at sign-in on Windows (`teamai autostart`).
+> Translation update pending: see the canonical English README for starting `teamai supervise` at sign-in on Windows and macOS (`teamai autostart`).
 
 ## Cuentas
 

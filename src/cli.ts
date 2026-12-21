@@ -57,7 +57,7 @@ async function main(): Promise<void> {
     case 'fable-only': await fableOnly(); break;
     case 'server': await runServer(); break;
     case 'supervise': {
-      // --teamai-home: the data folder Windows' sign-in task names, as TEAMAI_HOME would; the server it starts inherits it.
+      // --teamai-home: the data folder Windows' sign-in task or macOS' login item names, as TEAMAI_HOME would; the server it starts inherits it.
       const home = flag('--teamai-home'); if (hasFlag('--teamai-home') && (!home || home.startsWith('--'))) throw new Error('Usage: teamai supervise [--keep-relay] [--teamai-home DIR]');
       if (home) process.env.TEAMAI_HOME = home;
       await runSupervisor(fileURLToPath(import.meta.url), { keepRelay: hasFlag('--keep-relay') }); break;
@@ -157,13 +157,13 @@ async function setup(): Promise<void> {
   const controller = new AbortController(); const stop = (): void => controller.abort();
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   try {
-    // On Windows, once linked, the sign-in task is registered and supervise started (autostart.ts); --no-autostart skips it.
+    // On Windows and macOS, once linked, the sign-in task or login item is registered and supervise started (autostart.ts); --no-autostart skips it.
     const result = await setupCloud({ url, serverKey, announce, log: (line) => console.log(line), signal: controller.signal, reporting: reportingPid, autostart: setupAutostart(process.platform, hasFlag('--no-autostart')) });
     if (!result.ok) process.exitCode = 1;
   } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
 }
 
-// `teamai autostart on [--no-start] | off | status` (autostart.ts): the Windows sign-in task that starts teamai supervise.
+// `teamai autostart on [--no-start] | off | status` (autostart.ts): the Windows sign-in task or macOS login item that starts teamai supervise.
 async function autostart(action = 'status'): Promise<void> {
   const result = action === 'on' ? await autostartOn({ start: !hasFlag('--no-start') }) : action === 'off' ? await autostartOff() : action === 'status' ? await autostartStatus() : null;
   if (!result) throw new Error('Usage: teamai autostart on [--no-start] | off | status');
@@ -411,20 +411,21 @@ Usage:
   teamai setup --url <server> --server-key <fingerprint> --announce <value> [--no-autostart]
                                        Announce this PC to TeamAI Cloud and wait
                                        for an administrator's approval; once
-                                       linked, on Windows it also runs
+                                       linked, on Windows and macOS it also runs
                                        "teamai autostart on"
   teamai autostart on [--no-start]|off|status
-                                       Windows: a Task Scheduler task that starts
-                                       "teamai supervise" (the relay and TeamAI
-                                       Cloud reports) when you sign in, as
-                                       "supervise --keep-relay"; on starts it now
-                                       too. macOS/Linux: status shows the launchd
-                                       login item, on/off print steps
+                                       Start "teamai supervise" (the relay and
+                                       TeamAI Cloud reports) when you sign in, as
+                                       "supervise --keep-relay": Windows' Task
+                                       Scheduler task, macOS' launchd login item
+                                       com.teamai.proxy; on starts it now too.
+                                       Linux: status only
   teamai doctor [--fix]                Check install, updates, relay, logins and
                                        TeamAI Cloud; one line per problem (Korean).
                                        --fix restarts an old-build relay that
-                                       relays nothing, turns on Windows' sign-in
-                                       task, then checks again
+                                       relays nothing, turns on the sign-in task
+                                       (Windows) or login item (macOS), then
+                                       checks again
   teamai update [--check]              Move this install to choa712/team-ai main
                                        (fast-forward only) and rebuild it with the
                                        install script; --check only says whether a

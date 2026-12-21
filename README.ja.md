@@ -106,7 +106,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.teamai.proxy.plist
 
 Node の実際のパスは `command -v node` で確認したものを使ってください。LaunchAgent はシェルの PATH を引き継ぎません。
 
-> Translation update pending: see the canonical English README for starting `teamai supervise` at sign-in on Windows (`teamai autostart`).
+> Translation update pending: see the canonical English README for starting `teamai supervise` at sign-in on Windows and macOS (`teamai autostart`).
 
 ## アカウント
 
