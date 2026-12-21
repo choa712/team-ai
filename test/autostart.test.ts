@@ -433,7 +433,12 @@ test('macOS on: writes the login item for this install, supervise --keep-relay b
   // Loaded now: a second on (setup run again) changes nothing and starts nothing.
   l.calls.length = 0;
   assert.deepEqual(await autostartOn(mac(home, l)), { ok: true, lines: ['launchd 로그인 항목 com.teamai.proxy 가 이미 불러와져 있습니다. 바꿀 것이 없습니다 (지금 도는 것을 끊지 않으려고 그대로 둡니다).'] });
-  assert.deepEqual(l.calls, [['/bin/launchctl', 'print', 'gui/501/com.teamai.proxy']]);
+  assert.deepEqual(l.calls, [['/bin/launchctl', 'print', 'gui/501/com.teamai.proxy'], ['/bin/launchctl', 'print-disabled', 'gui/501']]);
+  // Switched off since, while it runs: left running and as it is, and the line says it will not start at the next sign-in.
+  l.state.disabled = true; l.calls.length = 0;
+  assert.deepEqual(await autostartOn(mac(home, l)), { ok: false, lines: ['launchd 로그인 항목 com.teamai.proxy 는 불러와져 지금 돌지만 launchctl disable 로 꺼 두어 다음 로그인 때는 뜨지 않습니다. 다시 쓰려면 launchctl enable gui/501/com.teamai.proxy 를 실행합니다. 지금 도는 것은 그대로 둡니다.'] });
+  assert.equal(await readFile(plist, 'utf8'), expectedPlist(logs));
+  assert.ok(l.calls.every((c) => c[1] === 'print' || c[1] === 'print-disabled'), JSON.stringify(l.calls));
 });
 
 test('macOS on: --no-start writes it for the next sign-in only; a data folder chosen in this window goes with it', async () => {

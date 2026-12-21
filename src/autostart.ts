@@ -500,7 +500,11 @@ async function macOn(options: AutostartOptions & { start?: boolean }, run: Runne
   const agent = await launchAgent({ ...options, uid }, run);
   const linked = await lstat(agent.plist).then((s) => s.isSymbolicLink(), () => false);
   const there = agent.file || linked;
-  if (agent.loaded && there) return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 이미 불러와져 있습니다. 바꿀 것이 없습니다 (지금 도는 것을 끊지 않으려고 그대로 둡니다).`] };
+  if (agent.loaded && there) {
+    // Running now, but switched off since (launchctl disable): it will not start at the next sign-in. Left running and as it is; the line says so.
+    if (await agentDisabled({ ...options, uid }, run) === true) return { ok: false, lines: [`launchd 로그인 항목 ${LABEL} 는 불러와져 지금 돌지만 launchctl disable 로 꺼 두어 다음 로그인 때는 뜨지 않습니다. 다시 쓰려면 ${ENABLE(uid)} 를 실행합니다. 지금 도는 것은 그대로 둡니다.`] };
+    return { ok: true, lines: [`launchd 로그인 항목 ${LABEL} 가 이미 불러와져 있습니다. 바꿀 것이 없습니다 (지금 도는 것을 끊지 않으려고 그대로 둡니다).`] };
+  }
   if (agent.loaded === null && there) return { ok: false, lines: [`launchd 에 로그인 항목 ${LABEL} 를 불러왔는지 묻지 못해, 있던 plist(${agent.plist})를 바꾸지 않았습니다. 잠시 뒤 teamai autostart on 을 다시 실행합니다.`] };
   // Switched off with launchctl disable: a plist written now would load nothing at sign-in. That is the person's choice; it
   // is named, not undone. When that cannot be asked, a plist that is there is left as it is, as when print cannot be asked.
