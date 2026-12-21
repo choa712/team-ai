@@ -370,11 +370,14 @@ async function startNow(registered: string, options: AutostartOptions, starter: 
 // launchd's view on macOS: the plist and whether it is loaded (null: not asked or not answered). Read only.
 // `file`: the plist can be loaded (a link to a file that is gone cannot); `entry`: something is in its place, such a link too.
 const agentPath = (options: AutostartOptions): string => join(options.home ?? homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
+const NOT_FOUND = 113;
 async function launchAgent(options: AutostartOptions, run: Runner): Promise<{ plist: string; file: boolean; entry: boolean; loaded: boolean | null }> {
   const plist = agentPath(options);
   const uid = options.uid ?? process.getuid?.();
   let loaded: boolean | null = null;
-  if (uid !== undefined) { try { loaded = (await run('/bin/launchctl', ['print', `gui/${uid}/${LABEL}`])).code === 0; } catch { /* not answered */ } }
+  // 0 is loaded and 113 ("Could not find service") is not; any other answer (112 for a domain it cannot reach, a
+  // permission or IPC error) says nothing either way, so it stays unknown and a plist that is there is left alone.
+  if (uid !== undefined) { try { const code = (await run('/bin/launchctl', ['print', `gui/${uid}/${LABEL}`])).code; loaded = code === 0 ? true : code === NOT_FOUND ? false : null; } catch { /* not answered */ } }
   const entry = await lstat(plist).then(() => true, () => false);
   return { plist, file: existsSync(plist), entry, loaded };
 }

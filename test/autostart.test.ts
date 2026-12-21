@@ -361,7 +361,8 @@ const MAC_ROOT = '/Users/홍 길동/team ai & co';
 const MAC_NODE = '/opt/homebrew/Cellar/node/24.1.0/bin/node';
 // `unanswered`: print fails to run, as a launchctl that cannot be asked (loaded or not is then unknown).
 // `state.disabled`: switched off with launchctl disable, as print-disabled lists it.
-function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean } = {}) {
+// `printCode`: print runs but answers with this error code (112: a domain it cannot reach), also unknown.
+function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean; printCode?: number } = {}) {
   const calls: string[][] = []; const state = { loaded: false, disabled: false };
   const run: Runner = async (file, args) => {
     calls.push([file, ...args]);
@@ -369,6 +370,7 @@ function launchd(fail: { bootstrap?: RunResult; unanswered?: boolean } = {}) {
     if (args[0] === 'print') {
       assert.deepEqual(args, ['print', 'gui/501/com.teamai.proxy']);
       if (fail.unanswered) throw new Error('spawn /bin/launchctl EAGAIN');
+      if (fail.printCode !== undefined) return { code: fail.printCode, out: '', err: 'Bad request.\n' };
       return { code: state.loaded ? 0 : 113, out: '', err: '' };
     }
     if (args[0] === 'print-disabled') {
@@ -603,6 +605,14 @@ test('macOS on: launchd that cannot be asked leaves a plist that is there; with 
   assert.match(kept.lines[0]!, /불러왔는지 묻지 못해, 있던 plist\(.+\)를 바꾸지 않았습니다/);
   assert.equal(await readFile(there.plist, 'utf8'), '<plist>maybe loaded</plist>');
   assert.equal(l.calls.some((c) => c[1] === 'bootstrap'), false);
+  // print runs but answers with an error (not 113, "Could not find service"): just as unknown, the plist stays.
+  for (const code of [112, 5]) {
+    const err = await macHome(); const e = launchd({ printCode: code });
+    await mkdir(dirname(err.plist), { recursive: true }); await writeFile(err.plist, '<plist>maybe loaded</plist>');
+    assert.equal((await autostartOn(mac(err.home, e))).ok, false, `print exit ${code}`);
+    assert.equal(await readFile(err.plist, 'utf8'), '<plist>maybe loaded</plist>');
+    assert.equal(e.calls.some((c) => c[1] === 'bootstrap'), false);
+  }
   const none = await macHome(); const n = launchd({ unanswered: true }); let looks = 0;
   assert.equal((await autostartOn(mac(none.home, n, { supervisorPid: async () => (++looks >= 2 ? 777 : null) }))).ok, true);
   assert.equal(await readFile(none.plist, 'utf8'), expectedPlist(none.logs));
